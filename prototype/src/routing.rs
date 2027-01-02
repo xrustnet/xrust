@@ -1119,10 +1119,12 @@ fn route_only_applies(route_only: bool, has_fake: bool, protocol: &str) -> bool 
 }
 
 fn network_bit(network: &str) -> u8 {
-    match network {
-        "tcp" => NET_TCP,
-        "udp" => NET_UDP,
-        _ => 0,
+    if network.eq_ignore_ascii_case("tcp") {
+        NET_TCP
+    } else if network.eq_ignore_ascii_case("udp") {
+        NET_UDP
+    } else {
+        0
     }
 }
 
@@ -1280,8 +1282,12 @@ impl Rule {
         let rule_sets: Box<[Arc<crate::srs::RuleSetEntry>]> = raw_rule_sets
             .into_iter()
             .filter(|s| !s.is_empty())
-            .filter_map(|tag| rule_set_mgr.entry(&tag))
-            .collect();
+            .map(|tag| {
+                rule_set_mgr
+                    .entry(&tag)
+                    .with_context(|| format!("unknown ruleSet {tag:?}"))
+            })
+            .collect::<Result<Box<[_]>>>()?;
         let process = crate::process_match::ProcessMatcher::compile(
             config.process_name.into(),
             config.package_name.into(),
@@ -1601,6 +1607,7 @@ enum RouteStep {
     },
     Loopback {
         next_inbound: String,
+        system_dns: bool,
         resolved: Option<Arc<[IpAddr]>>,
     },
     NeedsDns {
@@ -1649,8 +1656,11 @@ pub struct Router {
     policy: RwLock<Arc<Policy>>,
     /// Monotonically incremented whenever `policy` is replaced or mutated.
     rules_gen: AtomicU64,
-    /// Mirrors `Policy::has_process_rules` for lock-free single-load checks.
+    /// Mirrors `Policy::has_process_rules` (inline `FIELD_PROCESS` rules) for lock-free checks.
     has_process_rules: AtomicBool,
+    /// Mirrors `!Policy::rule_set_rules.is_empty()` so `has_process_rules()` only inspects
+    /// dynamic `.srs` process conditions when at least one `ruleSet` rule is active.
+    has_rule_set_rules: AtomicBool,
     allow: Option<Vec<SocketAddr>>,
     routing_events: tokio::sync::broadcast::Sender<RoutingEvent>,
     /// Generation-guarded subscriber indicator avoiding `broadcast::Sender::receiver_count()`
@@ -1705,6 +1715,8 @@ struct Policy {
     non_trie_rules: Vec<QuickRule>,
     /// Indices into `rules` of active non-indexed rules that carry a destination `ip` condition.
     ip_rules: Vec<u32>,
+    /// Indices into `rules` of active rules that carry a `ruleSet` condition (sorted ascending).
+    rule_set_rules: Vec<u32>,
     rule_sets: Arc<crate::srs::RuleSetManager>,
     proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
     outbounds: HashMap<Arc<str>, Arc<Egress>>,
@@ -1713,6 +1725,22 @@ struct Policy {
 impl Policy {
     fn refresh_default_egress(&mut self) {
         self.default_egress = self.outbounds.get(self.default.as_ref()).cloned();
+    }
+
+    fn refresh_balancers_and_observer(&mut self) -> bool {
+        let handler_tags: Vec<String> = self.outbounds.keys().map(|k| k.to_string()).collect();
+        if !self.balancers.is_empty() {
+            let mut next_balancers = HashMap::with_capacity(self.balancers.len());
+            for (tag, balancer) in self.balancers.iter() {
+                next_balancers.insert(Arc::clone(tag), balancer.recompile(handler_tags.iter()));
+            }
+            self.balancers = Arc::new(next_balancers);
+        }
+        if let Some(obs) = &self.observer {
+            self.observer = Some(Arc::new(obs.with_outbounds(&handler_tags)));
+            return true;
+        }
+        false
     }
 
     fn recompute_has_process_rules(&mut self) {
@@ -1731,8 +1759,19 @@ impl Policy {
     }
 
     #[inline]
+    fn rule_has_rule_set_ip_cond(rule: &Rule) -> bool {
+        (rule.present_mask & FIELD_RULE_SET != 0)
+            && rule.rule_sets.iter().any(|entry| entry.has_dst_ip_cond())
+    }
+
+    #[inline]
     fn has_ip_rules(&self) -> bool {
-        !self.ip_rules.is_empty() || !self.ip_index.is_empty()
+        !self.ip_rules.is_empty()
+            || !self.ip_index.is_empty()
+            || self
+                .rule_set_rules
+                .iter()
+                .any(|&idx| Self::rule_has_rule_set_ip_cond(&self.rules[idx as usize]))
     }
 
     #[inline]
@@ -1763,6 +1802,23 @@ impl Policy {
         }
         let srs_query = Self::build_srs_query(query, dst_ip);
         rule.rule_sets.iter().any(|entry| entry.matches(&srs_query))
+    }
+
+    /// Evaluates `rule.rule_sets` against a slice of resolved IPs when `FIELD_IP == 0`.
+    /// Falls back to `dst_ip = None` when `ips` is empty so domain/non-IP rules in a
+    /// mixed `.srs` rule-set can still match after a failed DNS lookup.
+    #[inline]
+    fn matches_rule_sets_any_ip(&self, rule: &Rule, query: &Query<'_>, ips: &[IpAddr]) -> bool {
+        if rule.present_mask & FIELD_RULE_SET == 0 {
+            return true;
+        }
+        if ips.is_empty() {
+            return self.matches_rule_sets(rule, query, None);
+        }
+        let srs_query = Self::build_srs_query(query, None);
+        rule.rule_sets
+            .iter()
+            .any(|entry| entry.matches_any_ip(&srs_query, ips))
     }
 
     /// Evaluates `rule.ips` and `rule.rule_sets` against a slice of resolved IPs without
@@ -1895,27 +1951,74 @@ impl Policy {
             return None;
         }
         let ip_min = self.ip_index.min_rule_idx().unwrap_or(usize::MAX);
-        let mut split = 0usize;
-        while split < self.ip_rules.len() {
-            let idx = self.ip_rules[split] as usize;
+        let mut ip_pos = 0usize;
+        let mut rs_pos = 0usize;
+
+        let next_candidate = |ip_pos: &mut usize, rs_pos: &mut usize| -> Option<usize> {
+            match (self.ip_rules.get(*ip_pos), self.rule_set_rules.get(*rs_pos)) {
+                (Some(&a), Some(&b)) => match a.cmp(&b) {
+                    std::cmp::Ordering::Less => {
+                        *ip_pos += 1;
+                        Some(a as usize)
+                    }
+                    std::cmp::Ordering::Greater => {
+                        *rs_pos += 1;
+                        Some(b as usize)
+                    }
+                    std::cmp::Ordering::Equal => {
+                        *ip_pos += 1;
+                        *rs_pos += 1;
+                        Some(a as usize)
+                    }
+                },
+                (Some(&a), None) => {
+                    *ip_pos += 1;
+                    Some(a as usize)
+                }
+                (None, Some(&b)) => {
+                    *rs_pos += 1;
+                    Some(b as usize)
+                }
+                (None, None) => None,
+            }
+        };
+
+        let peek_candidate = |ip_pos: usize, rs_pos: usize| -> Option<usize> {
+            match (self.ip_rules.get(ip_pos), self.rule_set_rules.get(rs_pos)) {
+                (Some(&a), Some(&b)) => Some(a.min(b) as usize),
+                (Some(&a), None) => Some(a as usize),
+                (None, Some(&b)) => Some(b as usize),
+                (None, None) => None,
+            }
+        };
+
+        let eval_candidate = |idx: usize| -> bool {
+            let rule = &self.rules[idx];
+            if rule.present_mask & FIELD_IP != 0 {
+                rule.matches_metadata(query) && self.matches_rule_ip_and_sets(rule, query, ips)
+            } else {
+                Self::rule_has_rule_set_ip_cond(rule)
+                    && rule.matches_metadata(query)
+                    && self.matches_rule_sets_any_ip(rule, query, ips)
+            }
+        };
+
+        while let Some(idx) = peek_candidate(ip_pos, rs_pos) {
             if idx >= ip_min {
                 break;
             }
-            split += 1;
-            let rule = &self.rules[idx];
-            if rule.matches_metadata(query) && self.matches_rule_ip_and_sets(rule, query, ips) {
+            let _ = next_candidate(&mut ip_pos, &mut rs_pos);
+            if eval_candidate(idx) {
                 return Some(idx);
             }
         }
         let ip_index_hit = self.ip_index.search_min(ips);
         let ceiling = ip_index_hit.unwrap_or(usize::MAX);
-        for &idx in &self.ip_rules[split..] {
-            let idx = idx as usize;
+        while let Some(idx) = next_candidate(&mut ip_pos, &mut rs_pos) {
             if idx >= ceiling {
                 break;
             }
-            let rule = &self.rules[idx];
-            if rule.matches_metadata(query) && self.matches_rule_ip_and_sets(rule, query, ips) {
+            if eval_candidate(idx) {
                 return Some(idx);
             }
         }
@@ -1946,6 +2049,11 @@ impl Policy {
             if qr.present_mask & FIELD_IP == 0 {
                 if self.matches_rule_sets(rule, query, None) {
                     return Ok(OnDemandStep::Matched(Some(idx)));
+                }
+                if Self::rule_has_rule_set_ip_cond(rule) {
+                    return Ok(OnDemandStep::NeedsDns {
+                        resume_rule_idx: idx,
+                    });
                 }
                 continue;
             }
@@ -1998,7 +2106,12 @@ impl Policy {
                     continue;
                 }
                 if qr.present_mask & FIELD_IP == 0 {
-                    if self.matches_rule_sets(rule, query, None) {
+                    let matched_sets = if Self::rule_has_rule_set_ip_cond(rule) {
+                        self.matches_rule_sets_any_ip(rule, query, ips)
+                    } else {
+                        self.matches_rule_sets(rule, query, None)
+                    };
+                    if matched_sets {
                         return OnDemandStep::Matched(Some(idx));
                     }
                     continue;
@@ -2053,7 +2166,12 @@ impl Policy {
                     continue;
                 }
                 if qr.present_mask & FIELD_IP == 0 {
-                    if self.matches_rule_sets(rule, query, None) {
+                    let matched_sets = if Self::rule_has_rule_set_ip_cond(rule) {
+                        self.matches_rule_sets_any_ip(rule, query, ips)
+                    } else {
+                        self.matches_rule_sets(rule, query, None)
+                    };
+                    if matched_sets {
                         return OnDemandStep::Matched(Some(idx));
                     }
                     continue;
@@ -2082,6 +2200,11 @@ impl Policy {
                 if qr.present_mask & FIELD_IP == 0 {
                     if self.matches_rule_sets(rule, query, None) {
                         return OnDemandStep::Matched(Some(idx));
+                    }
+                    if Self::rule_has_rule_set_ip_cond(rule) {
+                        return OnDemandStep::NeedsDns {
+                            resume_rule_idx: idx,
+                        };
                     }
                     continue;
                 }
@@ -2361,6 +2484,7 @@ impl Router {
         let mut removed_rules: Vec<bool> = Vec::new();
         let mut non_trie_rules = Vec::new();
         let mut ip_rules = Vec::new();
+        let mut rule_set_rules = Vec::new();
         for rule_cfg in config
             .rules
             .into_iter()
@@ -2399,6 +2523,9 @@ impl Router {
                 }
                 if (outcome.rule.present_mask & FIELD_IP != 0) && !outcome.fully_ip_indexed {
                     ip_rules.push(rule_idx);
+                }
+                if outcome.rule.present_mask & FIELD_RULE_SET != 0 {
+                    rule_set_rules.push(rule_idx);
                 }
             }
             rules.push(Arc::new(outcome.rule));
@@ -2495,6 +2622,7 @@ impl Router {
             ip_index,
             non_trie_rules,
             ip_rules,
+            rule_set_rules,
             rule_sets,
             proxy_groups,
             outbounds: handlers,
@@ -2531,12 +2659,14 @@ impl Router {
             proxy_groups,
         )?;
         let has_process_rules = policy.has_process_rules;
+        let has_rule_set_rules = !policy.rule_set_rules.is_empty();
         let (routing_events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
             router_id: NEXT_ROUTER_ID.fetch_add(1, Relaxed),
             policy: RwLock::new(Arc::new(policy)),
             rules_gen: AtomicU64::new(0),
             has_process_rules: AtomicBool::new(has_process_rules),
+            has_rule_set_rules: AtomicBool::new(has_rule_set_rules),
             allow,
             routing_events,
             routing_events_seq: AtomicU64::new(0),
@@ -2600,8 +2730,10 @@ impl Router {
         }
         next.refresh_default_egress();
         let has_process_rules = next.has_process_rules;
+        let has_rule_set_rules = !next.rule_set_rules.is_empty();
         *guard = Arc::new(next);
         self.has_process_rules.store(has_process_rules, Release);
+        self.has_rule_set_rules.store(has_rule_set_rules, Release);
         self.rules_gen.fetch_add(1, Release);
         drop(guard);
         self.observer_changed.notify_waiters();
@@ -2949,9 +3081,14 @@ impl Router {
             .non_trie_rules
             .retain(|qr| !removed_flags[qr.rule_idx as usize]);
         policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+        policy
+            .rule_set_rules
+            .retain(|&idx| !removed_flags[idx as usize]);
         policy.recompute_has_process_rules();
         let has_process_rules = policy.has_process_rules;
+        let has_rule_set_rules = !policy.rule_set_rules.is_empty();
         self.has_process_rules.store(has_process_rules, Release);
+        self.has_rule_set_rules.store(has_rule_set_rules, Release);
         self.rules_gen.fetch_add(1, Release);
         true
     }
@@ -3056,6 +3193,7 @@ impl Router {
             policy.removed_rules.clear();
             policy.non_trie_rules.clear();
             policy.ip_rules.clear();
+            policy.rule_set_rules.clear();
         }
         for outcome in compiled {
             let rule_idx = policy.rules.len() as u32;
@@ -3068,13 +3206,18 @@ impl Router {
                 if (outcome.rule.present_mask & FIELD_IP != 0) && !outcome.fully_ip_indexed {
                     policy.ip_rules.push(rule_idx);
                 }
+                if outcome.rule.present_mask & FIELD_RULE_SET != 0 {
+                    policy.rule_set_rules.push(rule_idx);
+                }
             }
             policy.rules.push(Arc::new(outcome.rule));
             policy.removed_rules.push(false);
         }
         policy.recompute_has_process_rules();
         let has_process_rules = policy.has_process_rules;
+        let has_rule_set_rules = !policy.rule_set_rules.is_empty();
         self.has_process_rules.store(has_process_rules, Release);
+        self.has_rule_set_rules.store(has_rule_set_rules, Release);
         self.rules_gen.fetch_add(1, Release);
         Ok(())
     }
@@ -3113,7 +3256,12 @@ impl Router {
         let policy = Arc::make_mut(&mut *guard);
         policy.outbounds.insert(Arc::from(tag), egress);
         policy.refresh_default_egress();
+        let observer_updated = policy.refresh_balancers_and_observer();
         self.rules_gen.fetch_add(1, Release);
+        drop(guard);
+        if observer_updated {
+            self.observer_changed.notify_waiters();
+        }
         Ok(())
     }
 
@@ -3125,9 +3273,13 @@ impl Router {
         let policy = Arc::make_mut(&mut *guard);
         policy.outbounds.remove(tag);
         policy.refresh_default_egress();
+        let observer_updated = policy.refresh_balancers_and_observer();
         self.rules_gen.fetch_add(1, Release);
         drop(guard);
         self.hints.clear(tag);
+        if observer_updated {
+            self.observer_changed.notify_waiters();
+        }
         true
     }
 
@@ -3178,26 +3330,43 @@ impl Router {
 
     /// Dry-run route evaluation for `RoutingService.TestRoute` without opening any connection.
     pub async fn test_route(&self, mut event: RoutingEvent, publish: bool) -> Result<RoutingEvent> {
+        enum TestStep {
+            Done(String, Vec<String>),
+            Loopback {
+                next_inbound: String,
+                resolved: Option<Arc<[IpAddr]>>,
+            },
+            NeedsDns(Option<Arc<Resolver>>),
+        }
+
         let network = if event.network.is_empty() {
             "tcp"
         } else {
             event.network.as_str()
         };
         let net_bit = network_bit(network);
-        let mut domain_stack = [0u8; 256];
-        let domain_lower = if !event.target_domain.is_empty() {
-            Some(normalize_domain(&event.target_domain, &mut domain_stack))
+        let sources: Vec<Option<IpAddr>> = if event.source_ips.is_empty() {
+            vec![None]
         } else {
-            None
+            event.source_ips.iter().copied().map(Some).collect()
         };
-        let initial_ip = event.target_ips.first().copied();
-        let source = event.source_ips.first().copied();
-        let local = event.local_ips.first().copied();
+        let locals: Vec<Option<IpAddr>> = if event.local_ips.is_empty() {
+            vec![None]
+        } else {
+            event.local_ips.iter().copied().map(Some).collect()
+        };
         let mut current_inbound = Cow::Borrowed(event.inbound_tag.as_str());
+        let mut resolved_ips: Option<Arc<[IpAddr]>> = None;
         let mut loopback_hops = 0u8;
-        let (tag, group_tags) = self.with_policy(|_, policy| -> Result<(String, Vec<String>)> {
-            loop {
-                let query = Query {
+        let (tag, group_tags) = loop {
+            let step = self.with_policy(|_, policy| -> Result<TestStep> {
+                let mut domain_stack = [0u8; 256];
+                let domain_lower = if !event.target_domain.is_empty() {
+                    Some(normalize_domain(&event.target_domain, &mut domain_stack))
+                } else {
+                    None
+                };
+                let make_query = |source: Option<IpAddr>, local: Option<IpAddr>| Query {
                     inbound: current_inbound.as_ref(),
                     network_bit: net_bit,
                     protocol: event.protocol.as_str(),
@@ -3213,7 +3382,127 @@ impl Router {
                     process: None,
                     attrs: (!event.attributes.is_empty()).then_some(&event.attributes),
                 };
-                let matched_idx = policy.match_direct(&query, initial_ip);
+                let lookup_cached = |lower: Option<&str>| -> Option<Arc<[IpAddr]>> {
+                    let lower = lower?;
+                    if let Some(dns) = policy.dns.as_deref() {
+                        dns.lookup_cached_normalized(lower, dns::QueryFamily::Both)
+                    } else {
+                        self.system_dns.get_fresh(lower)
+                    }
+                };
+                let mut newly_cached: Option<Arc<[IpAddr]>> = None;
+                let matched_idx = if !event.target_ips.is_empty() {
+                    let mut best: Option<usize> = None;
+                    for &src in &sources {
+                        for &loc in &locals {
+                            let query = make_query(src, loc);
+                            for &ip in &event.target_ips {
+                                best = Policy::min_opt(best, policy.match_direct(&query, Some(ip)));
+                            }
+                        }
+                    }
+                    best
+                } else if policy.resolve_before && domain_lower.is_some() {
+                    if let Some(ips) = resolved_ips.as_deref() {
+                        let mut best: Option<usize> = None;
+                        for &src in &sources {
+                            for &loc in &locals {
+                                let query = make_query(src, loc);
+                                let hit =
+                                    match policy.match_on_demand_pass(&query, 0, None, Some(ips)) {
+                                        OnDemandStep::Matched(m) => m,
+                                        OnDemandStep::NeedsDns { .. } => unreachable!(),
+                                    };
+                                best = Policy::min_opt(best, hit);
+                            }
+                        }
+                        best
+                    } else {
+                        let mut best_match: Option<usize> = None;
+                        let mut earliest_dns: Option<usize> = None;
+                        for &src in &sources {
+                            for &loc in &locals {
+                                let query = make_query(src, loc);
+                                match policy.match_on_demand_pass(&query, 0, None, None) {
+                                    OnDemandStep::Matched(m) => {
+                                        best_match = Policy::min_opt(best_match, m);
+                                    }
+                                    OnDemandStep::NeedsDns { resume_rule_idx } => {
+                                        earliest_dns =
+                                            Policy::min_opt(earliest_dns, Some(resume_rule_idx));
+                                    }
+                                }
+                            }
+                        }
+                        if earliest_dns.is_some_and(|need| need < best_match.unwrap_or(usize::MAX))
+                        {
+                            if let Some(cached) = lookup_cached(domain_lower.as_deref()) {
+                                let mut best: Option<usize> = None;
+                                for &src in &sources {
+                                    for &loc in &locals {
+                                        let query = make_query(src, loc);
+                                        let hit = match policy.match_on_demand_pass(
+                                            &query,
+                                            0,
+                                            None,
+                                            Some(cached.as_ref()),
+                                        ) {
+                                            OnDemandStep::Matched(m) => m,
+                                            OnDemandStep::NeedsDns { .. } => unreachable!(),
+                                        };
+                                        best = Policy::min_opt(best, hit);
+                                    }
+                                }
+                                newly_cached = Some(cached);
+                                best
+                            } else {
+                                return Ok(TestStep::NeedsDns(policy.dns.clone()));
+                            }
+                        } else {
+                            best_match
+                        }
+                    }
+                } else {
+                    let mut direct_hit: Option<usize> = None;
+                    for &src in &sources {
+                        for &loc in &locals {
+                            let query = make_query(src, loc);
+                            direct_hit =
+                                Policy::min_opt(direct_hit, policy.match_direct(&query, None));
+                        }
+                    }
+                    if direct_hit.is_some()
+                        || !(policy.resolve_on_miss
+                            && domain_lower.is_some()
+                            && policy.has_ip_rules())
+                    {
+                        direct_hit
+                    } else if let Some(ips) = resolved_ips.as_deref() {
+                        let mut best: Option<usize> = None;
+                        for &src in &sources {
+                            for &loc in &locals {
+                                let query = make_query(src, loc);
+                                best = Policy::min_opt(best, policy.match_ip_pass(&query, ips));
+                            }
+                        }
+                        best
+                    } else if let Some(cached) = lookup_cached(domain_lower.as_deref()) {
+                        let mut best: Option<usize> = None;
+                        for &src in &sources {
+                            for &loc in &locals {
+                                let query = make_query(src, loc);
+                                best = Policy::min_opt(
+                                    best,
+                                    policy.match_ip_pass(&query, cached.as_ref()),
+                                );
+                            }
+                        }
+                        newly_cached = Some(cached);
+                        best
+                    } else {
+                        return Ok(TestStep::NeedsDns(policy.dns.clone()));
+                    }
+                };
                 let matched_rule = matched_idx.map(|i| policy.rules[i].as_ref());
                 let mut groups = Vec::new();
                 if let Some(rule) = matched_rule
@@ -3231,14 +3520,43 @@ impl Router {
                             _ => None,
                         });
                 if let Some(next_inbound) = loopback_next {
+                    return Ok(TestStep::Loopback {
+                        next_inbound,
+                        resolved: newly_cached,
+                    });
+                }
+                Ok(TestStep::Done(tag.into_string(), groups))
+            })?;
+            match step {
+                TestStep::Done(tag, groups) => break (tag, groups),
+                TestStep::Loopback {
+                    next_inbound,
+                    resolved,
+                } => {
+                    if let Some(ips) = resolved {
+                        resolved_ips = Some(ips);
+                    }
                     loopback_hops += 1;
                     ensure!(loopback_hops <= 4, "loopback routing cycle detected");
                     current_inbound = Cow::Owned(next_inbound);
-                    continue;
                 }
-                return Ok((tag.into_string(), groups));
+                TestStep::NeedsDns(dns) => {
+                    static EMPTY_IPS: std::sync::OnceLock<Arc<[IpAddr]>> =
+                        std::sync::OnceLock::new();
+                    let empty_ips =
+                        || Arc::clone(EMPTY_IPS.get_or_init(|| Arc::<[IpAddr]>::from([])));
+                    let ips = self
+                        .resolve_ips_with_dns_family(
+                            &event.target_domain,
+                            dns,
+                            dns::QueryFamily::Both,
+                        )
+                        .await
+                        .unwrap_or_else(|_| empty_ips());
+                    resolved_ips = Some(ips);
+                }
             }
-        })?;
+        };
         event.outbound_tag = tag;
         event.outbound_group_tags = group_tags;
         if publish {
@@ -3308,13 +3626,25 @@ impl Router {
         })
     }
 
-    /// Fast-path check indicating whether any active routing rule inspects
-    /// local process metadata (`processName`, `processPath`, `packageName`, `uid`).
-    ///
-    /// Returns via a single atomic load with zero allocations and zero syscalls.
+    /// Fast-path check indicating whether any active routing rule (inline or
+    /// referenced `.srs` `ruleSet`) inspects local process metadata
+    /// (`processName`, `processPath`, `packageName`, `uid`).
     #[inline]
     pub fn has_process_rules(&self) -> bool {
-        self.has_process_rules.load(Acquire)
+        if self.has_process_rules.load(Acquire) {
+            return true;
+        }
+        if !self.has_rule_set_rules.load(Acquire) {
+            return false;
+        }
+        self.with_policy(|_, policy| {
+            policy.rule_set_rules.iter().any(|&idx| {
+                policy.rules[idx as usize]
+                    .rule_sets
+                    .iter()
+                    .any(|rs| rs.has_process_cond())
+            })
+        })
     }
 
     pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
@@ -3330,15 +3660,27 @@ impl Router {
     }
 
     fn is_proxy_egress(egress: &Egress) -> bool {
-        matches!(
-            egress,
+        match egress {
             Egress::Vless(_)
-                | Egress::Shadowsocks(_)
-                | Egress::Hysteria(_)
-                | Egress::Socks(_)
-                | Egress::Http(_)
-                | Egress::WireGuard(_)
-        )
+            | Egress::Shadowsocks(_)
+            | Egress::Hysteria(_)
+            | Egress::Socks(_)
+            | Egress::Http(_)
+            | Egress::WireGuard(_)
+            | Egress::AnyTls(_)
+            | Egress::Tuic(_)
+            | Egress::Masque(_)
+            | Egress::ShadowTls(_)
+            | Egress::Naive(_)
+            | Egress::Mieru(_)
+            | Egress::ShadowQuic(_) => true,
+            Egress::Direct(_)
+            | Egress::Block
+            | Egress::BlockHttp
+            | Egress::Loopback(_)
+            | Egress::Dns(_)
+            | Egress::ReversePortal(_) => false,
+        }
     }
 
     /// Reports a real-traffic dial/handshake/timeout failure on a proxy outbound so the
@@ -3498,6 +3840,7 @@ impl Router {
         if let Egress::Loopback(next_inbound) = egress.as_ref() {
             return Ok(RouteStep::Loopback {
                 next_inbound: next_inbound.clone(),
+                system_dns,
                 resolved,
             });
         }
@@ -3546,14 +3889,23 @@ impl Router {
             } else {
                 crate::process_match::SocketProtocol::Tcp
             };
-            let remote = (flow.listener.port() != 0).then_some(flow.listener);
-            crate::process_match::lookup_process_async_arc(proto, flow.peer, remote).await
+            let target_addr = target_ip
+                .filter(|_| target.port != 0)
+                .map(|ip| SocketAddr::new(ip, target.port));
+            crate::process_match::lookup_process_for_flow_async_arc(
+                proto,
+                flow.peer,
+                flow.listener,
+                target_addr,
+            )
+            .await
         } else {
             None
         };
         let mut faked_name: Option<Arc<str>> = None;
         let mut faked_checked = !(sniffing.wants_fakedns() && target_ip.is_some());
         let mut resolved_ips: Option<Arc<[IpAddr]>> = None;
+        let mut resolved_via_system = false;
         let mut loopback_hops = 0u8;
         let (tag, egress, action, balancer, open, system_dns) = loop {
             // Keep `domain_stack` ([u8; 256]) and `Query` strictly inside synchronous
@@ -3600,15 +3952,15 @@ impl Router {
                             user: flow.email,
                             protocol: detected.protocol,
                             process: process_info.as_deref(),
-                            attrs: None,
+                            attrs: detected.attrs(),
                         };
                         let system_dns = policy.dns.is_none();
+                        let reused_system_dns = resolved_via_system && system_dns;
                         let lookup_cached = |lower: Option<&str>| -> Option<Arc<[IpAddr]>> {
-                            let lower = lower?;
                             if let Some(dns) = policy.dns.as_deref() {
-                                dns.lookup_cached_normalized(lower, dns::QueryFamily::Both)
+                                dns.lookup_cached_normalized(lower?, dns::QueryFamily::Both)
                             } else {
-                                self.system_dns.get_fresh(lower)
+                                self.system_dns.get_fresh(route_domain?)
                             }
                         };
                         if policy.resolve_before && initial_ip.is_none() {
@@ -3682,7 +4034,11 @@ impl Router {
                                 OnDemandStep::Matched(matched) => self.resolve_matched(
                                     policy,
                                     matched,
-                                    system_dns,
+                                    if resolved_ips.is_some() {
+                                        reused_system_dns
+                                    } else {
+                                        system_dns
+                                    },
                                     target,
                                     flow,
                                     network,
@@ -3736,7 +4092,25 @@ impl Router {
                                 self.resolve_matched(
                                     policy,
                                     direct_hit,
-                                    system_dns,
+                                    if resolved_ips.is_some() {
+                                        reused_system_dns
+                                    } else {
+                                        system_dns
+                                    },
+                                    target,
+                                    flow,
+                                    network,
+                                    detected.protocol,
+                                    has_override,
+                                    route_domain,
+                                    None,
+                                )?
+                            } else if let Some(ips) = resolved_ips.as_deref() {
+                                let matched = policy.match_ip_pass(&query, ips);
+                                self.resolve_matched(
+                                    policy,
+                                    matched,
+                                    reused_system_dns,
                                     target,
                                     flow,
                                     network,
@@ -3795,6 +4169,7 @@ impl Router {
                         std::sync::OnceLock::new();
                     let empty_ips =
                         || Arc::clone(EMPTY_IPS.get_or_init(|| Arc::<[IpAddr]>::from([])));
+                    resolved_via_system = dns.is_none();
                     let ips = match route_domain {
                         Some(name) => self
                             .resolve_ips_with_dns_family(name, dns, dns::QueryFamily::Both)
@@ -3824,41 +4199,43 @@ impl Router {
                         user: flow.email,
                         protocol: detected.protocol,
                         process: process_info.as_deref(),
-                        attrs: None,
+                        attrs: detected.attrs(),
                     };
                     self.with_policy(|cur_gen, policy| -> Result<RouteStep> {
-                        let system_dns = policy.dns.is_none();
-                        let matched = match pending {
-                            Pending::OnDemand {
-                                gen_before,
-                                resume_rule_idx,
-                                trie_hit,
-                            } => {
-                                let (start_idx, effective_trie_hit) = if cur_gen == gen_before {
-                                    (resume_rule_idx, trie_hit)
-                                } else {
-                                    (0, None)
-                                };
-                                match policy.match_on_demand_pass(
+                        let system_dns = resolved_via_system && policy.dns.is_none();
+                        let ips_slice = resolved_ips.as_deref().unwrap_or(&[]);
+                        let gen_before = match pending {
+                            Pending::OnDemand { gen_before, .. }
+                            | Pending::OnMiss { gen_before } => gen_before,
+                        };
+                        let matched = if cur_gen == gen_before {
+                            match pending {
+                                Pending::OnDemand {
+                                    resume_rule_idx,
+                                    trie_hit,
+                                    ..
+                                } => match policy.match_on_demand_pass(
                                     &query,
-                                    start_idx,
-                                    effective_trie_hit,
-                                    resolved_ips.as_deref(),
+                                    resume_rule_idx,
+                                    trie_hit,
+                                    Some(ips_slice),
                                 ) {
                                     OnDemandStep::Matched(matched) => matched,
                                     OnDemandStep::NeedsDns { .. } => unreachable!(),
-                                }
+                                },
+                                Pending::OnMiss { .. } => policy.match_ip_pass(&query, ips_slice),
                             }
-                            Pending::OnMiss { gen_before } => {
-                                let ips_slice = resolved_ips.as_deref().unwrap_or(&[]);
-                                if cur_gen == gen_before {
-                                    policy.match_ip_pass(&query, ips_slice)
-                                } else {
-                                    policy
-                                        .match_direct(&query, initial_ip)
-                                        .or_else(|| policy.match_ip_pass(&query, ips_slice))
-                                }
+                        } else if policy.resolve_before && initial_ip.is_none() {
+                            match policy.match_on_demand_pass(&query, 0, None, Some(ips_slice)) {
+                                OnDemandStep::Matched(matched) => matched,
+                                OnDemandStep::NeedsDns { .. } => unreachable!(),
                             }
+                        } else if policy.resolve_on_miss && initial_ip.is_none() {
+                            policy
+                                .match_direct(&query, initial_ip)
+                                .or_else(|| policy.match_ip_pass(&query, ips_slice))
+                        } else {
+                            policy.match_direct(&query, initial_ip)
                         };
                         self.resolve_matched(
                             policy,
@@ -3893,10 +4270,12 @@ impl Router {
                 }
                 RouteStep::Loopback {
                     next_inbound,
+                    system_dns,
                     resolved,
                 } => {
                     if let Some(ips) = resolved {
                         resolved_ips = Some(ips);
+                        resolved_via_system = system_dns;
                     }
                     loopback_hops += 1;
                     ensure!(loopback_hops <= 4, "loopback routing cycle detected");
@@ -3950,7 +4329,7 @@ impl Router {
                 target_domain,
                 protocol: detected.protocol.to_owned(),
                 user: flow.email.to_owned(),
-                attributes: HashMap::new(),
+                attributes: detected.attrs().cloned().unwrap_or_default(),
                 outbound_group_tags: Vec::new(),
                 outbound_tag: tag.to_string(),
                 local_ips: vec![flow.listener.ip()],
@@ -4048,12 +4427,17 @@ impl Router {
                     .non_trie_rules
                     .retain(|qr| !removed_flags[qr.rule_idx as usize]);
                 policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+                policy
+                    .rule_set_rules
+                    .retain(|&idx| !removed_flags[idx as usize]);
                 policy.recompute_has_process_rules();
             }
             policy.outbounds.remove(tag);
             policy.refresh_default_egress();
             let has_process_rules = policy.has_process_rules;
+            let has_rule_set_rules = !policy.rule_set_rules.is_empty();
             self.has_process_rules.store(has_process_rules, Release);
+            self.has_rule_set_rules.store(has_rule_set_rules, Release);
         });
     }
 }
@@ -4543,12 +4927,23 @@ mod tests {
                 panic!("route completed before DNS was released: {:?}", result.map(|r| r.addresses));
             }
         }
-        // This is the state a reload removing the inbound from `local` and
-        // dropping the dns section leaves behind while the original configured
-        // lookup is still in flight. The fresh policy must govern both the
-        // private-network guard and prefetched-address handling.
+        // Remove the inbound from `local` while DNS is in flight; the refreshed
+        // policy must govern the private-network guard when the cached answer
+        // (`10.9.8.7`) is evaluated for `DIRECT`.
         router.set_local(std::collections::HashSet::new());
-        router.mutate_policy(|p| p.dns = None);
+        router.mutate_policy(|p| {
+            let direct: crate::egress::Outbound = serde_json::from_value(json!({
+                "tag": "DIRECT",
+                "protocol": "freedom",
+                "settings": {"domainStrategy": "UseIP"}
+            }))
+            .unwrap();
+            p.outbounds.insert(
+                Arc::from("DIRECT"),
+                Arc::new(Egress::compile(direct).unwrap()),
+            );
+            p.refresh_default_egress();
+        });
         release_tx.send(()).unwrap();
         let denied = match routing_future.await {
             Ok(route) => panic!(
@@ -4560,6 +4955,88 @@ mod tests {
         assert!(
             format!("{denied:#}").contains("not permitted"),
             "{denied:#}"
+        );
+        dns_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_dropping_dns_during_flight_does_not_reuse_configured_answer_as_system_dns() {
+        use hickory_proto::op::{Message, MessageType};
+        use hickory_proto::rr::{RData, Record, rdata::A};
+
+        let dns_socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dns_addr = dns_socket.local_addr().unwrap();
+        let (queried_tx, queried_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let dns_task = tokio::spawn(async move {
+            let mut packet = [0u8; 512];
+            let (size, peer) = dns_socket.recv_from(&mut packet).await.unwrap();
+            let mut reply = Message::from_vec(&packet[..size]).unwrap();
+            let question = reply.queries[0].clone();
+            reply.metadata.message_type = MessageType::Response;
+            reply.add_answer(Record::from_rdata(
+                question.name().clone(),
+                60,
+                RData::A(A(Ipv4Addr::new(10, 9, 8, 7))),
+            ));
+            queried_tx.send(()).unwrap();
+            let _ = release_rx.await;
+            dns_socket
+                .send_to(&reply.to_vec().unwrap(), peer)
+                .await
+                .unwrap();
+        });
+
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(json!([
+            {"tag": "DIRECT", "protocol": "freedom"}
+        ]))
+        .unwrap();
+        let dns_config: crate::dns::Config = serde_json::from_value(json!({
+            "servers": [{"address": "127.0.0.1", "port": dns_addr.port()}],
+            "queryStrategy": "UseIPv4"
+        }))
+        .unwrap();
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPOnDemand",
+            "rules": [{
+                "type": "field", "ip": ["10.0.0.0/8"], "outboundTag": "DIRECT"
+            }]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, Some(dns_config)).unwrap();
+        router.insert_local("in".into());
+        let target = Target {
+            host: Host::Name("dropped-dns-while-resolving.invalid".into()),
+            port: 80,
+        };
+        let flow = Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "192.0.2.5:2000".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+        let sniffing = Sniffing::default();
+        let detected = Detected::default();
+        let routing_future = router.route(&target, "tcp", flow, &sniffing, &detected);
+        tokio::pin!(routing_future);
+        tokio::select! {
+            _ = queried_rx => {}
+            result = &mut routing_future => {
+                panic!("route completed before DNS was released: {:?}", result.map(|r| r.addresses));
+            }
+        }
+        // Dropping `dns` while a configured-DNS lookup is in flight must NOT
+        // treat the stale configured-DNS answer (`10.9.8.7`) as a prefetched
+        // system-DNS answer, even for a local inbound.
+        router.mutate_policy(|p| p.dns = None);
+        release_tx.send(()).unwrap();
+        let result = routing_future.await;
+        assert!(
+            result.is_err(),
+            "stale configured-DNS answer must not be forwarded as prefetched system DNS: {:?}",
+            result.map(|r| r.addresses)
         );
         dns_task.await.unwrap();
     }
@@ -6308,5 +6785,613 @@ mod tests {
             ]),
             Some(1)
         );
+    }
+
+    #[tokio::test]
+    async fn sniffed_ip_literal_does_not_override_or_bypass_ip_block_rule() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({
+                "tag": "DEFAULT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "BLOCK",
+                "protocol": "blackhole"
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "AsIs",
+            "rules": [
+                {
+                    "type": "field",
+                    "ip": ["10.0.0.0/8", "127.0.0.0/8"],
+                    "outboundTag": "BLOCK"
+                }
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, None).unwrap();
+        let sniffing: Sniffing = serde_json::from_value(json!({
+            "enabled": true,
+            "destOverride": ["http", "tls"],
+            "routeOnly": false
+        }))
+        .unwrap();
+        let flow = Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "127.0.0.1:45000".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+
+        // Live HTTP sniff with IPv4 Host literal must NOT bypass private IP block rule.
+        let mut req =
+            std::io::Cursor::new(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n".as_slice());
+        let (_prefix, http_det) = sniffing.tcp(&mut req).await.unwrap();
+        assert_eq!(http_det.protocol, "http");
+        let private_target = Target {
+            host: Host::Ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            port: 80,
+        };
+        let err = router
+            .route(&private_target, "tcp", flow, &sniffing, &http_det)
+            .await
+            .err()
+            .expect("private IP with spoofed HTTP Host IP literal must be blocked");
+        assert!(err.to_string().contains("blocked"), "unexpected err: {err}");
+
+        // TLS SNI containing an IP literal must also preserve initial_ip and stay blocked.
+        let tls_ip_det = Detected {
+            protocol: "tls",
+            domain: Some("10.42.0.243".into()),
+        };
+        assert!(
+            router
+                .route(&private_target, "tcp", flow, &sniffing, &tls_ip_det)
+                .await
+                .is_err(),
+            "private IP with spoofed TLS IP literal SNI must be blocked"
+        );
+
+        // Public IP with IPv4 HTTP Host literal must keep Host::Ip rather than overriding to Host::Name.
+        let public_target = Target {
+            host: Host::Ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+            port: 80,
+        };
+        let route = router
+            .route(&public_target, "tcp", flow, &sniffing, &http_det)
+            .await
+            .unwrap();
+        assert_eq!(route.tag.as_ref(), "DEFAULT");
+        assert_eq!(route.target, public_target);
+    }
+
+    #[tokio::test]
+    async fn rule_set_ip_rules_trigger_dns_under_ip_if_non_match_and_ip_on_demand() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrust-routing-h1-srs-ip-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ip_srs = dir.join("geoip-ru.json");
+        std::fs::write(
+            &ip_srs,
+            r#"{"version": 1, "rules": [{"ip_cidr": ["95.161.221.0/24"]}]}"#,
+        )
+        .unwrap();
+
+        let make_outbounds = || -> Vec<Outbound> {
+            vec![
+                serde_json::from_value(json!({
+                    "tag": "DEFAULT",
+                    "protocol": "socks",
+                    "settings": {"address": "127.0.0.1", "port": 1}
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "tag": "DIRECT",
+                    "protocol": "socks",
+                    "settings": {"address": "127.0.0.1", "port": 2}
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "tag": "EXIT",
+                    "protocol": "socks",
+                    "settings": {"address": "127.0.0.1", "port": 3}
+                }))
+                .unwrap(),
+            ]
+        };
+        let make_dns = || -> dns::Config {
+            serde_json::from_value(json!({
+                "hosts": {
+                    "ru.example": "95.161.221.10",
+                    "us.example": "8.8.8.8"
+                }
+            }))
+            .unwrap()
+        };
+        let flow = Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "127.0.0.1:45001".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+
+        for strategy in ["IPIfNonMatch", "IPOnDemand"] {
+            let routing: RoutingConfig = serde_json::from_value(json!({
+                "domainStrategy": strategy,
+                "ruleSet": [{
+                    "tag": "geoip-ru",
+                    "type": "local",
+                    "format": "source",
+                    "path": ip_srs.to_string_lossy()
+                }],
+                "rules": [{
+                    "type": "field",
+                    "ruleSet": ["geoip-ru"],
+                    "outboundTag": "EXIT"
+                }]
+            }))
+            .unwrap();
+            let router = Router::new(routing, make_outbounds(), None, Some(make_dns())).unwrap();
+            assert!(
+                router.policy.read().unwrap().has_ip_rules(),
+                "{strategy}: has_ip_rules must be true for IP-based ruleSet"
+            );
+
+            let ru_target = Target {
+                host: Host::Name("ru.example".to_owned()),
+                port: 443,
+            };
+            let ru_route = router
+                .route(
+                    &ru_target,
+                    "tcp",
+                    flow,
+                    &Sniffing::default(),
+                    &Detected::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                ru_route.tag.as_ref(),
+                "EXIT",
+                "{strategy}: ru.example must resolve DNS and match IP ruleSet"
+            );
+
+            let us_target = Target {
+                host: Host::Name("us.example".to_owned()),
+                port: 443,
+            };
+            let us_route = router
+                .route(
+                    &us_target,
+                    "tcp",
+                    flow,
+                    &Sniffing::default(),
+                    &Detected::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                us_route.tag.as_ref(),
+                "DEFAULT",
+                "{strategy}: us.example must fall through to DEFAULT"
+            );
+        }
+
+        // Priority check under IPIfNonMatch: ruleSet IP rule at index 0 beats pure IP rule at index 1,
+        // and pure IP rule at index 0 beats ruleSet IP rule at index 1.
+        let prio_rs_first: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPIfNonMatch",
+            "ruleSet": [{
+                "tag": "geoip-ru",
+                "type": "local",
+                "format": "source",
+                "path": ip_srs.to_string_lossy()
+            }],
+            "rules": [
+                { "type": "field", "ruleSet": ["geoip-ru"], "outboundTag": "EXIT" },
+                { "type": "field", "ip": ["95.161.221.0/24"], "outboundTag": "DIRECT" }
+            ]
+        }))
+        .unwrap();
+        let router_rs_first =
+            Router::new(prio_rs_first, make_outbounds(), None, Some(make_dns())).unwrap();
+        let ru_target = Target {
+            host: Host::Name("ru.example".to_owned()),
+            port: 443,
+        };
+        assert_eq!(
+            router_rs_first
+                .route(
+                    &ru_target,
+                    "tcp",
+                    flow,
+                    &Sniffing::default(),
+                    &Detected::default(),
+                )
+                .await
+                .unwrap()
+                .tag
+                .as_ref(),
+            "EXIT"
+        );
+
+        let prio_ip_first: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPIfNonMatch",
+            "ruleSet": [{
+                "tag": "geoip-ru",
+                "type": "local",
+                "format": "source",
+                "path": ip_srs.to_string_lossy()
+            }],
+            "rules": [
+                { "type": "field", "ip": ["95.161.221.0/24"], "outboundTag": "DIRECT" },
+                { "type": "field", "ruleSet": ["geoip-ru"], "outboundTag": "EXIT" }
+            ]
+        }))
+        .unwrap();
+        let router_ip_first =
+            Router::new(prio_ip_first, make_outbounds(), None, Some(make_dns())).unwrap();
+        assert_eq!(
+            router_ip_first
+                .route(
+                    &ru_target,
+                    "tcp",
+                    flow,
+                    &Sniffing::default(),
+                    &Detected::default(),
+                )
+                .await
+                .unwrap()
+                .tag
+                .as_ref(),
+            "DIRECT"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rule_set_process_cond_enables_has_process_rules() {
+        let dir = std::env::temp_dir().join(format!(
+            "xrust-routing-h2-srs-proc-test-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let proc_srs = dir.join("proc.json");
+        std::fs::write(
+            &proc_srs,
+            r#"{"version": 1, "rules": [{"process_name": ["curl"]}]}"#,
+        )
+        .unwrap();
+
+        let router = test_router(json!({
+            "ruleSet": [{
+                "tag": "proc-set",
+                "type": "local",
+                "format": "source",
+                "path": proc_srs.to_string_lossy()
+            }],
+            "rules": [{
+                "type": "field",
+                "ruleTag": "rs-proc",
+                "ruleSet": ["proc-set"],
+                "outboundTag": "EXIT"
+            }]
+        }));
+        assert!(
+            router.has_process_rules(),
+            "ruleSet with process_name condition must enable has_process_rules()"
+        );
+        assert!(router.remove_rule("rs-proc"));
+        assert!(
+            !router.has_process_rules(),
+            "removing the ruleSet rule must disable has_process_rules()"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn live_http_sniffed_attrs_match_routing_rules() {
+        let router = test_router(json!({
+            "rules": [{
+                "type": "field",
+                "attrs": {
+                    ":method": "^GET$",
+                    ":path": "^/api/v[0-9]+",
+                    "User-Agent": "curl/"
+                },
+                "outboundTag": "EXIT"
+            }]
+        }));
+        let sniffing: Sniffing = serde_json::from_value(json!({
+            "enabled": true,
+            "destOverride": ["http"]
+        }))
+        .unwrap();
+        let flow = Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "127.0.0.1:45002".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+        let target = Target {
+            host: Host::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            port: 80,
+        };
+
+        let mut matching_wire = std::io::Cursor::new(
+            b"GET /api/v2/status HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: curl/8.5.0\r\n\r\n"
+                .as_slice(),
+        );
+        let (_prefix, det_match) = sniffing.tcp(&mut matching_wire).await.unwrap();
+        let route_match = router
+            .route(&target, "tcp", flow, &sniffing, &det_match)
+            .await
+            .unwrap();
+        assert_eq!(route_match.tag.as_ref(), "EXIT");
+
+        let mut non_matching_wire = std::io::Cursor::new(
+            b"POST /api/v2/status HTTP/1.1\r\nHost: api.example.com\r\nUser-Agent: curl/8.5.0\r\n\r\n"
+                .as_slice(),
+        );
+        let (_prefix, det_miss) = sniffing.tcp(&mut non_matching_wire).await.unwrap();
+        let route_miss = router
+            .route(&target, "tcp", flow, &sniffing, &det_miss)
+            .await
+            .unwrap();
+        assert_eq!(route_miss.tag.as_ref(), "DEFAULT");
+    }
+
+    #[test]
+    fn add_and_remove_outbound_update_balancers_and_observer() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({
+                "tag": "DEFAULT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "proxy-a",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 2}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "proxy-b",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 3}
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "balancers": [{
+                "tag": "bal",
+                "selector": ["proxy-"],
+                "fallbackTag": "proxy-b",
+                "strategy": {"type": "roundRobin"}
+            }],
+            "rules": [{
+                "type": "field",
+                "port": "443",
+                "balancerTag": "bal"
+            }]
+        }))
+        .unwrap();
+        let mut router = Router::new(routing, outbounds, None, None).unwrap();
+        let obs_cfg: ObservatoryConfig = serde_json::from_value(json!({
+            "subjectSelector": ["proxy-"],
+            "probeUrl": "https://example.com/generate_204",
+            "probeInterval": "60s"
+        }))
+        .unwrap();
+        router.observe(obs_cfg);
+
+        // Pin override to proxy-a, then remove proxy-a: override clears, balancer drops proxy-a,
+        // observer stops tracking proxy-a.
+        router.override_balancer_target("bal", "proxy-a").unwrap();
+        assert!(router.observer().unwrap().tracks("proxy-a"));
+        assert!(router.remove_outbound("proxy-a"));
+        let (ov, targets) = router.balancer_info("bal").unwrap();
+        assert_eq!(ov, None, "stale override for removed outbound must clear");
+        assert!(
+            !targets.iter().any(|t| t == "proxy-a"),
+            "removed outbound must not remain in balancer targets: {targets:?}"
+        );
+        assert!(targets.iter().any(|t| t == "proxy-b"));
+        assert!(!router.observer().unwrap().tracks("proxy-a"));
+        assert!(router.observer().unwrap().tracks("proxy-b"));
+
+        // Add proxy-c matching selector "proxy-": balancer and observer both pick it up.
+        let proxy_c: Outbound = serde_json::from_value(json!({
+            "tag": "proxy-c",
+            "protocol": "socks",
+            "settings": {"address": "127.0.0.1", "port": 4}
+        }))
+        .unwrap();
+        router.add_outbound(proxy_c).unwrap();
+        assert!(router.observer().unwrap().tracks("proxy-c"));
+        // Remove proxy-b so proxy-c is the sole remaining balancer member.
+        assert!(router.remove_outbound("proxy-b"));
+        let (_ov2, targets2) = router.balancer_info("bal").unwrap();
+        assert_eq!(targets2, vec!["proxy-c".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn test_route_handles_uppercase_network_multi_ip_and_domain_strategy() {
+        let outbounds: Vec<Outbound> = vec![
+            serde_json::from_value(json!({
+                "tag": "DEFAULT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "DIRECT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 2}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "tag": "EXIT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 3}
+            }))
+            .unwrap(),
+        ];
+        let dns_cfg: dns::Config = serde_json::from_value(json!({
+            "hosts": {
+                "resolved.example": "198.51.100.7"
+            }
+        }))
+        .unwrap();
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "domainStrategy": "IPIfNonMatch",
+            "rules": [
+                { "type": "field", "network": "udp", "port": "53", "outboundTag": "DIRECT" },
+                { "type": "field", "source": ["192.168.50.0/24"], "outboundTag": "EXIT" },
+                { "type": "field", "localIP": ["172.20.0.0/16"], "outboundTag": "EXIT" },
+                { "type": "field", "ip": ["198.51.100.0/24"], "outboundTag": "EXIT" }
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing, outbounds, None, Some(dns_cfg)).unwrap();
+
+        let base_event = || RoutingEvent {
+            inbound_tag: "in".into(),
+            network: "TCP".into(),
+            source_ips: Vec::new(),
+            target_ips: Vec::new(),
+            source_port: 0,
+            target_port: 443,
+            target_domain: String::new(),
+            protocol: String::new(),
+            user: String::new(),
+            attributes: HashMap::new(),
+            outbound_group_tags: Vec::new(),
+            outbound_tag: String::new(),
+            local_ips: Vec::new(),
+            local_port: 0,
+            vless_route: 0,
+            user_level: 0,
+        };
+
+        // 1. Uppercase "UDP" matches lowercase "udp" rule.
+        let mut udp_ev = base_event();
+        udp_ev.network = "UDP".into();
+        udp_ev.target_port = 53;
+        assert_eq!(
+            router.test_route(udp_ev, false).await.unwrap().outbound_tag,
+            "DIRECT"
+        );
+
+        // 2. Multi-IP target_ips matches second IP.
+        let mut multi_target = base_event();
+        multi_target.target_ips = vec![
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 9)),
+        ];
+        assert_eq!(
+            router
+                .test_route(multi_target, false)
+                .await
+                .unwrap()
+                .outbound_tag,
+            "EXIT"
+        );
+
+        // 3. Multi-IP source_ips and local_ips match second IP.
+        let mut multi_src = base_event();
+        multi_src.source_ips = vec![
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(192, 168, 50, 7)),
+        ];
+        assert_eq!(
+            router
+                .test_route(multi_src, false)
+                .await
+                .unwrap()
+                .outbound_tag,
+            "EXIT"
+        );
+
+        let mut multi_local = base_event();
+        multi_local.local_ips = vec![
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(172, 20, 1, 5)),
+        ];
+        assert_eq!(
+            router
+                .test_route(multi_local, false)
+                .await
+                .unwrap()
+                .outbound_tag,
+            "EXIT"
+        );
+
+        // 4. IPIfNonMatch resolves target_domain when target_ips is empty.
+        let mut dns_ev = base_event();
+        dns_ev.target_domain = "resolved.example".into();
+        assert_eq!(
+            router.test_route(dns_ev, false).await.unwrap().outbound_tag,
+            "EXIT"
+        );
+    }
+
+    #[test]
+    fn unknown_rule_set_tag_fails_config_validation() {
+        let outbounds = vec![
+            serde_json::from_value(json!({
+                "tag": "DEFAULT",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1}
+            }))
+            .unwrap(),
+        ];
+        let routing: RoutingConfig = serde_json::from_value(json!({
+            "rules": [{
+                "type": "field",
+                "ruleSet": ["geoip-typo"],
+                "outboundTag": "DEFAULT"
+            }]
+        }))
+        .unwrap();
+        let err = Router::new(routing, outbounds, None, None)
+            .err()
+            .expect("unknown ruleSet tag must fail validation");
+        assert!(
+            err.to_string().contains("unknown ruleSet"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn is_proxy_egress_distinguishes_proxy_and_non_proxy_variants() {
+        assert!(!Router::is_proxy_egress(&Egress::Block));
+        assert!(!Router::is_proxy_egress(&Egress::BlockHttp));
+        assert!(!Router::is_proxy_egress(&Egress::Loopback("in2".into())));
+        let socks = Egress::compile(
+            serde_json::from_value(json!({
+                "tag": "s",
+                "protocol": "socks",
+                "settings": {"address": "127.0.0.1", "port": 1080}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(Router::is_proxy_egress(&socks));
     }
 }

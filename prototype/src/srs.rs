@@ -38,6 +38,9 @@ pub const SRS_MAGIC: [u8; 3] = *b"SRS";
 /// Maximum decompressed `.srs` payload size (64 MiB) to guard against zip bombs.
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum logical-rule nesting depth in binary `.srs` and JSON source rule-sets.
+const MAX_RULE_DEPTH: usize = 64;
+
 /// Default remote rule-set refresh interval (24 hours).
 const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -74,7 +77,6 @@ const ITEM_PROCESS_PATH_REGEX: u8 = 17;
 const ITEM_NETWORK_TYPE: u8 = 18;
 const ITEM_NETWORK_IS_EXPENSIVE: u8 = 19;
 const ITEM_NETWORK_IS_CONSTRAINED: u8 = 20;
-const ITEM_PROTOCOL: u8 = 21;
 const ITEM_FINAL: u8 = 0xFF;
 
 // ============================================================================
@@ -167,6 +169,7 @@ pub struct RuleSet {
     version: u8,
     rules: Box<[HeadlessRule]>,
     has_dst_ip_cond: bool,
+    has_process_cond: bool,
 }
 
 impl RuleSet {
@@ -186,13 +189,15 @@ impl RuleSet {
             usize::try_from(reader.read_uvarint()?).context("SRS rule count overflow")?;
         let mut rules = Vec::with_capacity(rule_count.min(4096));
         for _ in 0..rule_count {
-            rules.push(parse_headless_rule(&mut reader, version)?);
+            rules.push(parse_headless_rule(&mut reader, version, 0)?);
         }
         let has_dst_ip_cond = rules.iter().any(HeadlessRule::has_dst_ip_cond);
+        let has_process_cond = rules.iter().any(HeadlessRule::has_process_cond);
         Ok(Self {
             version,
             rules: rules.into_boxed_slice(),
             has_dst_ip_cond,
+            has_process_cond,
         })
     }
 
@@ -233,19 +238,21 @@ impl RuleSet {
             + other_rules.len();
         let mut rules = Vec::with_capacity(total);
         if let Some(raw) = coalesced_domain {
-            rules.push(compile_source_rule(raw)?);
+            rules.push(compile_source_rule(raw, 0)?);
         }
         if let Some(raw) = coalesced_ip {
-            rules.push(compile_source_rule(raw)?);
+            rules.push(compile_source_rule(raw, 0)?);
         }
         for raw in other_rules {
-            rules.push(compile_source_rule(raw)?);
+            rules.push(compile_source_rule(raw, 0)?);
         }
         let has_dst_ip_cond = rules.iter().any(HeadlessRule::has_dst_ip_cond);
+        let has_process_cond = rules.iter().any(HeadlessRule::has_process_cond);
         Ok(Self {
             version,
             rules: rules.into_boxed_slice(),
             has_dst_ip_cond,
+            has_process_cond,
         })
     }
 
@@ -295,6 +302,12 @@ impl RuleSet {
     #[inline]
     pub fn has_dst_ip_cond(&self) -> bool {
         self.has_dst_ip_cond
+    }
+
+    /// Returns `true` if any rule in this rule-set checks `process_name` or `package_name`.
+    #[inline]
+    pub fn has_process_cond(&self) -> bool {
+        self.has_process_cond
     }
 
     /// Returns `true` if any top-level headless rule matches `query`.
@@ -367,8 +380,35 @@ impl HeadlessRule {
 
     fn has_dst_ip_cond(&self) -> bool {
         match self {
-            Self::Default(rule) => rule.has_ip_cond,
-            Self::Logical(rule) => rule.rules.iter().any(HeadlessRule::has_dst_ip_cond),
+            Self::Default(rule) => !rule.has_unsupported_cond && rule.has_ip_cond,
+            Self::Logical(rule) => {
+                !rule.has_unsupported_cond
+                    && !rule.rules.is_empty()
+                    && !(rule.invert && rule.has_unsupported_child)
+                    && rule.rules.iter().any(HeadlessRule::has_dst_ip_cond)
+            }
+        }
+    }
+
+    fn has_process_cond(&self) -> bool {
+        match self {
+            Self::Default(rule) => {
+                !rule.has_unsupported_cond
+                    && (rule.has_process_name_cond || rule.has_package_name_cond)
+            }
+            Self::Logical(rule) => {
+                !rule.has_unsupported_cond
+                    && !rule.rules.is_empty()
+                    && !(rule.invert && rule.has_unsupported_child)
+                    && rule.rules.iter().any(HeadlessRule::has_process_cond)
+            }
+        }
+    }
+
+    fn has_unsupported_cond(&self) -> bool {
+        match self {
+            Self::Default(rule) => rule.has_unsupported_cond,
+            Self::Logical(rule) => rule.has_unsupported_cond || rule.has_unsupported_child,
         }
     }
 }
@@ -383,10 +423,18 @@ struct LogicalRule {
     mode: LogicalMode,
     rules: Box<[HeadlessRule]>,
     invert: bool,
+    has_unsupported_cond: bool,
+    has_unsupported_child: bool,
 }
 
 impl LogicalRule {
     fn matches(&self, query: &SrsQuery<'_>) -> bool {
+        if self.has_unsupported_cond || self.rules.is_empty() {
+            return false;
+        }
+        if self.invert && self.has_unsupported_child {
+            return false;
+        }
         let matched = match self.mode {
             LogicalMode::And => self.rules.iter().all(|r| r.matches(query)),
             LogicalMode::Or => self.rules.iter().any(|r| r.matches(query)),
@@ -510,15 +558,27 @@ struct DefaultRule {
     has_source_ip_cond: bool,
     has_port_cond: bool,
     has_source_port_cond: bool,
+    has_network_cond: bool,
+    has_protocol_cond: bool,
+    has_process_name_cond: bool,
+    has_package_name_cond: bool,
+    has_unsupported_cond: bool,
+    has_any_cond: bool,
 }
 
 impl DefaultRule {
     fn matches(&self, query: &SrsQuery<'_>) -> bool {
+        if self.has_unsupported_cond || !self.has_any_cond {
+            return false;
+        }
         let matched = self.matches_raw(query);
         if self.invert { !matched } else { matched }
     }
 
     fn matches_raw(&self, query: &SrsQuery<'_>) -> bool {
+        if self.has_unsupported_cond || !self.has_any_cond {
+            return false;
+        }
         // Evaluate cheap scalar and presence guards before expensive IP/domain matchers.
         if self.has_port_cond && !self.ports.matches(query.dst_port) {
             return false;
@@ -535,7 +595,7 @@ impl DefaultRule {
         if self.has_domain_cond && query.domain.is_none() {
             return false;
         }
-        if self.network_mask != 0 || !self.other_networks.is_empty() {
+        if self.has_network_cond {
             let bit = if query.network.eq_ignore_ascii_case("tcp") {
                 NET_TCP
             } else if query.network.eq_ignore_ascii_case("udp") {
@@ -553,7 +613,7 @@ impl DefaultRule {
                 return false;
             }
         }
-        if !self.protocols.is_empty()
+        if self.has_protocol_cond
             && !self
                 .protocols
                 .iter()
@@ -561,7 +621,7 @@ impl DefaultRule {
         {
             return false;
         }
-        if !self.process_names.is_empty() {
+        if self.has_process_name_cond {
             let Some(proc_name) = query.process_name else {
                 return false;
             };
@@ -569,7 +629,7 @@ impl DefaultRule {
                 return false;
             }
         }
-        if !self.package_names.is_empty() {
+        if self.has_package_name_cond {
             let Some(pkg) = query.package_name else {
                 return false;
             };
@@ -1358,16 +1418,28 @@ impl<'a> BinReader<'a> {
     }
 }
 
-fn parse_headless_rule(reader: &mut BinReader<'_>, version: u8) -> Result<HeadlessRule> {
+fn parse_headless_rule(
+    reader: &mut BinReader<'_>,
+    version: u8,
+    depth: usize,
+) -> Result<HeadlessRule> {
+    ensure!(
+        depth <= MAX_RULE_DEPTH,
+        "SRS rule nesting exceeds maximum depth ({MAX_RULE_DEPTH})"
+    );
     let mode = reader.read_u8()?;
     match mode {
         RULE_TYPE_DEFAULT => parse_default_rule(reader, version).map(HeadlessRule::Default),
-        RULE_TYPE_LOGICAL => parse_logical_rule(reader, version).map(HeadlessRule::Logical),
+        RULE_TYPE_LOGICAL => parse_logical_rule(reader, version, depth).map(HeadlessRule::Logical),
         other => bail!("unknown SRS rule type: {other}"),
     }
 }
 
-fn parse_logical_rule(reader: &mut BinReader<'_>, version: u8) -> Result<LogicalRule> {
+fn parse_logical_rule(
+    reader: &mut BinReader<'_>,
+    version: u8,
+    depth: usize,
+) -> Result<LogicalRule> {
     let mode = match reader.read_u8()? {
         LOGICAL_MODE_AND => LogicalMode::And,
         LOGICAL_MODE_OR => LogicalMode::Or,
@@ -1376,27 +1448,37 @@ fn parse_logical_rule(reader: &mut BinReader<'_>, version: u8) -> Result<Logical
     let count = usize::try_from(reader.read_uvarint()?).context("SRS sub-rule count overflow")?;
     let mut rules = Vec::with_capacity(count.min(256));
     for _ in 0..count {
-        rules.push(parse_headless_rule(reader, version)?);
+        rules.push(parse_headless_rule(reader, version, depth + 1)?);
     }
     let invert = reader.read_bool()?;
+    let has_unsupported_child = rules.iter().any(HeadlessRule::has_unsupported_cond);
     Ok(LogicalRule {
         mode,
         rules: rules.into_boxed_slice(),
         invert,
+        has_unsupported_cond: false,
+        has_unsupported_child,
     })
 }
 
 fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<DefaultRule> {
     let mut networks_raw: Vec<String> = Vec::new();
-    let mut protocols: Vec<Box<str>> = Vec::new();
     let mut domain_succinct: Option<SuccinctDomainSet> = None;
     let mut domain_trie = DomainTrie::new();
     let mut domain_keywords: Vec<Box<str>> = Vec::new();
     let mut domain_regex_patterns: Vec<String> = Vec::new();
     let mut ip_builder = IpRangeSetBuilder::default();
     let mut src_ip_builder = IpRangeSetBuilder::default();
+    let mut has_domain_cond = false;
     let mut has_ip_cond = false;
     let mut has_source_ip_cond = false;
+    let mut has_port_cond = false;
+    let mut has_source_port_cond = false;
+    let mut has_network_cond = false;
+    let mut has_process_name_cond = false;
+    let mut has_package_name_cond = false;
+    let mut has_unsupported_cond = false;
+    let mut has_any_cond = false;
     let mut ports: Vec<u16> = Vec::new();
     let mut port_ranges: Vec<(u16, u16)> = Vec::new();
     let mut source_ports: Vec<u16> = Vec::new();
@@ -1413,9 +1495,13 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
                 for _ in 0..count {
                     let _ = reader.read_u16_be()?;
                 }
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             ITEM_NETWORK => {
                 networks_raw.extend(reader.read_string_list()?);
+                has_network_cond = true;
+                has_any_cond = true;
             }
             ITEM_DOMAIN => {
                 let matcher_ver = reader.read_u8()?;
@@ -1448,77 +1534,95 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
                     }
                     other => bail!("unsupported SRS domain matcher version: {other}"),
                 }
+                has_domain_cond = true;
+                has_any_cond = true;
             }
             ITEM_DOMAIN_KEYWORD => {
                 for kw in reader.read_string_list()? {
                     domain_keywords.push(kw.to_ascii_lowercase().into_boxed_str());
                 }
+                has_domain_cond = true;
+                has_any_cond = true;
             }
             ITEM_DOMAIN_REGEX => {
                 domain_regex_patterns.extend(reader.read_string_list()?);
+                has_domain_cond = true;
+                has_any_cond = true;
             }
             ITEM_SOURCE_IP_CIDR => {
                 read_ip_set(reader, &mut src_ip_builder)?;
                 has_source_ip_cond = true;
+                has_any_cond = true;
             }
             ITEM_IP_CIDR => {
                 read_ip_set(reader, &mut ip_builder)?;
                 has_ip_cond = true;
+                has_any_cond = true;
             }
             ITEM_SOURCE_PORT => {
                 let count = usize::try_from(reader.read_uvarint()?)?;
                 for _ in 0..count {
                     source_ports.push(reader.read_u16_be()?);
                 }
+                has_source_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_SOURCE_PORT_RANGE => {
-                let count = usize::try_from(reader.read_uvarint()?)?;
-                for _ in 0..count {
-                    let lo = reader.read_u16_be()?;
-                    let hi = reader.read_u16_be()?;
-                    source_port_ranges.push((lo, hi));
+                for raw in reader.read_string_list()? {
+                    source_port_ranges.push(parse_port_range_str(&raw)?);
                 }
+                has_source_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_PORT => {
                 let count = usize::try_from(reader.read_uvarint()?)?;
                 for _ in 0..count {
                     ports.push(reader.read_u16_be()?);
                 }
+                has_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_PORT_RANGE => {
-                let count = usize::try_from(reader.read_uvarint()?)?;
-                for _ in 0..count {
-                    let lo = reader.read_u16_be()?;
-                    let hi = reader.read_u16_be()?;
-                    port_ranges.push((lo, hi));
+                for raw in reader.read_string_list()? {
+                    port_ranges.push(parse_port_range_str(&raw)?);
                 }
+                has_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_PROCESS_NAME => {
                 for s in reader.read_string_list()? {
                     process_names.push(s.into_boxed_str());
                 }
+                has_process_name_cond = true;
+                has_any_cond = true;
             }
             ITEM_PROCESS_PATH | ITEM_WIFI_SSID | ITEM_WIFI_BSSID | ITEM_PROCESS_PATH_REGEX => {
                 let _ = reader.read_string_list()?;
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             ITEM_PACKAGE_NAME => {
                 for s in reader.read_string_list()? {
                     package_names.push(s.into_boxed_str());
                 }
+                has_package_name_cond = true;
+                has_any_cond = true;
             }
             ITEM_ADGUARD_DOMAIN => {
                 let _ver = reader.read_u8()?;
                 let _ = read_succinct_set(reader)?;
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             ITEM_NETWORK_TYPE => {
                 let count = usize::try_from(reader.read_uvarint()?)?;
                 let _ = reader.read_exact(count)?;
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
-            ITEM_NETWORK_IS_EXPENSIVE | ITEM_NETWORK_IS_CONSTRAINED => {}
-            ITEM_PROTOCOL => {
-                for s in reader.read_string_list()? {
-                    protocols.push(s.into_boxed_str());
-                }
+            ITEM_NETWORK_IS_EXPENSIVE | ITEM_NETWORK_IS_CONSTRAINED => {
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             other => bail!("unknown SRS rule item type: {other}"),
         }
@@ -1540,13 +1644,6 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
         .transpose()
         .context("invalid regex in SRS domain_regex")?;
 
-    let has_domain_cond = domain_succinct.is_some()
-        || !domain_trie.is_empty()
-        || !domain_keywords.is_empty()
-        || domain_keyword_set.is_some()
-        || domain_regex.is_some();
-    let has_port_cond = !ports.is_empty() || !port_ranges.is_empty();
-    let has_source_port_cond = !source_ports.is_empty() || !source_port_ranges.is_empty();
     let ports = SrsPortMatcher::from_parts(ports, port_ranges);
     let source_ports = SrsPortMatcher::from_parts(source_ports, source_port_ranges);
 
@@ -1554,7 +1651,7 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
         invert,
         network_mask,
         other_networks,
-        protocols: protocols.into_boxed_slice(),
+        protocols: Box::default(),
         domain_succinct,
         domain_trie,
         domain_keywords,
@@ -1571,6 +1668,12 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
         has_source_ip_cond,
         has_port_cond,
         has_source_port_cond,
+        has_network_cond,
+        has_protocol_cond: false,
+        has_process_name_cond,
+        has_package_name_cond,
+        has_unsupported_cond,
+        has_any_cond,
     })
 }
 
@@ -1719,6 +1822,8 @@ struct SourceRule {
     process_name: OneOrMany<String>,
     #[serde(default)]
     package_name: OneOrMany<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 fn parse_port_range_str(raw: &str) -> Result<(u16, u16)> {
@@ -1747,9 +1852,16 @@ fn is_logical_source_rule(raw: &SourceRule) -> bool {
         .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
 }
 
+fn is_default_source_rule_type(raw: &SourceRule) -> bool {
+    raw.rule_type
+        .as_deref()
+        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("default"))
+}
+
 fn is_pure_dst_ip_source_rule(raw: &SourceRule) -> bool {
     !raw.invert
-        && !is_logical_source_rule(raw)
+        && is_default_source_rule_type(raw)
+        && raw.extra.is_empty()
         && !raw.ip_cidr.0.is_empty()
         && raw.domain.0.is_empty()
         && raw.domain_suffix.0.is_empty()
@@ -1776,7 +1888,8 @@ fn has_indexable_domain_entry(raw: &str, strip_leading_dot: bool) -> bool {
 
 fn is_pure_domain_source_rule(raw: &SourceRule) -> bool {
     if raw.invert
-        || is_logical_source_rule(raw)
+        || !is_default_source_rule_type(raw)
+        || !raw.extra.is_empty()
         || !raw.ip_cidr.0.is_empty()
         || !raw.source_ip_cidr.0.is_empty()
         || !raw.port.0.is_empty()
@@ -1804,23 +1917,34 @@ fn is_pure_domain_source_rule(raw: &SourceRule) -> bool {
             .any(|s| has_indexable_domain_entry(s, true))
 }
 
-fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
+fn compile_source_rule(raw: SourceRule, depth: usize) -> Result<HeadlessRule> {
+    ensure!(
+        depth <= MAX_RULE_DEPTH,
+        "source rule-set nesting exceeds maximum depth ({MAX_RULE_DEPTH})"
+    );
     if is_logical_source_rule(&raw) {
         let mode = match raw.mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("and") => LogicalMode::And,
             Some("or") => LogicalMode::Or,
             other => bail!("invalid logical rule mode: {other:?}"),
         };
+        let has_unsupported_cond = !raw.extra.is_empty();
         let mut sub_rules = Vec::with_capacity(raw.rules.len());
         for sub in raw.rules {
-            sub_rules.push(compile_source_rule(sub)?);
+            sub_rules.push(compile_source_rule(sub, depth + 1)?);
         }
+        let has_unsupported_child = sub_rules.iter().any(HeadlessRule::has_unsupported_cond);
         return Ok(HeadlessRule::Logical(LogicalRule {
             mode,
             rules: sub_rules.into_boxed_slice(),
             invert: raw.invert,
+            has_unsupported_cond,
+            has_unsupported_child,
         }));
     }
+
+    let has_unsupported_cond = !raw.extra.is_empty() || !is_default_source_rule_type(&raw);
+    let has_raw_domain = !raw.domain.0.is_empty() || !raw.domain_suffix.0.is_empty();
 
     let mut domain_trie = DomainTrie::new();
     for exact in &raw.domain.0 {
@@ -1887,11 +2011,14 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         source_port_ranges.push(parse_port_range_str(&pr)?);
     }
 
+    let has_network_cond = !raw.network.0.is_empty();
     let (network_mask, other_networks) = compile_networks(raw.network.0);
+    let has_protocol_cond = !raw.protocol.0.is_empty();
     let protocols: Vec<Box<str>> = raw
         .protocol
         .0
         .into_iter()
+        .filter(|s| !s.is_empty())
         .map(String::into_boxed_str)
         .collect();
     let process_names: Vec<Box<str>> = raw
@@ -1907,12 +2034,25 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         .map(String::into_boxed_str)
         .collect();
 
-    let has_domain_cond = !domain_trie.is_empty()
+    let has_domain_cond = has_raw_domain
+        || !domain_trie.is_empty()
         || !domain_keywords.is_empty()
         || domain_keyword_set.is_some()
         || domain_regex.is_some();
     let has_port_cond = !ports_raw.is_empty() || !port_ranges.is_empty();
     let has_source_port_cond = !source_ports_raw.is_empty() || !source_port_ranges.is_empty();
+    let has_process_name_cond = !process_names.is_empty();
+    let has_package_name_cond = !package_names.is_empty();
+    let has_any_cond = has_domain_cond
+        || has_ip_cond
+        || has_source_ip_cond
+        || has_port_cond
+        || has_source_port_cond
+        || has_network_cond
+        || has_protocol_cond
+        || has_process_name_cond
+        || has_package_name_cond
+        || has_unsupported_cond;
     let ports = SrsPortMatcher::from_parts(ports_raw, port_ranges);
     let source_ports = SrsPortMatcher::from_parts(source_ports_raw, source_port_ranges);
 
@@ -1937,6 +2077,12 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         has_source_ip_cond,
         has_port_cond,
         has_source_port_cond,
+        has_network_cond,
+        has_protocol_cond,
+        has_process_name_cond,
+        has_package_name_cond,
+        has_unsupported_cond,
+        has_any_cond,
     }))
 }
 
@@ -1973,6 +2119,7 @@ pub(crate) struct RuleSetEntry {
     id: u64,
     generation: AtomicU64,
     has_dst_ip_cond: AtomicBool,
+    has_process_cond: AtomicBool,
     config: RuleSetConfig,
     current: RwLock<Arc<RuleSet>>,
     etag: AsyncMutex<Option<String>>,
@@ -1982,10 +2129,12 @@ pub(crate) struct RuleSetEntry {
 impl RuleSetEntry {
     fn new(config: RuleSetConfig, initial: Arc<RuleSet>, update_interval: Duration) -> Self {
         let has_dst_ip_cond = initial.has_dst_ip_cond();
+        let has_process_cond = initial.has_process_cond();
         Self {
             id: NEXT_RULE_SET_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(1),
             has_dst_ip_cond: AtomicBool::new(has_dst_ip_cond),
+            has_process_cond: AtomicBool::new(has_process_cond),
             config,
             current: RwLock::new(initial),
             etag: AsyncMutex::new(None),
@@ -1995,9 +2144,11 @@ impl RuleSetEntry {
 
     fn swap(&self, new_set: Arc<RuleSet>) {
         let has_dst_ip = new_set.has_dst_ip_cond();
+        let has_process = new_set.has_process_cond();
         let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
         *guard = new_set;
         self.has_dst_ip_cond.store(has_dst_ip, Ordering::Release);
+        self.has_process_cond.store(has_process, Ordering::Release);
         // Release while holding write lock so any reader observing the incremented generation
         // sees the newly swapped RuleSet when refreshing under the read lock.
         self.generation.fetch_add(1, Ordering::Release);
@@ -2022,6 +2173,13 @@ impl RuleSetEntry {
     #[allow(dead_code)]
     pub(crate) fn has_dst_ip_cond(&self) -> bool {
         self.has_dst_ip_cond.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether the currently active [`RuleSet`] checks `process_name` or `package_name`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn has_process_cond(&self) -> bool {
+        self.has_process_cond.load(Ordering::Acquire)
     }
 
     fn ensure_cached_way0<'a>(
@@ -2632,9 +2790,11 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        ensure!(input.len() >= size + 2, "truncated HTTP chunk");
+        let needed = size.checked_add(2).context("HTTP chunk size overflow")?;
+        ensure!(input.len() >= needed, "truncated HTTP chunk");
+        ensure!(&input[size..needed] == b"\r\n", "missing chunk terminator");
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[needed..];
     }
     Ok(out)
 }
@@ -2888,7 +3048,7 @@ fn decode_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, Huff
     let hlit = reader.read_bits(5)? as usize + 257;
     let hdist = reader.read_bits(5)? as usize + 1;
     let hclen = reader.read_bits(4)? as usize + 4;
-    ensure!(hlit <= 286 && hdist <= 30, "invalid dynamic Huffman header");
+    ensure!(hlit <= 286 && hdist <= 32, "invalid dynamic Huffman header");
 
     let mut code_lengths = [0u8; 19];
     for i in 0..hclen {
@@ -2897,7 +3057,7 @@ fn decode_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, Huff
     let code_tree = HuffmanTree::from_lengths(&code_lengths)?;
 
     let total = hlit + hdist;
-    let mut lengths = [0u8; 316];
+    let mut lengths = [0u8; 318];
     let mut len_pos = 0usize;
     while len_pos < total {
         let sym = code_tree.decode(reader)?;
@@ -3157,9 +3317,7 @@ mod tests {
         payload.extend_from_slice(&443u16.to_be_bytes());
 
         payload.push(ITEM_PORT_RANGE);
-        write_uvarint(&mut payload, 1);
-        payload.extend_from_slice(&8000u16.to_be_bytes());
-        payload.extend_from_slice(&8080u16.to_be_bytes());
+        write_str_list(&mut payload, &["8000:8080"]);
 
         // Network: tcp
         payload.push(ITEM_NETWORK);
@@ -4064,5 +4222,331 @@ mod tests {
         assert!(rs.matches_domain("host-kw-c.test"));
         assert!(rs.matches_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
         assert!(rs.matches_ip(IpAddr::V4(Ipv4Addr::new(172, 20, 0, 1))));
+    }
+
+    #[test]
+    fn unsupported_or_empty_or_non_indexable_rules_never_become_match_all() {
+        let probe_query = SrsQuery {
+            domain: Some("example.com"),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            dst_port: 443,
+            src_port: 54321,
+            network: "udp",
+            protocol: "tls",
+            process_name: Some("curl"),
+            package_name: Some("com.example.app"),
+            ..SrsQuery::default()
+        };
+
+        // 1. Binary `.srs` with only ITEM_ADGUARD_DOMAIN
+        let mut p_adguard = Vec::new();
+        write_uvarint(&mut p_adguard, 1);
+        p_adguard.push(RULE_TYPE_DEFAULT);
+        p_adguard.push(ITEM_ADGUARD_DOMAIN);
+        p_adguard.push(1); // matcher version
+        write_uvarint(&mut p_adguard, 0); // leaves
+        write_uvarint(&mut p_adguard, 0); // bitmap
+        write_uvarint(&mut p_adguard, 0); // labels
+        p_adguard.push(ITEM_FINAL);
+        p_adguard.push(0);
+        let rs_adguard = RuleSet::from_srs_bytes(&wrap_srs(2, &p_adguard)).unwrap();
+        assert!(!rs_adguard.matches(&probe_query));
+
+        // 2. Binary `.srs` with only ITEM_QUERY_TYPE (both normal and inverted)
+        for invert in [0u8, 1u8] {
+            let mut p_qt = Vec::new();
+            write_uvarint(&mut p_qt, 1);
+            p_qt.push(RULE_TYPE_DEFAULT);
+            p_qt.push(ITEM_QUERY_TYPE);
+            write_uvarint(&mut p_qt, 1);
+            p_qt.extend_from_slice(&65u16.to_be_bytes());
+            p_qt.push(ITEM_FINAL);
+            p_qt.push(invert);
+            let rs_qt = RuleSet::from_srs_bytes(&wrap_srs(2, &p_qt)).unwrap();
+            assert!(
+                !rs_qt.matches(&probe_query),
+                "ITEM_QUERY_TYPE rule (invert={invert}) must fail closed"
+            );
+        }
+
+        // 3. Binary `.srs` with mixed ITEM_NETWORK ("udp") + ITEM_QUERY_TYPE
+        let mut p_mixed = Vec::new();
+        write_uvarint(&mut p_mixed, 1);
+        p_mixed.push(RULE_TYPE_DEFAULT);
+        p_mixed.push(ITEM_NETWORK);
+        write_str_list(&mut p_mixed, &["udp"]);
+        p_mixed.push(ITEM_QUERY_TYPE);
+        write_uvarint(&mut p_mixed, 1);
+        p_mixed.extend_from_slice(&65u16.to_be_bytes());
+        p_mixed.push(ITEM_FINAL);
+        p_mixed.push(0);
+        let rs_mixed = RuleSet::from_srs_bytes(&wrap_srs(2, &p_mixed)).unwrap();
+        assert!(!rs_mixed.matches(&probe_query));
+
+        // 4. Binary `.srs` with empty rule (both normal and inverted)
+        for invert in [0u8, 1u8] {
+            let mut p_empty = Vec::new();
+            write_uvarint(&mut p_empty, 1);
+            p_empty.push(RULE_TYPE_DEFAULT);
+            p_empty.push(ITEM_FINAL);
+            p_empty.push(invert);
+            let rs_empty = RuleSet::from_srs_bytes(&wrap_srs(2, &p_empty)).unwrap();
+            assert!(
+                !rs_empty.matches(&probe_query),
+                "empty binary rule (invert={invert}) must not match"
+            );
+        }
+
+        // 5. Binary `.srs` with non-indexable ITEM_DOMAIN v2 or empty ITEM_NETWORK
+        let mut p_non_idx = Vec::new();
+        write_uvarint(&mut p_non_idx, 2);
+        p_non_idx.push(RULE_TYPE_DEFAULT);
+        p_non_idx.push(ITEM_DOMAIN);
+        p_non_idx.push(2);
+        write_str_list(&mut p_non_idx, &[".", "a..b"]);
+        write_str_list(&mut p_non_idx, &[""]);
+        p_non_idx.push(ITEM_FINAL);
+        p_non_idx.push(0);
+        p_non_idx.push(RULE_TYPE_DEFAULT);
+        p_non_idx.push(ITEM_NETWORK);
+        write_str_list(&mut p_non_idx, &[""]);
+        p_non_idx.push(ITEM_FINAL);
+        p_non_idx.push(0);
+        let rs_non_idx = RuleSet::from_srs_bytes(&wrap_srs(2, &p_non_idx)).unwrap();
+        assert!(!rs_non_idx.matches(&probe_query));
+
+        // 6. Source JSON with unknown fields, non-indexable domains, empty network/protocol,
+        //    empty rules, inverted unsupported rules, and non-coalescing with pure IP/domain rules.
+        let json = br#"{
+            "version": 2,
+            "rules": [
+                { "query_type": ["HTTPS"] },
+                { "wifi_ssid": ["Office"], "invert": true },
+                { "network": ["udp"], "query_type": [65] },
+                { "ip_cidr": ["1.2.3.0/24"], "wifi_ssid": ["Office"] },
+                { "domain": ["example.com"], "process_path": ["/usr/bin/curl"] },
+                { "domain": ["."] },
+                { "domain_suffix": ["", "a..b"] },
+                { "network": [""] },
+                { "protocol": [""] },
+                {},
+                { "invert": true },
+                {
+                    "type": "logical",
+                    "mode": "or",
+                    "invert": true,
+                    "rules": [{ "wifi_ssid": ["Home"] }]
+                }
+            ]
+        }"#;
+        let rs_json = RuleSet::from_source_json(json).unwrap();
+        assert!(!rs_json.has_dst_ip_cond());
+        assert!(!rs_json.matches(&probe_query));
+        assert!(!rs_json.matches_any_ip(&probe_query, &[IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]));
+    }
+
+    #[test]
+    fn rule_set_and_entry_track_has_process_cond_across_swaps() {
+        let domain_only = RuleSet::from_source_json(
+            br#"{"version":2,"rules":[{"domain_suffix":["example.com"]}]}"#,
+        )
+        .unwrap();
+        assert!(!domain_only.has_process_cond());
+
+        let proc_json =
+            RuleSet::from_source_json(br#"{"version":2,"rules":[{"process_name":["curl"]}]}"#)
+                .unwrap();
+        assert!(proc_json.has_process_cond());
+
+        let pkg_nested = RuleSet::from_source_json(
+            br#"{"version":2,"rules":[{"type":"logical","mode":"and","rules":[{"network":["tcp"]},{"package_name":["org.mozilla.firefox"]}]}]}"#,
+        )
+        .unwrap();
+        assert!(pkg_nested.has_process_cond());
+
+        // Binary `.srs` with ITEM_PROCESS_NAME
+        let mut payload = Vec::new();
+        write_uvarint(&mut payload, 1);
+        payload.push(RULE_TYPE_DEFAULT);
+        payload.push(ITEM_PROCESS_NAME);
+        write_str_list(&mut payload, &["firefox"]);
+        payload.push(ITEM_FINAL);
+        payload.push(0);
+        let proc_bin = RuleSet::from_srs_bytes(&wrap_srs(2, &payload)).unwrap();
+        assert!(proc_bin.has_process_cond());
+
+        let mgr = RuleSetManager::new();
+        mgr.insert("proc-dyn", Arc::new(domain_only));
+        let entry = mgr.entry("proc-dyn").unwrap();
+        assert!(!entry.has_process_cond());
+
+        mgr.insert("proc-dyn", Arc::new(proc_json));
+        assert!(entry.has_process_cond());
+
+        mgr.insert("proc-dyn", Arc::new(pkg_nested));
+        assert!(entry.has_process_cond());
+
+        mgr.insert("proc-dyn", Arc::new(RuleSet::default()));
+        assert!(!entry.has_process_cond());
+    }
+
+    #[test]
+    fn binary_srs_port_ranges_decode_strings_and_reject_tag_21() {
+        // ITEM_PORT_RANGE and ITEM_SOURCE_PORT_RANGE encode `[]string` per sing-box spec.
+        let mut payload = Vec::new();
+        write_uvarint(&mut payload, 1);
+        payload.push(RULE_TYPE_DEFAULT);
+        payload.push(ITEM_PORT_RANGE);
+        write_str_list(&mut payload, &["80:90", "8000:"]);
+        payload.push(ITEM_SOURCE_PORT_RANGE);
+        write_str_list(&mut payload, &[":1024"]);
+        payload.push(ITEM_FINAL);
+        payload.push(0);
+
+        let rs = RuleSet::from_srs_bytes(&wrap_srs(2, &payload)).unwrap();
+        assert!(rs.matches(&SrsQuery {
+            dst_port: 85,
+            src_port: 512,
+            ..SrsQuery::default()
+        }));
+        assert!(rs.matches(&SrsQuery {
+            dst_port: 65535,
+            src_port: 1024,
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            dst_port: 85,
+            src_port: 1025,
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            dst_port: 443,
+            src_port: 512,
+            ..SrsQuery::default()
+        }));
+
+        // Tag 21 does not exist in binary SRS v1-3 (collides with v4 NetworkInterfaceAddress).
+        let mut bad_tag = Vec::new();
+        write_uvarint(&mut bad_tag, 1);
+        bad_tag.push(RULE_TYPE_DEFAULT);
+        bad_tag.push(21);
+        write_str_list(&mut bad_tag, &["tls"]);
+        bad_tag.push(ITEM_FINAL);
+        bad_tag.push(0);
+        assert!(RuleSet::from_srs_bytes(&wrap_srs(3, &bad_tag)).is_err());
+    }
+
+    #[test]
+    fn decode_chunked_body_guards_against_overflow_and_bad_terminator() {
+        assert!(decode_chunked_body(b"FFFFFFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"FFFFFFFFFFFFFFFE\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"3\r\nabcXX0\r\n\r\n").is_err());
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+    }
+
+    #[test]
+    fn logical_rule_nesting_depth_is_bounded() {
+        let build_nested_srs = |depth: usize| -> Vec<u8> {
+            let mut payload = Vec::new();
+            write_uvarint(&mut payload, 1);
+            for _ in 0..depth {
+                payload.push(RULE_TYPE_LOGICAL);
+                payload.push(LOGICAL_MODE_AND);
+                write_uvarint(&mut payload, 1);
+            }
+            payload.push(RULE_TYPE_DEFAULT);
+            payload.push(ITEM_PORT);
+            write_uvarint(&mut payload, 1);
+            payload.extend_from_slice(&443u16.to_be_bytes());
+            payload.push(ITEM_FINAL);
+            payload.push(0);
+            for _ in 0..depth {
+                payload.push(0); // invert = false
+            }
+            wrap_srs(2, &payload)
+        };
+
+        let ok_rs = RuleSet::from_srs_bytes(&build_nested_srs(MAX_RULE_DEPTH)).unwrap();
+        assert!(ok_rs.matches(&SrsQuery {
+            dst_port: 443,
+            ..SrsQuery::default()
+        }));
+        assert!(RuleSet::from_srs_bytes(&build_nested_srs(MAX_RULE_DEPTH + 1)).is_err());
+
+        // Also enforce MAX_RULE_DEPTH on JSON source rule-sets.
+        let mut nested_json = String::from(r#"{"version":2,"rules":["#);
+        for _ in 0..=MAX_RULE_DEPTH {
+            nested_json.push_str(r#"{"type":"logical","mode":"and","rules":["#);
+        }
+        nested_json.push_str(r#"{"port":[443]}"#);
+        for _ in 0..=MAX_RULE_DEPTH {
+            nested_json.push_str("]}");
+        }
+        nested_json.push_str("]}");
+        assert!(RuleSet::from_source_json(nested_json.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn deflate_dynamic_huffman_accepts_hdist_32() {
+        let mut bits = 0u64;
+        let mut nbits = 0u32;
+        let mut stream = Vec::new();
+        let mut push_bits = |val: u32, count: u32| {
+            bits |= u64::from(val) << nbits;
+            nbits += count;
+            while nbits >= 8 {
+                stream.push((bits & 0xFF) as u8);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+
+        push_bits(1, 1); // BFINAL = 1
+        push_bits(2, 2); // BTYPE = 10 (dynamic Huffman)
+        push_bits(0, 5); // HLIT = 257
+        push_bits(31, 5); // HDIST = 32 (max RFC 1951 value)
+        push_bits(14, 4); // HCLEN = 18
+
+        // Code-length alphabet lengths in CODE_LEN_ORDER:
+        // assign length 2 to symbols {0, 1, 2, 18} -> canonical reversed codes:
+        // sym 0 => 0b00, sym 1 => 0b10, sym 2 => 0b01, sym 18 => 0b11.
+        let cl_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+        for sym in cl_order {
+            let len = if matches!(sym, 0 | 1 | 2 | 18) { 2 } else { 0 };
+            push_bits(len, 3);
+        }
+
+        // Literal/length lengths (257 entries):
+        // 0..65 = 0 (repeat 65 via sym 18), 65 ('A') = 2, 66 ('B') = 2,
+        // 67..256 = 0 (138 + 51 via sym 18), 256 (EOB) = 1.
+        push_bits(0b11, 2); // sym 18
+        push_bits(65 - 11, 7);
+        push_bits(0b01, 2); // sym 2 ('A' len=2)
+        push_bits(0b01, 2); // sym 2 ('B' len=2)
+        push_bits(0b11, 2); // sym 18
+        push_bits(138 - 11, 7);
+        push_bits(0b11, 2); // sym 18
+        push_bits(51 - 11, 7);
+        push_bits(0b10, 2); // sym 1 (EOB len=1)
+
+        // Distance lengths (32 entries): dist 0 = 1, dist 1..32 = 0 (including unused 30 and 31).
+        push_bits(0b10, 2); // sym 1 (dist 0 len=1)
+        push_bits(0b11, 2); // sym 18
+        push_bits(31 - 11, 7);
+
+        // Encoded data: 'A' (code 10 -> rev 01), 'B' (code 11 -> rev 11), EOB (code 0 -> rev 0).
+        push_bits(0b01, 2);
+        push_bits(0b11, 2);
+        push_bits(0b0, 1);
+        if nbits > 0 {
+            stream.push((bits & 0xFF) as u8);
+        }
+
+        let inflated = inflate_deflate(&stream, 64).unwrap();
+        assert_eq!(inflated, b"AB");
     }
 }

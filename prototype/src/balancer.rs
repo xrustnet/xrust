@@ -95,16 +95,19 @@ struct CostConfig {
     value: f64,
 }
 
+#[derive(Clone)]
 struct CostWeight {
     matcher: CostMatcher,
     value: f64,
 }
 
+#[derive(Clone)]
 enum CostMatcher {
     Substring(String),
     Regex(Regex),
 }
 
+#[derive(Clone)]
 struct LeastLoad {
     costs: Vec<CostWeight>,
     baselines: Vec<Duration>,
@@ -156,6 +159,7 @@ fn contains_sorted(tags: &[String], tag: &str) -> bool {
     tags.binary_search_by(|t| t.as_str().cmp(tag)).is_ok()
 }
 
+#[derive(Clone)]
 enum Strategy {
     Random,
     RoundRobin,
@@ -582,7 +586,7 @@ fn offset_ns_to_instant(epoch: Instant, offset_ns: i64) -> Instant {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ColdReactiveState {
     /// Number of consecutive failures since eviction.
     consecutive_failures: u32,
@@ -735,6 +739,55 @@ impl ReactiveTracker {
             extra: RwLock::default(),
             evicted_count: AtomicUsize::new(0),
             probe_requested_count: AtomicUsize::new(0),
+            version: AtomicU64::new(0),
+            wake: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    fn with_tags(&self, tags: &[String]) -> Self {
+        let mut unique: Vec<&str> = tags.iter().map(String::as_str).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut evicted_count = 0usize;
+        let mut probe_requested_count = 0usize;
+        let slots: Box<[(Box<str>, ReactiveSlot)]> = unique
+            .into_iter()
+            .map(|t| {
+                let slot = if let Some(old) = self.slot_for(t) {
+                    let cold = old.cold.lock().unwrap().clone();
+                    let evicted = old.evicted.load(Ordering::Acquire);
+                    let probe_requested = old.probe_requested.load(Ordering::Acquire);
+                    if evicted {
+                        evicted_count += 1;
+                    }
+                    if probe_requested {
+                        probe_requested_count += 1;
+                    }
+                    ReactiveSlot {
+                        evicted: AtomicBool::new(evicted),
+                        probe_requested: AtomicBool::new(probe_requested),
+                        spike_penalty_ns: AtomicU64::new(
+                            old.spike_penalty_ns.load(Ordering::Acquire),
+                        ),
+                        spike_at_ns: AtomicI64::new(old.spike_at_ns.load(Ordering::Acquire)),
+                        cold: Mutex::new(cold),
+                        dial_baseline_ns: AlignedAtomicU64(AtomicU64::new(
+                            old.dial_baseline_ns.0.load(Relaxed),
+                        )),
+                    }
+                } else {
+                    ReactiveSlot::new()
+                };
+                (Box::<str>::from(t), slot)
+            })
+            .collect();
+        Self {
+            epoch: self.epoch,
+            slots,
+            has_extra: AtomicBool::new(false),
+            extra: RwLock::default(),
+            evicted_count: AtomicUsize::new(evicted_count),
+            probe_requested_count: AtomicUsize::new(probe_requested_count),
             version: AtomicU64::new(0),
             wake: Arc::new(tokio::sync::Notify::new()),
         }
@@ -1166,6 +1219,21 @@ impl Observer {
         }
     }
 
+    pub fn with_outbounds(&self, outbounds: &[String]) -> Self {
+        match self {
+            Self::Observatory(observatory) => {
+                Self::Observatory(observatory.with_outbounds(outbounds))
+            }
+            Self::Burst(burst) => Self::Burst(burst.with_outbounds(outbounds)),
+            Self::Both {
+                observatory, burst, ..
+            } => Self::both(
+                observatory.with_outbounds(outbounds),
+                burst.with_outbounds(outbounds),
+            ),
+        }
+    }
+
     #[inline]
     fn cache_key(&self) -> (u64, u64) {
         match self {
@@ -1211,9 +1279,32 @@ impl Observer {
             Self::Burst(burst) => burst.status_lazy(tag, now, meta),
             Self::Both {
                 observatory, burst, ..
-            } => observatory
-                .status_lazy(tag, now, meta)
-                .or_else(|| burst.status_lazy(tag, now, meta)),
+            } => {
+                let mut obs_meta = CacheMeta::default();
+                let obs = observatory.status_lazy(tag, now, &mut obs_meta);
+                let mut burst_meta = CacheMeta::default();
+                let b = burst.status_lazy(tag, now, &mut burst_meta);
+                meta.has_active_spike |= obs_meta.has_active_spike || burst_meta.has_active_spike;
+                meta.fold_expiry(obs_meta.expires_at);
+                meta.fold_expiry(burst_meta.expires_at);
+                match (obs, b) {
+                    (Some(obs), Some(b)) => {
+                        let alive = obs.alive && b.alive;
+                        Some(OutboundHealth {
+                            alive,
+                            delay: if alive {
+                                obs.delay.max(b.delay)
+                            } else {
+                                Duration::ZERO
+                            },
+                            health_ping: b.health_ping.or(obs.health_ping),
+                        })
+                    }
+                    (Some(obs), None) => Some(obs),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                }
+            }
         }
     }
 
@@ -1373,15 +1464,14 @@ impl Observer {
                 let mut obs_meta = CacheMeta::default();
                 let (obs_alive, obs_evicted, obs_spiking, in_obs) =
                     observatory.candidate_state_lazy(tag, now, check_dead, false, &mut obs_meta);
-                let need_burst_status = check_dead && obs_alive.is_none();
                 let mut burst_meta = CacheMeta::default();
                 let (burst_alive, burst_evicted, burst_spiking, in_burst) =
-                    burst.candidate_state_lazy(tag, now, need_burst_status, false, &mut burst_meta);
+                    burst.candidate_state_lazy(tag, now, check_dead, false, &mut burst_meta);
                 let spiking = (in_obs && obs_spiking) || (in_burst && burst_spiking);
                 meta.fold_expiry(obs_meta.expires_at);
                 meta.fold_expiry(burst_meta.expires_at);
                 CandidateFlags {
-                    dead: obs_alive.or(burst_alive) == Some(false),
+                    dead: obs_alive == Some(false) || burst_alive == Some(false),
                     evicted: (in_obs && obs_evicted) || (in_burst && burst_evicted),
                     spiking,
                 }
@@ -1391,6 +1481,8 @@ impl Observer {
 }
 
 pub struct Balancer {
+    selector: Vec<String>,
+    fallback_tag: String,
     /// Sorted, as Xray selects them.
     tags: Box<[Arc<str>]>,
     strategy: Strategy,
@@ -1758,10 +1850,12 @@ impl Balancer {
         );
         // Xray allows fallbackTag pointing to an absent outbound in shared template
         // balancers; keep it only when the outbound actually exists in this config.
-        let fallback: Option<Arc<str>> = Some(config.fallback_tag)
-            .filter(|tag| !tag.is_empty() && outbounds.clone().any(|out| out == tag))
-            .map(Arc::from);
-        let tags: Box<[Arc<str>]> = selected(outbounds, &config.selector)
+        let fallback_tag = config.fallback_tag;
+        let selector = config.selector.0;
+        let fallback: Option<Arc<str>> = (!fallback_tag.is_empty()
+            && outbounds.clone().any(|out| out == &fallback_tag))
+        .then(|| Arc::from(fallback_tag.as_str()));
+        let tags: Box<[Arc<str>]> = selected(outbounds, &selector)
             .into_iter()
             .map(Arc::from)
             .collect();
@@ -1772,6 +1866,8 @@ impl Balancer {
         Ok((
             config.tag,
             Self {
+                selector,
+                fallback_tag,
                 tags,
                 strategy,
                 fallback,
@@ -1783,6 +1879,44 @@ impl Balancer {
                 large_cache,
             },
         ))
+    }
+
+    pub fn recompile<'a>(&self, outbounds: impl Iterator<Item = &'a String> + Clone) -> Self {
+        let fallback: Option<Arc<str>> = (!self.fallback_tag.is_empty()
+            && outbounds.clone().any(|out| out == &self.fallback_tag))
+        .then(|| Arc::from(self.fallback_tag.as_str()));
+        let tags: Box<[Arc<str>]> = selected(outbounds.clone(), &self.selector)
+            .into_iter()
+            .map(Arc::from)
+            .collect();
+        let mut strategy = self.strategy.clone();
+        if let Strategy::LeastLoad(ref mut ll) = strategy {
+            ll.precompute_tags(&tags);
+        }
+        let preserved_override: Option<Arc<str>> = if self.has_override.load(Ordering::Acquire) {
+            self.override_target
+                .read()
+                .unwrap()
+                .clone()
+                .filter(|target| outbounds.clone().any(|out| out.as_str() == target.as_ref()))
+        } else {
+            None
+        };
+        let has_override = preserved_override.is_some();
+        let large_cache = (tags.len() > 64).then(|| Box::new(LargePickCacheSlot::new()));
+        Self {
+            selector: self.selector.clone(),
+            fallback_tag: self.fallback_tag.clone(),
+            tags,
+            strategy,
+            fallback,
+            next: PaddedAtomicUsize::new(self.next.0.load(Relaxed)),
+            has_override: AtomicBool::new(has_override),
+            override_target: RwLock::new(preserved_override),
+            cache_epoch: Instant::now(),
+            pick_cache: PickCacheSlot::new(),
+            large_cache,
+        }
     }
 
     pub fn override_target(&self) -> Option<String> {
@@ -2197,23 +2331,35 @@ impl ParsedProbe {
     fn parse(url: &str, method: &str) -> Result<Self> {
         let uri: http::Uri = url.parse().context("invalid probeUrl")?;
         let secure = uri.scheme_str() == Some("https");
-        let name = uri.host().context("probeUrl without a host")?.to_owned();
-        let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+        let raw_host = uri.host().context("probeUrl without a host")?;
+        let bare_host = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let default_port = if secure { 443 } else { 80 };
+        let port = uri.port_u16().unwrap_or(default_port);
         let path = uri.path_and_query().map_or("/", |path| path.as_str());
         let target = Target {
-            host: name
-                .parse()
+            host: bare_host
+                .parse::<std::net::IpAddr>()
                 .map(Host::Ip)
-                .unwrap_or_else(|_| Host::Name(name.clone())),
+                .unwrap_or_else(|_| Host::Name(bare_host.to_owned())),
             port,
         };
         let server_name = if secure {
-            Some(rustls::pki_types::ServerName::try_from(name.clone())?)
+            Some(rustls::pki_types::ServerName::try_from(
+                bare_host.to_owned(),
+            )?)
         } else {
             None
         };
+        let host_header = if port != default_port {
+            format!("{raw_host}:{port}")
+        } else {
+            raw_host.to_owned()
+        };
         let request =
-            format!("{method} {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n")
+            format!("{method} {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\n\r\n")
                 .into_bytes()
                 .into_boxed_slice();
         Ok(Self {
@@ -2227,6 +2373,7 @@ impl ParsedProbe {
 pub struct Observatory {
     id: u64,
     version: AtomicU64,
+    subject_selector: Vec<String>,
     tags: Vec<String>,
     url: String,
     parsed_probe: Option<Arc<ParsedProbe>>,
@@ -2273,6 +2420,7 @@ enum PingEntry {
     Ok { at: Instant, rtt: Duration },
 }
 
+#[derive(Clone)]
 struct HealthPingRtts {
     idx: usize,
     validity: Duration,
@@ -2455,6 +2603,20 @@ impl BurstSlot {
         }
     }
 
+    fn clone_slot(&self, epoch: Instant) -> Self {
+        let cloned = Self::new();
+        let guard = self.rtts.lock().unwrap();
+        if let Some(rtts) = guard.as_ref() {
+            let rtts_clone = rtts.clone();
+            let health = rtts_clone.cached_health;
+            let valid_until = rtts_clone.valid_until;
+            let mut dst = cloned.rtts.lock().unwrap();
+            *dst = Some(rtts_clone);
+            cloned.publish_locked(epoch, health, valid_until);
+        }
+        cloned
+    }
+
     /// Publishes `health` and `valid_until` into the all-atomic seqlock snapshot.
     /// Caller MUST hold `self.rtts` so writers are strictly serialized.
     fn publish_locked(&self, epoch: Instant, health: OutboundHealth, valid_until: Option<Instant>) {
@@ -2605,6 +2767,7 @@ impl Deref for BurstSlotRef<'_> {
 pub struct BurstObservatory {
     id: u64,
     version: AtomicU64,
+    subject_selector: Vec<String>,
     tags: Vec<String>,
     destination: String,
     connectivity: String,
@@ -2670,7 +2833,8 @@ impl BurstObservatory {
         };
         let validity =
             interval.saturating_mul(u32::try_from(sampling.saturating_mul(2)).unwrap_or(u32::MAX));
-        let tags = selected(outbounds.iter(), &config.subject_selector);
+        let subject_selector = config.subject_selector.0;
+        let tags = selected(outbounds.iter(), &subject_selector);
         let mut unique: Vec<&str> = tags.iter().map(String::as_str).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -2692,6 +2856,7 @@ impl BurstObservatory {
         Ok(Self {
             id: next_observer_id(),
             version: AtomicU64::new(1),
+            subject_selector,
             tags,
             destination,
             connectivity,
@@ -2708,6 +2873,44 @@ impl BurstObservatory {
             extra: RwLock::default(),
             reactive,
         })
+    }
+
+    pub fn with_outbounds(&self, outbounds: &[String]) -> Self {
+        let tags = selected(outbounds.iter(), &self.subject_selector);
+        let mut unique: Vec<&str> = tags.iter().map(String::as_str).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let slots: Box<[(Box<str>, BurstSlot)]> = unique
+            .into_iter()
+            .map(|t| {
+                let slot = match self.slot_for(t).1 {
+                    Some(existing) => existing.clone_slot(self.epoch),
+                    None => BurstSlot::new(),
+                };
+                (Box::<str>::from(t), slot)
+            })
+            .collect();
+        let reactive = self.reactive.with_tags(&tags);
+        Self {
+            id: next_observer_id(),
+            version: AtomicU64::new(1),
+            subject_selector: self.subject_selector.clone(),
+            tags,
+            destination: self.destination.clone(),
+            connectivity: self.connectivity.clone(),
+            parsed_probe: self.parsed_probe.clone(),
+            parsed_connectivity: self.parsed_connectivity.clone(),
+            interval: self.interval,
+            sampling: self.sampling,
+            timeout: self.timeout,
+            http_method: self.http_method.clone(),
+            validity: self.validity,
+            epoch: self.epoch,
+            slots,
+            has_extra: AtomicBool::new(false),
+            extra: RwLock::default(),
+            reactive,
+        }
     }
 
     #[inline]
@@ -2963,7 +3166,8 @@ fn duration(text: &str) -> Option<Duration> {
 
 impl Observatory {
     pub fn new(config: ObservatoryConfig, outbounds: &[String]) -> Self {
-        let tags = selected(outbounds.iter(), &config.subject_selector);
+        let subject_selector = config.subject_selector.0;
+        let tags = selected(outbounds.iter(), &subject_selector);
         let mut unique: Vec<&str> = tags.iter().map(String::as_str).collect();
         unique.sort_unstable();
         unique.dedup();
@@ -2981,6 +3185,7 @@ impl Observatory {
         Self {
             id: next_observer_id(),
             version: AtomicU64::new(1),
+            subject_selector,
             tags,
             url,
             parsed_probe,
@@ -2988,6 +3193,48 @@ impl Observatory {
                 .filter(|interval| !interval.is_zero())
                 .unwrap_or(Duration::from_secs(10)),
             concurrent: config.enable_concurrency,
+            slots,
+            has_extra: AtomicBool::new(false),
+            extra: RwLock::default(),
+            reactive,
+        }
+    }
+
+    pub fn with_outbounds(&self, outbounds: &[String]) -> Self {
+        let tags = selected(outbounds.iter(), &self.subject_selector);
+        let mut unique: Vec<&str> = tags.iter().map(String::as_str).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        let extra_guard = self
+            .has_extra
+            .load(Ordering::Acquire)
+            .then(|| self.extra.read().unwrap());
+        let slots: Box<[(Box<str>, AtomicU64)]> = unique
+            .into_iter()
+            .map(|t| {
+                let raw = if let Ok(idx) = self.slots.binary_search_by(|(k, _)| k.as_ref().cmp(t)) {
+                    self.slots[idx].1.load(Ordering::Acquire)
+                } else if let Some(extra) = extra_guard.as_ref()
+                    && let Some(&delay) = extra.get(t)
+                {
+                    encode_obs_status(delay)
+                } else {
+                    OBS_UNTESTED
+                };
+                (Box::<str>::from(t), AtomicU64::new(raw))
+            })
+            .collect();
+        drop(extra_guard);
+        let reactive = self.reactive.with_tags(&tags);
+        Self {
+            id: next_observer_id(),
+            version: AtomicU64::new(1),
+            subject_selector: self.subject_selector.clone(),
+            tags,
+            url: self.url.clone(),
+            parsed_probe: self.parsed_probe.clone(),
+            interval: self.interval,
+            concurrent: self.concurrent,
             slots,
             has_extra: AtomicBool::new(false),
             extra: RwLock::default(),
@@ -3153,6 +3400,7 @@ pub async fn observe_supervise(
         }
         let notified = changed.notified();
         tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
         if let Some(observer) = router.observer() {
             tokio::select! {
                 _ = shutdown.changed() => {
@@ -5189,7 +5437,231 @@ mod tests {
         assert!(http_probe.server_name.is_none());
         assert_eq!(
             http_probe.request.as_ref(),
-            b"HEAD /check HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".as_slice()
+            b"HEAD /check HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n".as_slice()
+        );
+    }
+
+    #[test]
+    fn balancer_recompile_updates_tags_fallback_and_override() {
+        let initial = ["x-1", "x-2", "fb", "ovr"].map(String::from);
+        let cfg: BalancerConfig = serde_json::from_value(serde_json::json!({
+            "tag": "b",
+            "selector": ["x-"],
+            "fallbackTag": "fb",
+            "strategy": {
+                "type": "leastLoad",
+                "settings": {
+                    "costs": [{"regexp": false, "match": "x-3", "value": 4.0}],
+                    "expected": 1
+                }
+            }
+        }))
+        .unwrap();
+        let (_, bal) = Balancer::compile(cfg, initial.iter()).unwrap();
+        bal.set_override(Some("ovr".into()));
+        assert_eq!(
+            bal.tags.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
+            vec!["x-1", "x-2"]
+        );
+        assert_eq!(bal.fallback.as_deref(), Some("fb"));
+        assert_eq!(bal.override_target().as_deref(), Some("ovr"));
+
+        // Adding x-3 includes it and recomputes LeastLoad tag_cost_sqrt; keeping fb and ovr preserves them.
+        let added = ["x-1", "x-2", "x-3", "fb", "ovr"].map(String::from);
+        let recompiled_add = bal.recompile(added.iter());
+        assert_eq!(
+            recompiled_add
+                .tags
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["x-1", "x-2", "x-3"]
+        );
+        assert_eq!(recompiled_add.fallback.as_deref(), Some("fb"));
+        assert_eq!(recompiled_add.override_target().as_deref(), Some("ovr"));
+        if let Strategy::LeastLoad(ref ll) = recompiled_add.strategy {
+            assert_eq!(ll.tag_cost_sqrt.len(), 3);
+            assert_eq!(ll.tag_cost_sqrt[2], 2.0);
+        } else {
+            panic!("expected LeastLoad strategy");
+        }
+
+        // Removing x-2, fb, and ovr drops x-2 and clears stale fallback and override_target.
+        let removed = ["x-1", "x-3"].map(String::from);
+        let recompiled_rm = recompiled_add.recompile(removed.iter());
+        assert_eq!(
+            recompiled_rm
+                .tags
+                .iter()
+                .map(AsRef::as_ref)
+                .collect::<Vec<_>>(),
+            vec!["x-1", "x-3"]
+        );
+        assert_eq!(recompiled_rm.fallback, None);
+        assert_eq!(recompiled_rm.override_target(), None);
+        assert!(!recompiled_rm.has_override.load(Ordering::Acquire));
+
+        // Re-adding fb later restores fallback automatically because fallback_tag is retained.
+        let restored = ["x-1", "fb"].map(String::from);
+        let recompiled_restore = recompiled_rm.recompile(restored.iter());
+        assert_eq!(recompiled_restore.fallback.as_deref(), Some("fb"));
+    }
+
+    #[test]
+    fn observer_with_outbounds_updates_tags_and_preserves_surviving_status() {
+        let obs_cfg: ObservatoryConfig =
+            serde_json::from_value(serde_json::json!({"subjectSelector": ["x-"]})).unwrap();
+        let obs = Observatory::new(obs_cfg, &["x-1".into(), "x-2".into(), "other".into()]);
+        obs.record("x-1", Ok(Duration::from_millis(25)));
+        obs.record("x-2", Ok(Duration::from_millis(80)));
+
+        let b_cfg: BurstObservatoryConfig = serde_json::from_value(serde_json::json!({
+            "subjectSelector": ["x-"],
+            "pingConfig": {"sampling": 4, "interval": "10s"}
+        }))
+        .unwrap();
+        let burst = BurstObservatory::new(b_cfg, &["x-1".into(), "x-2".into()]).unwrap();
+        burst.record("x-1", Some(Duration::from_millis(30)));
+        burst.record("x-2", Some(Duration::from_millis(90)));
+
+        let both = Observer::both(obs, burst);
+        let old_key = both.cache_key();
+
+        // Remove x-2, add x-3; x-1 must keep its status/stats, x-3 starts untested, x-2 dropped.
+        let updated = both.with_outbounds(&["x-1".into(), "x-3".into(), "other".into()]);
+        assert_ne!(updated.cache_key(), old_key);
+        assert_eq!(updated.tags(), &["x-1".to_string(), "x-3".to_string()]);
+        assert!(updated.tracks("x-1"));
+        assert!(updated.tracks("x-3"));
+        assert!(!updated.tracks("x-2"));
+
+        let h1 = updated.status("x-1").expect("x-1 status preserved");
+        assert!(h1.alive);
+        assert_eq!(h1.delay, Duration::from_millis(30));
+        assert!(h1.health_ping.is_some());
+        assert_eq!(updated.status("x-2"), None);
+        assert_eq!(updated.status("x-3"), None);
+    }
+
+    #[test]
+    fn observer_both_merges_burst_health_stats_and_conservative_liveness() {
+        let obs_cfg: ObservatoryConfig =
+            serde_json::from_value(serde_json::json!({"subjectSelector": ["x-"]})).unwrap();
+        let obs = Observatory::new(obs_cfg, &["x-1".into(), "x-2".into()]);
+        obs.set_status("x-1", Some(Duration::from_millis(20)));
+        obs.set_status("x-2", Some(Duration::from_millis(25)));
+
+        let b_cfg: BurstObservatoryConfig = serde_json::from_value(serde_json::json!({
+            "subjectSelector": ["x-"],
+            "pingConfig": {"sampling": 4, "interval": "60s"}
+        }))
+        .unwrap();
+        let burst = BurstObservatory::new(b_cfg, &["x-1".into(), "x-2".into()]).unwrap();
+        // x-1: high jitter (avg 50ms, dev 30ms) in burst
+        burst.record("x-1", Some(Duration::from_millis(20)));
+        burst.record("x-1", Some(Duration::from_millis(80)));
+        // x-2: steady (avg 50ms, dev 0ms) in burst
+        burst.record("x-2", Some(Duration::from_millis(50)));
+        burst.record("x-2", Some(Duration::from_millis(50)));
+
+        let both = Observer::both(obs, burst);
+
+        // 1. status_lazy preserves burst health_ping even when observatory also has an alive sample.
+        let h1 = both.status("x-1").unwrap();
+        assert!(h1.alive);
+        let hp1 = h1.health_ping.expect("burst health_ping must be retained");
+        assert_eq!(hp1.all, 2);
+        assert_eq!(hp1.deviation, Duration::from_millis(30));
+
+        // LeastLoad uses burst deviation stats and chooses steady x-2 over jittery x-1.
+        let ll = LeastLoad::compile(serde_json::json!({"expected": 1})).unwrap();
+        let tags = vec!["x-1".to_string(), "x-2".to_string()];
+        assert_eq!(ll.pick(&tags, Some(&both), None), Some("x-2"));
+
+        // 2. When observatory says alive=true but burst marks x-2 dead/evicted,
+        //    status_lazy returns alive=false and candidate_flags_lazy marks dead=true.
+        let Observer::Both {
+            observatory: ref inner_obs,
+            burst: ref inner_burst,
+            ..
+        } = both
+        else {
+            unreachable!()
+        };
+        inner_obs.set_status("x-2", Some(Duration::from_millis(10)));
+        inner_burst.record("x-2", None);
+        let h2 = both.status("x-2").unwrap();
+        assert!(!h2.alive);
+        let flags = both.candidate_flags_at("x-2", Instant::now(), true);
+        assert!(flags.dead);
+        assert!(flags.evicted);
+        assert_eq!(ll.pick(&tags, Some(&both), None), Some("x-1"));
+    }
+
+    #[tokio::test]
+    async fn notify_enable_prevents_lost_notify_waiters_before_first_poll() {
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let notified = changed.notified();
+        tokio::pin!(notified);
+        let _ = notified.as_mut().enable();
+        // Simulates hot-reload firing notify_waiters() between router.observer() and select!.
+        changed.notify_waiters();
+        tokio::time::timeout(Duration::from_millis(100), &mut notified)
+            .await
+            .expect("enabled Notified future must not miss notify_waiters() fired before poll");
+    }
+
+    #[test]
+    fn parsed_probe_handles_ipv6_literals_and_custom_port_host_headers() {
+        let v6_https =
+            ParsedProbe::parse("https://[2001:db8::1]:8443/generate_204", "GET").unwrap();
+        assert_eq!(
+            v6_https.target,
+            Target {
+                host: Host::Ip("2001:db8::1".parse().unwrap()),
+                port: 8443,
+            }
+        );
+        assert_eq!(
+            v6_https.server_name,
+            Some(rustls::pki_types::ServerName::try_from("2001:db8::1".to_owned()).unwrap())
+        );
+        assert_eq!(
+            v6_https.request.as_ref(),
+            b"GET /generate_204 HTTP/1.1\r\nHost: [2001:db8::1]:8443\r\nConnection: close\r\n\r\n"
+                .as_slice()
+        );
+
+        let v6_default_https =
+            ParsedProbe::parse("https://[2001:db8::1]/generate_204", "GET").unwrap();
+        assert_eq!(v6_default_https.target.port, 443);
+        assert_eq!(
+            v6_default_https.request.as_ref(),
+            b"GET /generate_204 HTTP/1.1\r\nHost: [2001:db8::1]\r\nConnection: close\r\n\r\n"
+                .as_slice()
+        );
+
+        let v6_http_default = ParsedProbe::parse("http://[::1]/check", "HEAD").unwrap();
+        assert_eq!(
+            v6_http_default.target,
+            Target {
+                host: Host::Ip("::1".parse().unwrap()),
+                port: 80,
+            }
+        );
+        assert!(v6_http_default.server_name.is_none());
+        assert_eq!(
+            v6_http_default.request.as_ref(),
+            b"HEAD /check HTTP/1.1\r\nHost: [::1]\r\nConnection: close\r\n\r\n".as_slice()
+        );
+
+        let custom_domain =
+            ParsedProbe::parse("https://probe.example.com:8443/ping", "GET").unwrap();
+        assert_eq!(custom_domain.target.port, 8443);
+        assert_eq!(
+            custom_domain.request.as_ref(),
+            b"GET /ping HTTP/1.1\r\nHost: probe.example.com:8443\r\nConnection: close\r\n\r\n"
+                .as_slice()
         );
     }
 }

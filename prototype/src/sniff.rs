@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::hash::{Hash, Hasher};
@@ -60,6 +61,10 @@ enum SniffDomainRepr {
         buf: [u8; SNIFF_DOMAIN_INLINE_CAP],
     },
     Heap(Box<str>),
+    WithAttrs {
+        host: Box<str>,
+        attrs: Box<HashMap<String, String>>,
+    },
 }
 
 /// Compact sniffed hostname storing hostnames up to 63 bytes inline without
@@ -78,6 +83,34 @@ impl SniffDomain {
                 unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) }
             }
             SniffDomainRepr::Heap(s) => s,
+            SniffDomainRepr::WithAttrs { host, .. } => host,
+        }
+    }
+
+    fn with_attrs(self, attrs: HashMap<String, String>) -> Self {
+        if attrs.is_empty() {
+            return self;
+        }
+        let host: Box<str> = match self.0 {
+            SniffDomainRepr::Inline { len, buf } => {
+                // SAFETY: `SniffDomainRepr::Inline` stores valid UTF-8 up to `len`.
+                let s = unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(len)]) };
+                Box::from(s)
+            }
+            SniffDomainRepr::Heap(s) => s,
+            SniffDomainRepr::WithAttrs { host, .. } => host,
+        };
+        Self(SniffDomainRepr::WithAttrs {
+            host,
+            attrs: Box::new(attrs),
+        })
+    }
+
+    #[inline]
+    fn attrs(&self) -> Option<&HashMap<String, String>> {
+        match &self.0 {
+            SniffDomainRepr::WithAttrs { attrs, .. } => Some(attrs.as_ref()),
+            _ => None,
         }
     }
 }
@@ -180,8 +213,18 @@ pub struct Detected {
     pub domain: Option<SniffDomain>,
 }
 
+impl Detected {
+    /// Returns extracted HTTP request attributes (`:method`, `:path`, and
+    /// lowercased request headers), if any were captured during sniffing.
+    #[inline]
+    pub fn attrs(&self) -> Option<&HashMap<String, String>> {
+        self.domain.as_ref().and_then(SniffDomain::attrs)
+    }
+}
+
 /// As Xray (infra/conf/xray.go): case-insensitive, `https`/`ssl` mean `tls`,
-/// `fakedns+others` means `fakedns`, anything else is a config error.
+/// `fakedns+others` enables `fakedns` along with `http`, `tls`, and `quic`,
+/// anything else is a config error.
 fn deserialize_dest_override<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::Error> {
     let mut mask = 0u8;
     for protocol in Vec::<String>::deserialize(d)? {
@@ -194,10 +237,10 @@ fn deserialize_dest_override<'de, D: Deserializer<'de>>(d: D) -> Result<u8, D::E
             OVERRIDE_TLS
         } else if protocol.eq_ignore_ascii_case("quic") {
             OVERRIDE_QUIC
-        } else if protocol.eq_ignore_ascii_case("fakedns")
-            || protocol.eq_ignore_ascii_case("fakedns+others")
-        {
+        } else if protocol.eq_ignore_ascii_case("fakedns") {
             OVERRIDE_FAKEDNS
+        } else if protocol.eq_ignore_ascii_case("fakedns+others") {
+            OVERRIDE_FAKEDNS | OVERRIDE_HTTP | OVERRIDE_TLS | OVERRIDE_QUIC
         } else if protocol.eq_ignore_ascii_case("ssh") {
             OVERRIDE_SSH
         } else if protocol.eq_ignore_ascii_case("rdp") {
@@ -261,6 +304,7 @@ impl Sniffing {
                 _ => 0,
             };
             (self.dest_override & bit != 0)
+                && name.parse::<IpAddr>().is_err()
                 && !self.domains_excluded.matches_normalized(name)
                 && !target_ip.is_some_and(|ip| self.ips_excluded.matches(ip))
         })
@@ -632,15 +676,28 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
         }
         b'G' | b'P' | b'H' | b'O' | b'D' | b'C' | b'T' => match match_http_method(first, bytes) {
             HttpMethodMatch::Matched => {
-                // Scan headers forward from byte 0, stopping immediately at the first
-                // complete `Host:` header line or empty header terminator line (`\r\n`/`\n`).
+                // Scan buffered header lines from byte 0 up to the empty header terminator
+                // line (`\r\n`/`\n`), capturing `Host` and bounded HTTP request attributes.
+                const MAX_HTTP_ATTR_HEADERS: usize = 64;
+                const MAX_HTTP_ATTR_VALUE_LEN: usize = 2048;
+
                 let first_nl = bytes.iter().position(|&b| b == b'\n')?;
                 let first_line_bytes = bytes[..first_nl]
                     .strip_suffix(b"\r")
                     .unwrap_or(&bytes[..first_nl]);
                 let mut pos = first_nl + 1;
                 let mut saw_end = false;
+                let mut saw_host = false;
                 let mut domain = None;
+                let mut attrs: HashMap<String, String> = HashMap::new();
+                if let Ok(first_line) = std::str::from_utf8(first_line_bytes) {
+                    let mut parts = first_line.split_ascii_whitespace();
+                    if let (Some(method), Some(path)) = (parts.next(), parts.next()) {
+                        attrs.insert(":method".to_owned(), method.to_owned());
+                        attrs.insert(":path".to_owned(), path.to_owned());
+                    }
+                }
+                let mut header_count = 0usize;
                 while let Some(rel_nl) = bytes[pos..].iter().position(|&b| b == b'\n') {
                     let raw = &bytes[pos..pos + rel_nl];
                     pos += rel_nl + 1;
@@ -649,7 +706,10 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                         saw_end = true;
                         break;
                     }
-                    if line.len() >= 5 && line[4] == b':' && line[..4].eq_ignore_ascii_case(b"host")
+                    if !saw_host
+                        && line.len() >= 5
+                        && line[4] == b':'
+                        && line[..4].eq_ignore_ascii_case(b"host")
                     {
                         let trimmed = trim_ascii_bytes(&line[5..]);
                         let host_bytes = match trimmed.iter().position(|&b| b == b':') {
@@ -657,12 +717,41 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                             None => trimmed,
                         };
                         domain = std::str::from_utf8(host_bytes).ok().and_then(normalize);
-                        // The Host header was found; nothing more to wait for.
-                        saw_end = true;
+                        saw_host = true;
+                    }
+                    if header_count < MAX_HTTP_ATTR_HEADERS
+                        && let Some(colon) = line.iter().position(|&b| b == b':')
+                    {
+                        let name_bytes = trim_ascii_bytes(&line[..colon]);
+                        let val_bytes = trim_ascii_bytes(&line[colon + 1..]);
+                        if !name_bytes.is_empty()
+                            && let (Ok(name), Ok(val)) = (
+                                std::str::from_utf8(name_bytes),
+                                std::str::from_utf8(val_bytes),
+                            )
+                        {
+                            let key = name.to_ascii_lowercase();
+                            match attrs.get_mut(&key) {
+                                Some(existing) => {
+                                    if existing.len() + 2 + val.len() <= MAX_HTTP_ATTR_VALUE_LEN {
+                                        existing.push_str(", ");
+                                        existing.push_str(val);
+                                    }
+                                }
+                                None => {
+                                    if val.len() <= MAX_HTTP_ATTR_VALUE_LEN {
+                                        attrs.insert(key, val.to_owned());
+                                    }
+                                }
+                            }
+                            header_count += 1;
+                        }
+                    }
+                    if saw_host && header_count >= MAX_HTTP_ATTR_HEADERS {
                         break;
                     }
                 }
-                if domain.is_none() && !saw_end {
+                if !saw_host && !saw_end {
                     return None;
                 }
                 let protocol = if std::str::from_utf8(first_line_bytes)
@@ -672,6 +761,7 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                 } else {
                     "http"
                 };
+                let domain = domain.map(|d| d.with_attrs(attrs));
                 Some(Detected { protocol, domain })
             }
             HttpMethodMatch::Incomplete => None,
@@ -2959,6 +3049,68 @@ Host: localhost\nfirst_name=John";
             assert!(
                 probe.present.is_none(),
                 "in-order second packet must keep present bitset unallocated"
+            );
+        }
+    }
+
+    #[test]
+    fn routing_domain_rejects_ip_literals_in_http_and_tls() {
+        let s = sniffing(serde_json::json!({
+            "enabled": true,
+            "destOverride": ["http", "tls", "quic"]
+        }));
+        let http_ip = tcp_protocol(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:80\r\n\r\n").unwrap();
+        assert_eq!(http_ip.protocol, "http");
+        assert_eq!(http_ip.domain.as_deref(), Some("127.0.0.1"));
+        assert_eq!(s.routing_domain(&http_ip, None), None);
+
+        let tls_ip = Detected {
+            protocol: "tls",
+            domain: Some("10.42.0.243".into()),
+        };
+        assert_eq!(s.routing_domain(&tls_ip, None), None);
+
+        let http_domain = tcp_protocol(
+            b"GET /api/v1 HTTP/1.1\r\nHost: Example.COM:80\r\nUser-Agent: curl/8.0\r\n\r\n",
+        )
+        .unwrap();
+        assert_eq!(s.routing_domain(&http_domain, None), Some("example.com"));
+        let attrs = http_domain.attrs().expect("HTTP attrs must be populated");
+        assert_eq!(attrs.get(":method").map(String::as_str), Some("GET"));
+        assert_eq!(attrs.get(":path").map(String::as_str), Some("/api/v1"));
+        assert_eq!(
+            attrs.get("user-agent").map(String::as_str),
+            Some("curl/8.0")
+        );
+    }
+
+    #[test]
+    fn fakedns_plus_others_enables_fakedns_http_tls_and_quic() {
+        let s = sniffing(serde_json::json!({
+            "enabled": true,
+            "destOverride": ["fakedns+others"]
+        }));
+        assert!(s.wants_fakedns());
+        for proto in ["fakedns", "http", "tls", "quic"] {
+            let det = Detected {
+                protocol: proto,
+                domain: Some("example.com".into()),
+            };
+            assert_eq!(
+                s.routing_domain(&det, None),
+                Some("example.com"),
+                "fakedns+others must enable override for {proto}"
+            );
+        }
+        for proto in ["ssh", "rdp", "dns", "dtls"] {
+            let det = Detected {
+                protocol: proto,
+                domain: Some("example.com".into()),
+            };
+            assert_eq!(
+                s.routing_domain(&det, None),
+                None,
+                "fakedns+others must not enable override for {proto}"
             );
         }
     }

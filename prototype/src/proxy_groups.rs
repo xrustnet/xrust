@@ -141,12 +141,26 @@ pub fn parse_subscription(input: &str) -> Result<Vec<SubscriptionNode>> {
     };
 
     let mut nodes = Vec::new();
+    let mut first_err: Option<anyhow::Error> = None;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        nodes.push(parse_uri(line)?);
+        match parse_uri(line) {
+            Ok(node) => nodes.push(node),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+
+    if nodes.is_empty()
+        && let Some(err) = first_err
+    {
+        return Err(err);
     }
 
     Ok(nodes)
@@ -182,30 +196,42 @@ pub fn parse_uri(uri: &str) -> Result<SubscriptionNode> {
         None => (before_frag, None),
     };
 
-    // Strip optional trailing path (e.g. `hysteria2://pass@host:443/?sni=...`)
-    let authority = authority_and_path
-        .split_once('/')
-        .map_or(authority_and_path, |(a, _)| a);
-
-    // Handle legacy `ss://<base64(method:password@host:port)>` where there is no `@`
-    // in the raw authority.
-    let (user_info, host_port) = if scheme == "ss" && !authority.contains('@') {
-        let decoded =
-            try_decode_base64_utf8(authority).context("invalid legacy base64 shadowsocks URI")?;
-        let (u, hp) = decoded
-            .rsplit_once('@')
-            .context("decoded shadowsocks URI missing '@'")?;
-        (u.to_owned(), hp.to_owned())
-    } else if let Some((u, hp)) = authority.rsplit_once('@') {
-        // For SIP002 `ss://`, userinfo is often base64-encoded `method:password`.
-        let user_info = if scheme == "ss" && !u.contains(':') {
-            try_decode_base64_utf8(u).unwrap_or_else(|| decode_percent(u))
+    // For `ss://`, standard RFC 4648 §4 Base64 can contain `'/'` characters in the userinfo
+    // (SIP002) or in the entire legacy Base64 payload, so handle `ss://` before stripping paths.
+    let (user_info, host_port) = if scheme == "ss" {
+        if let Some((u, hp_and_path)) = authority_and_path.rsplit_once('@') {
+            let hp = hp_and_path.split_once('/').map_or(hp_and_path, |(h, _)| h);
+            let user_info = if !u.contains(':') {
+                try_decode_base64_utf8(u)
+                    .or_else(|| {
+                        let pct = decode_percent(u);
+                        try_decode_base64_utf8(&pct)
+                    })
+                    .unwrap_or_else(|| decode_percent(u))
+            } else {
+                decode_percent(u)
+            };
+            (user_info, hp.to_owned())
         } else {
-            decode_percent(u)
-        };
-        (user_info, hp.to_owned())
+            // Legacy `ss://<base64(method:password@host:port)>` without an unencoded `@`.
+            let payload = authority_and_path.trim_end_matches('/');
+            let decoded =
+                try_decode_base64_utf8(payload).context("invalid legacy base64 shadowsocks URI")?;
+            let (u, hp) = decoded
+                .rsplit_once('@')
+                .context("decoded shadowsocks URI missing '@'")?;
+            (u.to_owned(), hp.to_owned())
+        }
     } else {
-        (String::new(), authority.to_owned())
+        // Strip optional trailing path (e.g. `hysteria2://pass@host:443/?sni=...`)
+        let authority = authority_and_path
+            .split_once('/')
+            .map_or(authority_and_path, |(a, _)| a);
+        if let Some((u, hp)) = authority.rsplit_once('@') {
+            (decode_percent(u), hp.to_owned())
+        } else {
+            (String::new(), authority.to_owned())
+        }
     };
 
     let (server, port) = parse_host_port(&host_port)?;
@@ -317,6 +343,54 @@ pub struct ProxyProviderStatus {
 struct Candidate {
     tag: Arc<str>,
     nested_group: Option<usize>,
+}
+
+enum Visited {
+    Mask(u64),
+    Vec(Vec<usize>),
+}
+
+impl Visited {
+    #[inline]
+    fn new(group_count: usize) -> Self {
+        if group_count <= 64 {
+            Self::Mask(0)
+        } else {
+            Self::Vec(Vec::new())
+        }
+    }
+
+    #[inline]
+    fn enter(&mut self, idx: usize) -> bool {
+        match self {
+            Self::Mask(mask) => {
+                let bit = 1u64 << idx;
+                if *mask & bit != 0 {
+                    return false;
+                }
+                *mask |= bit;
+                true
+            }
+            Self::Vec(vec) => {
+                if vec.contains(&idx) {
+                    return false;
+                }
+                vec.push(idx);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn leave(&mut self, idx: usize) {
+        match self {
+            Self::Mask(mask) => *mask &= !(1u64 << idx),
+            Self::Vec(vec) => {
+                debug_assert_eq!(vec.last().copied(), Some(idx));
+                vec.pop();
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -597,31 +671,145 @@ impl ProxyGroupManager {
 
     fn resolve_from_index(&self, first_idx: usize) -> Option<Arc<str>> {
         let cur_ver = self.version.load(Ordering::Acquire);
-        let use_mask = self.groups.len() <= 64;
-        let mut visited_mask: u64 = 0;
-        let mut visited_vec: Vec<usize> = Vec::new();
-        let mut idx = first_idx;
+        let mut visited = Visited::new(self.groups.len());
+        self.resolve_recursive(first_idx, cur_ver, &mut visited)
+    }
 
-        loop {
-            if use_mask {
-                let bit = 1u64 << idx;
-                if visited_mask & bit != 0 {
-                    return None;
-                }
-                visited_mask |= bit;
-            } else {
-                if visited_vec.contains(&idx) {
-                    return None;
-                }
-                visited_vec.push(idx);
-            }
+    fn resolve_recursive(
+        &self,
+        idx: usize,
+        cur_ver: u64,
+        visited: &mut Visited,
+    ) -> Option<Arc<str>> {
+        if !visited.enter(idx) {
+            return None;
+        }
+        let result = self.resolve_entered(idx, cur_ver, visited);
+        visited.leave(idx);
+        result
+    }
 
-            let next = self.pick_member_cached(idx, cur_ver)?;
-            match next.nested_group {
-                Some(next_idx) => idx = next_idx,
-                None => return Some(next.tag),
+    fn resolve_entered(&self, idx: usize, cur_ver: u64, visited: &mut Visited) -> Option<Arc<str>> {
+        let primary = self.pick_member_cached(idx, cur_ver)?;
+        match primary.nested_group {
+            None => Some(primary.tag),
+            Some(child_idx) => {
+                if let Some(leaf) = self.resolve_recursive(child_idx, cur_ver, visited) {
+                    return Some(leaf);
+                }
+                self.resolve_failover_candidates(idx, cur_ver, &primary.tag, visited)
             }
         }
+    }
+
+    #[cold]
+    fn resolve_failover_candidates(
+        &self,
+        idx: usize,
+        cur_ver: u64,
+        failed_tag: &str,
+        visited: &mut Visited,
+    ) -> Option<Arc<str>> {
+        let state = &self.groups[idx];
+        let ordered: Vec<Candidate> = match state.config.kind {
+            ProxyGroupType::Select => return None,
+            ProxyGroupType::Fallback => {
+                let candidates = self.candidates_arc(state);
+                let delays = self.delays.read().expect("delays lock poisoned");
+                let mut out = Vec::with_capacity(candidates.len());
+                for c in candidates.iter() {
+                    if c.tag.as_ref() != failed_tag
+                        && matches!(delays.get(c.tag.as_ref()), Some(Some(_)))
+                    {
+                        out.push(c.clone());
+                    }
+                }
+                for c in candidates.iter() {
+                    if c.tag.as_ref() != failed_tag && !delays.contains_key(c.tag.as_ref()) {
+                        out.push(c.clone());
+                    }
+                }
+                out
+            }
+            ProxyGroupType::UrlTest => {
+                let sticky = state
+                    .url_test
+                    .read()
+                    .expect("url_test lock poisoned")
+                    .sticky
+                    .clone();
+                let candidates = self.candidates_arc(state);
+                let delays = self.delays.read().expect("delays lock poisoned");
+                let mut alive: Vec<(u32, usize, Candidate)> = Vec::new();
+                for (pos, c) in candidates.iter().enumerate() {
+                    if c.tag.as_ref() != failed_tag
+                        && let Some(Some(ms)) = delays.get(c.tag.as_ref())
+                    {
+                        alive.push((*ms, pos, c.clone()));
+                    }
+                }
+                alive.sort_unstable_by_key(|(ms, pos, _)| (*ms, *pos));
+                let mut out: Vec<Candidate> = Vec::with_capacity(candidates.len());
+                if let Some((best_ms, _, _)) = alive.first()
+                    && let Some(ref cur) = sticky
+                    && cur.tag.as_ref() != failed_tag
+                    && let Some(sticky_pos) = alive.iter().position(|(ms, _, c)| {
+                        c.tag.as_ref() == cur.tag.as_ref()
+                            && *ms <= best_ms.saturating_add(state.config.tolerance_ms)
+                    })
+                {
+                    out.push(alive.remove(sticky_pos).2);
+                }
+                out.extend(alive.into_iter().map(|(_, _, c)| c));
+                for c in candidates.iter() {
+                    if c.tag.as_ref() != failed_tag && !delays.contains_key(c.tag.as_ref()) {
+                        out.push(c.clone());
+                    }
+                }
+                out
+            }
+            ProxyGroupType::LoadBalance => {
+                let (_, pool) = self.pick_load_balance_pool(state, cur_ver);
+                let mut out = Vec::with_capacity(pool.len());
+                if !pool.is_empty() {
+                    let start = pool
+                        .iter()
+                        .position(|c| c.tag.as_ref() == failed_tag)
+                        .map_or(0, |p| (p + 1) % pool.len());
+                    for offset in 0..pool.len() {
+                        let c = &pool[(start + offset) % pool.len()];
+                        if c.tag.as_ref() != failed_tag {
+                            out.push(c.clone());
+                        }
+                    }
+                }
+                // Also allow untested fallbacks if every candidate in an alive-only pool
+                // was an unresolvable nested group.
+                let candidates = self.candidates_arc(state);
+                let delays = self.delays.read().expect("delays lock poisoned");
+                for c in candidates.iter() {
+                    if c.tag.as_ref() != failed_tag
+                        && !delays.contains_key(c.tag.as_ref())
+                        && !pool.iter().any(|p| p.tag.as_ref() == c.tag.as_ref())
+                    {
+                        out.push(c.clone());
+                    }
+                }
+                out
+            }
+        };
+
+        for cand in ordered {
+            match cand.nested_group {
+                None => return Some(cand.tag),
+                Some(child_idx) => {
+                    if let Some(leaf) = self.resolve_recursive(child_idx, cur_ver, visited) {
+                        return Some(leaf);
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// Recursively resolve `tag` to a leaf outbound tag, with cycle protection.
@@ -1462,5 +1650,139 @@ anytls://token123@any.example.com:443?sni=any.example.com#AnyTLS-Node
         mgr1.record_delay("b", Some(25));
         assert_eq!(mgr1.resolve_group_arc("SEL").as_deref(), Some("b"));
         assert_eq!(mgr1.resolve_group_arc("SEL").as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn parse_ss_uri_with_standard_base64_slash() {
+        // "aes-256-gcm:ab?" in standard RFC 4648 §4 Base64 is "YWVzLTI1Ni1nY206YWI/"
+        let node = parse_uri("ss://YWVzLTI1Ni1nY206YWI/@1.2.3.4:8388#SlashNode")
+            .expect("SIP002 ss:// with '/' in standard Base64 userinfo must parse");
+        assert_eq!(node.scheme, "ss");
+        assert_eq!(node.user_info, "aes-256-gcm:ab?");
+        assert_eq!(node.server, "1.2.3.4");
+        assert_eq!(node.port, 8388);
+        assert_eq!(node.tag, "SlashNode");
+
+        // SIP002 with both '/' in Base64 userinfo and trailing path + query params.
+        let with_path =
+            parse_uri("ss://YWVzLTI1Ni1nY206YWI/@1.2.3.4:8388/?plugin=obfs-local#SlashPath")
+                .expect("SIP002 ss:// with '/' in userinfo and path must parse");
+        assert_eq!(with_path.user_info, "aes-256-gcm:ab?");
+        assert_eq!(with_path.server, "1.2.3.4");
+        assert_eq!(with_path.port, 8388);
+        assert_eq!(
+            with_path.params.get("plugin").map(String::as_str),
+            Some("obfs-local")
+        );
+
+        // Legacy no-'@' ss:// whose Base64 payload contains '/'.
+        let legacy_b64 = STANDARD.encode("aes-256-gcm:ab?@1.2.3.4:8388");
+        assert!(legacy_b64.contains('/'));
+        let legacy_node = parse_uri(&format!("ss://{legacy_b64}/#LegacySlash"))
+            .expect("legacy ss:// with '/' inside Base64 payload must parse");
+        assert_eq!(legacy_node.user_info, "aes-256-gcm:ab?");
+        assert_eq!(legacy_node.server, "1.2.3.4");
+        assert_eq!(legacy_node.port, 8388);
+        assert_eq!(legacy_node.tag, "LegacySlash");
+    }
+
+    #[test]
+    fn parse_subscription_skips_unsupported_schemes_and_errors_when_none_valid() {
+        let mixed = "\
+# comment
+vmess://eyJhZGQiOiIxLjIuMy40In0=
+trojan://pass@trojan.example.com:443#UnsupportedTrojan
+vless://11111111-2222-3333-4444-555555555555@vless.example.com:443#ValidVLESS
+ssr://invalid-scheme
+ss://YWVzLTI1Ni1nY206YWI/@1.2.3.4:8388#ValidSS
+";
+        let nodes =
+            parse_subscription(mixed).expect("mixed subscription should skip unsupported schemes");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].tag, "ValidVLESS");
+        assert_eq!(nodes[1].tag, "ValidSS");
+
+        // Base64-encoded subscription with unsupported schemes mixed in.
+        let encoded_mixed = STANDARD.encode(mixed);
+        let decoded_nodes = parse_subscription(&encoded_mixed)
+            .expect("base64 mixed subscription should skip unsupported schemes");
+        assert_eq!(decoded_nodes.len(), 2);
+        assert_eq!(decoded_nodes[0].tag, "ValidVLESS");
+        assert_eq!(decoded_nodes[1].tag, "ValidSS");
+
+        // Subscription containing ONLY unsupported/invalid lines must return Err.
+        let only_unsupported = "\
+vmess://eyJhZGQiOiIxLjIuMy40In0=
+trojan://pass@trojan.example.com:443#Trojan
+";
+        assert!(parse_subscription(only_unsupported).is_err());
+    }
+
+    #[test]
+    fn nested_fallback_url_test_and_load_balance_fail_over_when_inner_unresolvable() {
+        // 1. Nested Fallback: INNER has all dead nodes -> fails over to "direct".
+        let mgr_fb = ProxyGroupManager::new(
+            vec![
+                make_group("OUTER", ProxyGroupType::Fallback, &["INNER", "direct"], 0),
+                make_group("INNER", ProxyGroupType::Fallback, &["dead-1", "dead-2"], 0),
+            ],
+            vec![],
+        );
+        mgr_fb.record_delay("dead-1", None);
+        mgr_fb.record_delay("dead-2", None);
+        assert_eq!(mgr_fb.resolve("OUTER").as_deref(), Some("direct"));
+        assert_eq!(mgr_fb.resolve_arc("OUTER").as_deref(), Some("direct"));
+
+        // 2. Nested UrlTest: EMPTY and CYCLE_A fail -> fails over to "direct";
+        //    and when an alive nested group fails, fails over to next fastest alive leaf.
+        let mgr_ut = ProxyGroupManager::new(
+            vec![
+                make_group(
+                    "UT_OUTER",
+                    ProxyGroupType::UrlTest,
+                    &["EMPTY", "CYCLE_A", "direct"],
+                    50,
+                ),
+                make_group("EMPTY", ProxyGroupType::UrlTest, &[], 50),
+                make_group("CYCLE_A", ProxyGroupType::Select, &["CYCLE_B"], 0),
+                make_group("CYCLE_B", ProxyGroupType::Select, &["CYCLE_A"], 0),
+                make_group(
+                    "UT_ALIVE_FAIL",
+                    ProxyGroupType::UrlTest,
+                    &["DEAD_INNER", "slow-leaf", "fast-leaf"],
+                    10,
+                ),
+                make_group("DEAD_INNER", ProxyGroupType::Fallback, &["d1"], 0),
+            ],
+            vec![],
+        );
+        assert_eq!(mgr_ut.resolve("UT_OUTER").as_deref(), Some("direct"));
+        mgr_ut.record_delay("d1", None);
+        mgr_ut.record_delay("DEAD_INNER", Some(5));
+        mgr_ut.record_delay("slow-leaf", Some(120));
+        mgr_ut.record_delay("fast-leaf", Some(40));
+        assert_eq!(
+            mgr_ut.resolve("UT_ALIVE_FAIL").as_deref(),
+            Some("fast-leaf")
+        );
+
+        // 3. Nested LoadBalance: INNER has all dead nodes -> every pick fails over to "direct".
+        let mgr_lb = ProxyGroupManager::new(
+            vec![
+                make_group(
+                    "LB_OUTER",
+                    ProxyGroupType::LoadBalance,
+                    &["INNER_DEAD", "INNER_CYCLE", "direct"],
+                    0,
+                ),
+                make_group("INNER_DEAD", ProxyGroupType::Fallback, &["d1"], 0),
+                make_group("INNER_CYCLE", ProxyGroupType::Select, &["LB_OUTER"], 0),
+            ],
+            vec![],
+        );
+        mgr_lb.record_delay("d1", None);
+        for _ in 0..6 {
+            assert_eq!(mgr_lb.resolve("LB_OUTER").as_deref(), Some("direct"));
+        }
     }
 }

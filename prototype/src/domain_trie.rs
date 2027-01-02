@@ -8,8 +8,8 @@
 //!   label byte arena (`Box<[u8]>`), and (for non-ZST `T`) a flat `values` table
 //!   indexed by a sampled popcount rank every 32 nodes.
 //!
-//! For `DomainTrie<()>`, `values` and `value_base` are empty — only 2 heap
-//! allocations regardless of how many hundreds of thousands of domains are loaded.
+//! For `DomainTrie<()>`, `value_base` is empty and `values` is zero-byte-allocated —
+//! only 2 heap allocations regardless of how many hundreds of thousands of domains are loaded.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -396,13 +396,13 @@ impl<T> Builder<T> {
             let node = &mut self.nodes[old as usize];
             let mut mask = 0u8;
             if let Some(v) = node.exact.take() {
-                if !is_zst {
+                if !is_zst || values.is_empty() {
                     values.push(v);
                 }
                 mask |= MASK_EXACT;
             }
             if let Some(v) = node.dot.take() {
-                if !is_zst {
+                if !is_zst || values.is_empty() {
                     values.push(v);
                 }
                 mask |= MASK_DOT;
@@ -606,14 +606,25 @@ impl<T> Sealed<T> {
     #[inline]
     fn exact(&self, node: usize) -> Option<&T> {
         let mask = self.nodes[node].mask();
-        (mask & MASK_EXACT != 0).then(|| &self.values[self.value_index(node)])
+        (mask & MASK_EXACT != 0).then(|| {
+            if std::mem::size_of::<T>() == 0 {
+                &self.values[0]
+            } else {
+                &self.values[self.value_index(node)]
+            }
+        })
     }
 
     #[inline]
     fn dot(&self, node: usize) -> Option<&T> {
         let mask = self.nodes[node].mask();
-        (mask & MASK_DOT != 0)
-            .then(|| &self.values[self.value_index(node) + usize::from(mask & MASK_EXACT)])
+        (mask & MASK_DOT != 0).then(|| {
+            if std::mem::size_of::<T>() == 0 {
+                &self.values[0]
+            } else {
+                &self.values[self.value_index(node) + usize::from(mask & MASK_EXACT)]
+            }
+        })
     }
 
     #[cfg(test)]
@@ -1513,5 +1524,47 @@ mod tests {
         assert_eq!(with_nul.search_min_normalized("ab.com"), Some(1));
         assert_eq!(with_nul.search_min_normalized("ab\0.com"), Some(2));
         assert_eq!(with_nul.search_min_normalized("ab\0\0.com"), None);
+    }
+
+    #[test]
+    fn sealed_zst_trie_supports_value_returning_queries_without_panicking() {
+        let mut trie = DomainTrie::<()>::new();
+        trie.insert_exact("api.example.com", ());
+        trie.insert_suffix("google.com", ());
+        trie.seal();
+
+        assert_eq!(
+            trie.search_min_normalized_stop_at("api.example.com", None),
+            Some(())
+        );
+        assert_eq!(
+            trie.search_min_normalized_stop_at("www.google.com", Some(())),
+            Some(())
+        );
+        assert_eq!(
+            trie.search_min_normalized_stop_at("miss.example.org", None),
+            None
+        );
+
+        assert_eq!(
+            trie.search_min_filtered_stop_at("api.example.com", None, |()| true),
+            Some(())
+        );
+        assert_eq!(
+            trie.search_min_filtered_stop_at("www.google.com", None, |()| false),
+            None
+        );
+
+        let mut exact_hits = 0usize;
+        trie.for_each_match_normalized("api.example.com", |()| exact_hits += 1);
+        assert_eq!(exact_hits, 1);
+
+        let mut suffix_hits = 0usize;
+        trie.for_each_match_normalized("a.b.google.com", |()| suffix_hits += 1);
+        assert_eq!(suffix_hits, 1);
+
+        let mut miss_hits = 0usize;
+        trie.for_each_match_normalized("other.net", |()| miss_hits += 1);
+        assert_eq!(miss_hits, 0);
     }
 }
