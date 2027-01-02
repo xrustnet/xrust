@@ -22,6 +22,7 @@ mod imp {
     /// Large pipes at once: half of the default quota of an unprivileged user.
     const BIG_PIPES: usize = 32;
     const SHARD_BIG_PIPE_LIMIT: usize = 2;
+    const MAX_POOLED_PIPES: usize = 3;
 
     #[repr(align(128))]
     struct PaddedPipeShard(Mutex<Vec<Pipe>>);
@@ -52,6 +53,7 @@ mod imp {
     ];
     static NEXT_THREAD_SHARD: PaddedAtomic = PaddedAtomic(AtomicUsize::new(0));
     static OPEN: PaddedAtomic = PaddedAtomic(AtomicUsize::new(0));
+    static POOLED: PaddedAtomic = PaddedAtomic(AtomicUsize::new(0));
 
     thread_local! {
         static LOCAL_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
@@ -134,6 +136,7 @@ mod imp {
         // Fields drop in declaration order: release the slot after both FDs close.
         _slot: PipeSlot<'static>,
         big: Option<PipeSlot<'static>>,
+        pooled: Option<PipeSlot<'static>>,
     }
 
     impl Pipe {
@@ -187,7 +190,10 @@ mod imp {
                 })
                 .or_else(|| SHARD_POOLS[shard].0.lock().unwrap().pop());
             let mut pipe = match reused {
-                Some(pipe) => pipe,
+                Some(mut pipe) => {
+                    pipe.pooled = None;
+                    pipe
+                }
                 None => {
                     let slot = PipeSlot::acquire(&OPEN.0, max_open_pipes())?;
                     let mut fds = [0; 2];
@@ -207,6 +213,7 @@ mod imp {
                             write: OwnedFd::from_raw_fd(fds[1]),
                             _slot: slot,
                             big: None,
+                            pooled: None,
                         }
                     }
                 }
@@ -265,6 +272,10 @@ mod imp {
             let Some(mut pipe) = self.pipe.take() else {
                 return;
             };
+            let Ok(pooled) = PipeSlot::acquire(&POOLED.0, MAX_POOLED_PIPES) else {
+                return;
+            };
+            pipe.pooled = Some(pooled);
             // A pipe with `pipe.big.is_some()` already holds a valid `PipeSlot` within
             // `BIG_PIPES`, so parking it in `LOCAL_BIG_PIPES` or `SHARD_BIG_POOLS`
             // cannot exceed the global big-pipe quota.
