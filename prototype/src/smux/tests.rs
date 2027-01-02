@@ -935,3 +935,385 @@ async fn smux_and_h2mux_concurrent_tcp_udp_stalled_reader_and_forced_reset_retur
     udp_server.abort();
     Ok(())
 }
+
+#[tokio::test]
+async fn h2mux_vision_writes_unpadding_header_before_h2_preface() -> Result<()> {
+    for padding in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let echo = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            let mut buf = [0u8; 12];
+            sock.read_exact(&mut buf).await?;
+            sock.write_all(&buf).await?;
+            sock.shutdown().await?;
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let vision_id = Uuid::new_v4();
+        let (mut client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let server = tokio::spawn(relay_with_config(
+            sr,
+            sw,
+            test_mux_context(addr),
+            Some(vision_id),
+            None,
+            None,
+        ));
+
+        timeout(Duration::from_secs(5), async {
+            client_io
+                .write_all(&hello_proto(PROTO_H2MUX, padding)?)
+                .await?;
+            client_io.flush().await?;
+
+            // Mandatory 21-byte Vision end-padding header must precede H2MUX downlink traffic.
+            let mut hdr = [0u8; 21];
+            client_io.read_exact(&mut hdr).await?;
+            assert_eq!(&hdr[..16], vision_id.as_bytes());
+            assert_eq!(hdr[16], 1);
+            assert_eq!(&hdr[17..21], &[0, 0, 0, 0]);
+
+            let h2_io: Box<dyn crate::backend::Tunnel> = if padding {
+                Box::new(PaddedIo::new(client_io))
+            } else {
+                Box::new(client_io)
+            };
+            let carrier = h2mux::H2Carrier::connect(h2_io).await?;
+            let mut req = vec![0, 0];
+            put_socks_target(&mut req, &Target::socket(addr))?;
+            let mut stream = carrier.open(&req).await?;
+            stream.write_all(b"vision-h2mux").await?;
+            let mut reply = [0u8; 12];
+            stream.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"vision-h2mux");
+            drop(stream);
+            carrier.close();
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        echo.await??;
+        let _ = timeout(Duration::from_secs(2), server).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn h2mux_and_smux_v2_preserve_upload_when_origin_closes_first() -> Result<()> {
+    let cases = [
+        (
+            "h2mux",
+            r#"{"enabled":true,"protocol":"h2mux","maxConnections":1}"#,
+        ),
+        (
+            "smux-v2",
+            r#"{"enabled":true,"protocol":"smux","logicalHalfClose":"require","maxConnections":1}"#,
+        ),
+    ];
+
+    for (label, cfg) in cases {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let (uploaded_tx, uploaded_rx) = tokio::sync::oneshot::channel();
+        let origin = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await?;
+            // Origin closes its write half FIRST before reading the client's upload.
+            sock.write_all(b"origin-done").await?;
+            sock.shutdown().await?;
+            let mut uploaded = Vec::new();
+            sock.read_to_end(&mut uploaded).await?;
+            let _ = uploaded_tx.send(uploaded);
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let (sr, sw) = tokio::io::split(server_io);
+        let server = tokio::spawn(relay(sr, sw, test_mux_context(addr), None));
+
+        let settings: Settings = serde_json::from_str(cfg)?;
+        let client = settings.compile()?.unwrap();
+        let mut carrier = Some(client_io);
+
+        timeout(Duration::from_secs(5), async {
+            let mut stream = client
+                .open(&Target::socket(addr), false, || {
+                    let io = carrier.take();
+                    async move {
+                        Ok((
+                            Box::new(io.expect("unexpected redial"))
+                                as Box<dyn crate::backend::Tunnel>,
+                            None,
+                        ))
+                    }
+                })
+                .await?;
+
+            // Wait for origin's download payload and EOF first.
+            let mut down = Vec::new();
+            stream.read_to_end(&mut down).await?;
+            assert_eq!(down, b"origin-done", "{label}: download mismatch");
+
+            // Client upload must still succeed after origin closed its write side.
+            stream
+                .write_all(b"client-upload-after-origin-eof")
+                .await
+                .with_context(|| format!("{label}: upload write failed after origin EOF"))?;
+            stream.shutdown().await?;
+
+            let uploaded = uploaded_rx.await?;
+            assert_eq!(
+                uploaded, b"client-upload-after-origin-eof",
+                "{label}: origin did not receive post-EOF client upload"
+            );
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+
+        client.reset_connections();
+        origin.await??;
+        let _ = timeout(Duration::from_secs(2), server).await;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn smux_open_during_bulk_backpressure_does_not_crash_carrier() -> Result<()> {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct GatedWriter<W> {
+        inner: W,
+        gate: Option<tokio::sync::oneshot::Receiver<()>>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for GatedWriter<W> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(gate) = &mut self.gate {
+                if Pin::new(gate).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.gate = None;
+            }
+            Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            if let Some(gate) = &mut self.gate {
+                if Pin::new(gate).poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.gate = None;
+            }
+            Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    struct CountingReader<R> {
+        inner: R,
+        bytes: Arc<AtomicUsize>,
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for CountingReader<R> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let res = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = &res {
+                let n = buf.filled().len() - before;
+                if n > 0 {
+                    self.bytes.fetch_add(n, Ordering::SeqCst);
+                }
+            }
+            res
+        }
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let origin = tokio::spawn(async move {
+        // Stream 3: bulk flood to saturate server Session::output (256 slots * 16 KiB).
+        let (mut bulk_sock, _) = listener.accept().await?;
+        let bulk_task = tokio::spawn(async move {
+            let chunk = vec![0x55u8; 16 * 1024];
+            for _ in 0..300 {
+                if bulk_sock.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+            let _ = bulk_sock.shutdown().await;
+        });
+
+        // Stream 7: healthy echo after backpressure clears.
+        let (mut echo_sock, _) = listener.accept().await?;
+        let mut buf = [0u8; 4];
+        echo_sock.read_exact(&mut buf).await?;
+        echo_sock.write_all(&buf).await?;
+        echo_sock.shutdown().await?;
+        let _ = bulk_task.await;
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+    let (client_r, mut client_w) = tokio::io::split(client_io);
+    let (sr, sw) = tokio::io::split(server_io);
+    let (gate_tx, gate_rx) = tokio::sync::oneshot::channel();
+    let server_read = Arc::new(AtomicUsize::new(0));
+    let server_read_task = Arc::clone(&server_read);
+
+    let (session, queue) = Session::new();
+    let run_session = Arc::clone(&session);
+    let ctx = Arc::new(test_mux_context(addr));
+    let server = tokio::spawn(async move {
+        run_session
+            .run(
+                CountingReader {
+                    inner: sr,
+                    bytes: server_read_task,
+                },
+                GatedWriter {
+                    inner: sw,
+                    gate: Some(gate_rx),
+                },
+                queue,
+                false,
+                Some(ctx),
+                None,
+            )
+            .await
+    });
+
+    let mut req = vec![0, 0];
+    put_socks_target(&mut req, &Target::socket(addr))?;
+    let stream3_open = [encode(OPEN, 3, &[]), encode(DATA, 3, &req)].concat();
+    client_w.write_all(&stream3_open).await?;
+
+    // Wait until Session::output is 100% saturated while transport writer is paused.
+    timeout(Duration::from_secs(3), async {
+        while session.output_capacity() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("bulk download should saturate SMUX output queue");
+
+    // Send OPEN(5) while output queue is full — carrier must NOT crash.
+    let open5 = encode(OPEN, 5, &[]);
+    let expected_read = stream3_open.len() + open5.len();
+    client_w.write_all(&open5).await?;
+    timeout(Duration::from_secs(2), async {
+        while server_read.load(Ordering::SeqCst) < expected_read {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("server should read OPEN(5)");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !server.is_finished(),
+        "SMUX carrier crashed on OPEN during bulk download backpressure"
+    );
+
+    // Unblock transport writer and verify FIN(5) arrives and stream 3 drains intact.
+    let _ = gate_tx.send(());
+    let mut frames = Frames::new(client_r, false);
+    let mut saw_fin5 = false;
+    let mut stream3_bytes = 0usize;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let (cmd, id, data) = frames.next().await?;
+            match (cmd, id) {
+                (FIN, 5) => saw_fin5 = true,
+                (DATA, 3) => stream3_bytes += data.len(),
+                (FIN, 3) => break,
+                _ => {}
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert!(saw_fin5, "expected rejection FIN for stream 5");
+    assert_eq!(stream3_bytes, 1 + 300 * 16 * 1024);
+
+    // Verify carrier remains healthy by opening stream 7 and completing an echo.
+    let mut req7 = req.clone();
+    req7.extend_from_slice(b"ping");
+    client_w
+        .write_all(&[encode(OPEN, 7, &[]), encode(DATA, 7, &req7)].concat())
+        .await?;
+    timeout(Duration::from_secs(3), async {
+        let mut resp = Vec::new();
+        loop {
+            let (cmd, id, data) = frames.next().await?;
+            if id == 7 {
+                if cmd == DATA {
+                    resp.extend_from_slice(&data);
+                    if resp.len() >= 5 {
+                        break;
+                    }
+                } else if cmd == FIN {
+                    break;
+                }
+            }
+        }
+        assert_eq!(resp, b"\0ping");
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+
+    drop(client_w);
+    drop(frames);
+    origin.await??;
+    let _ = timeout(Duration::from_secs(2), server).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn smux_v2_fin_after_half_close_cancels_fin_and_fails_writes() -> Result<()> {
+    let (a, mut b) = tokio::io::duplex(16 * 1024);
+    let (session, queue) = Session::new_with_options(true);
+    let mut s3 = session.open(3, &[0, 0])?;
+    let mut s5 = session.open(5, &[0, 0])?;
+    let (r, w) = tokio::io::split(a);
+    let task = tokio::spawn(async move { session.run(r, w, queue, false, None, None).await });
+
+    // Peer delivers data then HALF_CLOSE on stream 3: read reaches EOF while writes stay open.
+    b.write_all(&[encode(DATA, 3, b"\0hello"), encode(HALF_CLOSE, 3, &[])].concat())
+        .await?;
+    let mut got = Vec::new();
+    timeout(Duration::from_secs(2), s3.read_to_end(&mut got)).await??;
+    assert_eq!(got, b"hello");
+    s3.write_all(b"still-open").await?;
+
+    // Peer now sends terminal FIN on stream 3, followed by DATA on stream 5 as a causal barrier.
+    b.write_all(&[encode(FIN, 3, &[]), encode(DATA, 5, b"\0sync")].concat())
+        .await?;
+    let mut sync_buf = [0u8; 4];
+    timeout(Duration::from_secs(2), s5.read_exact(&mut sync_buf)).await??;
+    assert_eq!(&sync_buf, b"sync");
+
+    // Stream 3 must have observed FIN and reject further writes with BrokenPipe.
+    let err = s3
+        .write_all(b"after-fin")
+        .await
+        .expect_err("writes after HALF_CLOSE + FIN must fail with BrokenPipe");
+    assert_eq!(err.kind(), io::ErrorKind::BrokenPipe);
+
+    drop(b);
+    let _ = timeout(Duration::from_secs(2), task).await;
+    Ok(())
+}

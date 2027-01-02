@@ -2,7 +2,7 @@
 //! caller-supplied `tun_fd` (Android `VpnService` / iOS `NEPacketTunnelProvider`),
 //! with an in-process `smoltcp` IPv4/IPv6 TCP/UDP stack, FakeDNS, and sniffing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::backend::{Backend, Flow};
+use crate::quic::FastIntMap;
 use crate::routing::{Host, StringList, Target};
 use crate::sniff::Sniffing;
 use crate::state::{Meter, Metered, Traffic};
@@ -26,8 +27,8 @@ use crate::udp::{self, ContextInfo, Packet};
 use crate::wireguard::stack::new_tcp_socket;
 use crate::wireguard::stack::{
     ChannelDevice, DirtyBridgeQueue, TCP_RX_SLAB_CAP, TcpBridge, TcpSocketPool, WgTcpStream,
-    build_interface, build_udp_packet_into, has_ipv6_ext_header, parse_tcp_syn, parse_tcp_tuple,
-    parse_udp_packet_ref, smol_instant, to_smol_endpoint,
+    build_interface, build_udp_packet_into, carve_slab_bytes, parse_ip_packet, smol_instant,
+    to_smol_endpoint,
 };
 use crate::{CONNECT_TIMEOUT, canonical_address};
 
@@ -53,11 +54,54 @@ pub struct Inbound {
     pub mtu: u16,
     pub tun_fd: Option<i32>,
     pub addresses: Vec<IpNet>,
+    pub auto_route: Option<crate::tun_auto_route::AutoRouteConfig>,
     pub packet_info: bool,
     pub udp_timeout: Duration,
     pub max_tcp_sessions: usize,
     pub max_udp_sessions: usize,
     pub sniffing: Sniffing,
+    sniffing_key: String,
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SniffingKey {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    dest_override: Vec<String>,
+    #[serde(default, alias = "excludedDomains")]
+    domains_excluded: Vec<String>,
+    #[serde(default)]
+    ips_excluded: Vec<String>,
+    #[serde(default)]
+    route_only: bool,
+    #[serde(default)]
+    metadata_only: bool,
+}
+
+fn resolve_packet_info(explicit: Option<bool>, has_tun_fd: bool, is_apple: bool) -> Result<bool> {
+    let default_pi = is_apple;
+    let packet_info = explicit.unwrap_or(default_pi);
+    if is_apple {
+        ensure!(
+            packet_info || has_tun_fd,
+            "macOS/iOS utun devices created by xrust always include a 4-byte packet-info header; packetInfo cannot be false without tunFd"
+        );
+    } else {
+        ensure!(
+            !packet_info || has_tun_fd,
+            "tun packetInfo requires tunFd (the device xrust creates has no packet-info header)"
+        );
+    }
+    Ok(packet_info)
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AutoRouteSetting {
+    Bool(bool),
+    Config(crate::tun_auto_route::AutoRouteConfig),
 }
 
 #[derive(Deserialize)]
@@ -82,8 +126,8 @@ struct Settings {
     // Xray (`gateway`) names the interface addresses; xrust used `address` first.
     #[serde(default, alias = "gateway")]
     address: StringList,
-    #[serde(default)]
-    auto_route: bool,
+    #[serde(default, alias = "auto_route")]
+    auto_route: Option<AutoRouteSetting>,
     // Xray TUN fields xrust does not implement; accepted only to be reported loudly.
     #[serde(default)]
     dns: StringList,
@@ -111,18 +155,17 @@ struct Settings {
 
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
+        let sniffing_key = match value.get("sniffing") {
+            Some(v) if !v.is_null() => serde_json::from_value::<SniffingKey>(v.clone())
+                .ok()
+                .and_then(|k| serde_json::to_string(&k).ok())
+                .unwrap_or_default(),
+            _ => serde_json::to_string(&SniffingKey::default()).unwrap_or_default(),
+        };
         let profile: Profile =
             serde_json::from_value(value).context("invalid tun inbound configuration")?;
         let settings = profile.settings.unwrap_or_default();
         let _ = settings.user_level;
-
-        if settings.auto_route {
-            // Not fatal: such configs have always started, with routes set by the host.
-            crate::log::warn(
-                "proxy/tun",
-                "autoRoute is ignored; configure routes externally",
-            );
-        }
 
         // Xray refuses to start a TUN whose system DNS would bypass it; do the same
         // rather than bring up an interface that silently leaks DNS.
@@ -173,14 +216,11 @@ impl Inbound {
             addresses.push(net);
         }
 
-        let default_pi = cfg!(any(target_os = "macos", target_os = "ios")) && tun_fd.is_some();
-        let packet_info = settings.packet_info.unwrap_or(default_pi);
-        // Without `tunFd` the device is created by xrust with IFF_NO_PI, so a 4-byte
-        // packet-info header would corrupt every packet.
-        ensure!(
-            !packet_info || tun_fd.is_some(),
-            "tun packetInfo requires tunFd (the device xrust creates has no packet-info header)"
-        );
+        let packet_info = resolve_packet_info(
+            settings.packet_info,
+            tun_fd.is_some(),
+            cfg!(any(target_os = "macos", target_os = "ios")),
+        )?;
         // SIOCSIFADDR keeps only one IPv4 address; refuse instead of silently dropping.
         ensure!(
             tun_fd.is_some() || addresses.iter().filter(|a| a.addr().is_ipv4()).count() <= 1,
@@ -203,17 +243,74 @@ impl Inbound {
             settings.max_udp_sessions
         };
 
+        let auto_route = match settings.auto_route {
+            None | Some(AutoRouteSetting::Bool(false)) => None,
+            Some(AutoRouteSetting::Bool(true)) => {
+                let mut inet4 = addresses.iter().find_map(|net| match net {
+                    IpNet::V4(v4) => Some(*v4),
+                    IpNet::V6(_) => None,
+                });
+                let inet6 = addresses.iter().find_map(|net| match net {
+                    IpNet::V6(v6) => Some(*v6),
+                    IpNet::V4(_) => None,
+                });
+                if inet4.is_none() && inet6.is_none() {
+                    inet4 = Some("198.18.0.1/30".parse().expect("valid default tun v4 CIDR"));
+                }
+                let cfg = crate::tun_auto_route::AutoRouteConfig {
+                    enabled: true,
+                    interface_name: name.clone(),
+                    inet4_address: inet4,
+                    inet6_address: inet6,
+                    mtu,
+                    ..Default::default()
+                };
+                cfg.validate()
+                    .context("invalid tun autoRoute configuration")?;
+                Some(cfg)
+            }
+            Some(AutoRouteSetting::Config(mut cfg)) => {
+                if cfg.enabled {
+                    if cfg.interface_name.trim().is_empty()
+                        || (cfg.interface_name == DEFAULT_TUN_NAME && name != DEFAULT_TUN_NAME)
+                    {
+                        cfg.interface_name = name.clone();
+                    }
+                    if cfg.mtu == 0 {
+                        cfg.mtu = mtu;
+                    }
+                    if cfg.inet4_address.is_none() && cfg.inet6_address.is_none() {
+                        cfg.inet4_address = addresses.iter().find_map(|net| match net {
+                            IpNet::V4(v4) => Some(*v4),
+                            IpNet::V6(_) => None,
+                        });
+                        cfg.inet6_address = addresses.iter().find_map(|net| match net {
+                            IpNet::V6(v6) => Some(*v6),
+                            IpNet::V4(_) => None,
+                        });
+                    }
+                    cfg.validate()
+                        .context("invalid tun autoRoute configuration")?;
+                    Some(cfg)
+                } else {
+                    None
+                }
+            }
+        };
+
         Ok(Self {
             tag: profile.tag,
             name,
             mtu,
             tun_fd,
             addresses,
+            auto_route,
             packet_info,
             udp_timeout,
             max_tcp_sessions,
             max_udp_sessions,
             sniffing: profile.sniffing.unwrap_or_default(),
+            sniffing_key,
         })
     }
 
@@ -221,14 +318,21 @@ impl Inbound {
     /// needs a restart is folded into the first component (equality is all that matters).
     pub(crate) fn bind_key(&self) -> (String, u16, Option<i32>) {
         let addresses: Vec<String> = self.addresses.iter().map(ToString::to_string).collect();
+        let auto_route_key = self
+            .auto_route
+            .as_ref()
+            .and_then(|c| serde_json::to_string(c).ok())
+            .unwrap_or_default();
         let fingerprint = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             self.name,
             addresses.join(","),
             self.packet_info,
             self.udp_timeout.as_secs(),
             self.max_tcp_sessions,
             self.max_udp_sessions,
+            auto_route_key,
+            self.sniffing_key,
         );
         (fingerprint, self.mtu, self.tun_fd)
     }
@@ -383,15 +487,19 @@ mod unix {
 
     pub(crate) struct Device {
         io: AsyncFd<OwnedFd>,
+        actual_name: String,
         _claim: Claim,
     }
 
-    fn open_tun_fd(inbound: &Inbound) -> Result<OwnedFd> {
+    fn open_tun_fd(inbound: &Inbound) -> Result<(OwnedFd, String)> {
         if let Some(raw_fd) = inbound.tun_fd {
             ensure!(raw_fd >= 0, "invalid tunFd: {raw_fd}");
             set_nonblocking(raw_fd).context("set O_NONBLOCK on provided tunFd")?;
             // SAFETY: caller transferred ownership of `tunFd` (e.g. Android VpnService.detachFd()).
-            return Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            return Ok((
+                unsafe { OwnedFd::from_raw_fd(raw_fd) },
+                inbound.name.clone(),
+            ));
         }
 
         #[cfg(target_os = "linux")]
@@ -482,7 +590,7 @@ mod unix {
 
     pub(super) fn prepare(inbound: &Inbound) -> Result<Device> {
         let supplied = inbound.tun_fd.map(Claim::acquire).transpose()?;
-        let fd = open_tun_fd(inbound)?;
+        let (fd, actual_name) = open_tun_fd(inbound)?;
         let claim = match supplied {
             Some(claim) => claim,
             None => Claim::acquire(fd.as_raw_fd())?,
@@ -491,7 +599,11 @@ mod unix {
         let io =
             unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
                 .context("register TUN fd with tokio reactor")?;
-        Ok(Device { io, _claim: claim })
+        Ok(Device {
+            io,
+            actual_name,
+            _claim: claim,
+        })
     }
 
     pub(super) async fn serve_tun(
@@ -529,24 +641,28 @@ mod unix {
         let mut tcp_pool = TcpSocketPool::new();
         let wake = Arc::new(Notify::new());
         let dirty_queue = Arc::new(DirtyBridgeQueue::new(wake.clone()));
-        let mut tcp_bridges: HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)> =
-            HashMap::new();
+        let mut tcp_bridges: FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)> =
+            FastIntMap::default();
         let mut local_dirty: Vec<SocketHandle> = Vec::with_capacity(64);
         let mut dirty_work: Vec<SocketHandle> = Vec::with_capacity(64);
         let mut app_dirty_scratch: Vec<SocketHandle> = Vec::with_capacity(64);
-        let mut active_tcp_tuples: HashMap<(SocketAddr, SocketAddr), SocketHandle> = HashMap::new();
-        let mut pending_streams: HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)> =
-            HashMap::new();
+        let mut active_tcp_tuples: FastIntMap<(SocketAddr, SocketAddr), SocketHandle> =
+            FastIntMap::default();
+        let mut pending_streams: FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)> =
+            FastIntMap::default();
         let mut pending_keys: Vec<(SocketAddr, SocketAddr)> = Vec::new();
 
-        let mut udp_sessions: HashMap<SocketAddr, TunUdpSession> = HashMap::new();
+        let mut udp_sessions: FastIntMap<SocketAddr, TunUdpSession> = FastIntMap::default();
         let mut udp_lru: VecDeque<(SocketAddr, u64)> = VecDeque::with_capacity(128);
         let mut udp_gen: u64 = 0;
         let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<TunUdpReply>(512);
         let mut pending_tx: VecDeque<TxPacket> = VecDeque::with_capacity(128);
         let mut pool = PacketPool::new(max_frame);
         let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
+        let mut udp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
         let mut next_maintenance = Instant::now() + Duration::from_secs(2);
+        let mut next_tcp_poll_at: Option<Instant> = None;
+        let mut sleep_deadline: Option<Instant> = None;
         let counters = traffic.metrics.inbound_counters(&inbound.tag, "tun");
         let mut tcp_dirty = false;
         let mut tcp_timer_due = false;
@@ -554,6 +670,43 @@ mod unix {
         tokio::pin!(sleep);
 
         let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+
+        let _auto_route_guard = inbound.auto_route.as_ref().and_then(|cfg| {
+            if !cfg.enabled {
+                return None;
+            }
+            let mut cfg = cfg.clone();
+            if inbound.tun_fd.is_none() {
+                cfg.interface_name = tun.actual_name.clone();
+            }
+            let mut manager = crate::tun_auto_route::AutoRouteManager::new(cfg);
+            match manager.apply() {
+                Ok(()) => {
+                    crate::inbound_pipeline::log_inbound_event(
+                        &inbound.tag,
+                        "tun",
+                        None,
+                        "tun",
+                        crate::log::Level::Info,
+                        &format!("autoRoute applied for interface {}", tun.actual_name),
+                    );
+                    Some(manager)
+                }
+                Err(err) => {
+                    crate::inbound_pipeline::log_inbound_event(
+                        &inbound.tag,
+                        "tun",
+                        None,
+                        "tun",
+                        crate::log::Level::Warning,
+                        &format!(
+                            "autoRoute setup failed (continuing without auto routes): {err:#}"
+                        ),
+                    );
+                    None
+                }
+            }
+        });
 
         crate::inbound_pipeline::log_inbound_event(
             &inbound.tag,
@@ -563,7 +716,7 @@ mod unix {
             crate::log::Level::Info,
             &format!(
                 "ready (name={}, mtu={}, fd_mode={})",
-                inbound.name,
+                tun.actual_name,
                 inbound.mtu,
                 inbound.tun_fd.is_some()
             ),
@@ -574,15 +727,26 @@ mod unix {
             let std_now = now.into_std();
             let smol_now = smol_instant(epoch, std_now);
 
+            if let Some(deadline) = next_tcp_poll_at {
+                if now >= deadline {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                    next_tcp_poll_at = None;
+                }
+            }
+
             if dirty_queue.has_pending() {
                 tcp_dirty = true;
             }
 
-            // 1. Pump only dirty TCP bridges (app <-> smoltcp) and poll smoltcp only when TCP is dirty.
-            if tcp_dirty {
+            // 1. Pump only dirty TCP bridges (app <-> smoltcp) and poll smoltcp only when TCP is dirty
+            //    and `pending_tx` has headroom so TX segments are never dropped silently.
+            if tcp_dirty && pending_tx.len() < MAX_PENDING_TX - 64 {
+                let mut iface_polled = false;
                 if !device.rx_queue.is_empty() || tcp_timer_due {
                     iface.poll(smol_now, &mut device, &mut sockets);
                     tcp_timer_due = false;
+                    iface_polled = true;
                 }
                 dirty_queue.drain_into(&mut app_dirty_scratch);
                 for h in app_dirty_scratch.drain(..) {
@@ -631,6 +795,7 @@ mod unix {
                 );
                 if any_progressed || aborted_stale || !device.rx_queue.is_empty() {
                     iface.poll(smol_now, &mut device, &mut sockets);
+                    iface_polled = true;
                 }
                 while let Some((pkt, len)) = device.pop_tx_with_len() {
                     if pending_tx.len() < MAX_PENDING_TX {
@@ -640,6 +805,18 @@ mod unix {
                     }
                 }
                 tcp_dirty = !device.rx_queue.is_empty() || !local_dirty.is_empty();
+                if iface_polled {
+                    let has_tcp_now = !tcp_bridges.is_empty()
+                        || !pending_streams.is_empty()
+                        || !device.rx_queue.is_empty();
+                    next_tcp_poll_at = if has_tcp_now {
+                        iface
+                            .poll_delay(smol_now, &sockets)
+                            .map(|d| now + Duration::from_micros(d.total_micros()))
+                    } else {
+                        None
+                    };
+                }
             }
 
             // 2. Flush pending_tx to TUN fd non-blockingly.
@@ -701,35 +878,42 @@ mod unix {
                 }
             }
 
-            let has_tcp = !tcp_bridges.is_empty()
-                || !pending_streams.is_empty()
-                || !device.rx_queue.is_empty();
-            let poll_wait = if tcp_dirty {
-                Duration::ZERO
-            } else if has_tcp {
-                iface
-                    .poll_delay(smol_now, &sockets)
-                    .map(|d| Duration::from_micros(d.total_micros()))
-                    .unwrap_or(Duration::from_millis(250))
-                    .min(Duration::from_millis(250))
-            } else {
-                Duration::from_millis(250)
+            let tx_congested = pending_tx.len() >= MAX_PENDING_TX - 64;
+            if tcp_dirty && !tx_congested {
+                continue;
+            }
+            if tcp_bridges.is_empty() && pending_streams.is_empty() && device.rx_queue.is_empty() {
+                next_tcp_poll_at = None;
+            }
+            let desired = match next_tcp_poll_at {
+                Some(tcp_at) => tcp_at.min(next_maintenance),
+                None => next_maintenance,
             };
-            let sleep_dur = poll_wait.min(next_maintenance.saturating_duration_since(now));
-            sleep.as_mut().reset(now + sleep_dur);
+            let need_reset = match sleep_deadline {
+                None => true,
+                Some(cur) => desired < cur || now >= cur,
+            };
+            if need_reset {
+                sleep.as_mut().reset(desired);
+                sleep_deadline = Some(desired);
+            }
 
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 Ok(mut guard) = async_fd.writable(), if tx_blocked => {
                     guard.clear_ready();
                 }
-                Some(reply) = udp_reply_rx.recv() => {
+                Some(reply) = udp_reply_rx.recv(), if !tx_congested => {
                     enqueue_udp_reply(reply, &mut pending_tx, &mut pool);
-                    while let Ok(reply) = udp_reply_rx.try_recv() {
+                    for _ in 0..63 {
+                        if pending_tx.len() >= MAX_PENDING_TX - 64 {
+                            break;
+                        }
+                        let Ok(reply) = udp_reply_rx.try_recv() else { break };
                         enqueue_udp_reply(reply, &mut pending_tx, &mut pool);
                     }
                 }
-                Ok(mut guard) = async_fd.readable() => {
+                Ok(mut guard) = async_fd.readable(), if !tx_congested => {
                     let rx_now = Instant::now();
                     for _ in 0..MAX_READ_BATCH {
                         let mut pkt = device.take_rx_buf().unwrap_or_else(|| pool.take());
@@ -775,7 +959,9 @@ mod unix {
                                     &mut udp_lru,
                                     &mut udp_gen,
                                     &udp_reply_tx,
+                                    &mut udp_rx_slab,
                                     &mut pool,
+                                    &mut tcp_timer_due,
                                     epoch,
                                     rx_now,
                                 ) {
@@ -802,14 +988,11 @@ mod unix {
                         }
                     }
                 }
-                _ = wake.notified() => {
+                _ = wake.notified(), if !tx_congested => {
                     tcp_dirty = true;
                 }
                 _ = &mut sleep => {
-                    if has_tcp {
-                        tcp_dirty = true;
-                        tcp_timer_due = true;
-                    }
+                    sleep_deadline = None;
                 }
             }
         }
@@ -820,11 +1003,11 @@ mod unix {
     /// `PENDING_SYN_TIMEOUT`. Returns `true` if any stale socket was aborted.
     #[allow(clippy::too_many_arguments)]
     fn spawn_established(
-        pending: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+        pending: &mut FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
         keys: &mut Vec<(SocketAddr, SocketAddr)>,
-        tuples: &HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+        tuples: &FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
         sockets: &mut SocketSet<'static>,
-        tcp_bridges: &mut HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+        tcp_bridges: &mut FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
         local_dirty: &mut Vec<SocketHandle>,
         listener_addr: SocketAddr,
         inbound: &Arc<Inbound>,
@@ -908,6 +1091,7 @@ mod unix {
     }
 
     /// IPv4 with MF set or a non-zero fragment offset, or an IPv6 Fragment header.
+    #[cfg(test)]
     pub(super) fn is_ip_fragment(pkt: &[u8]) -> bool {
         match pkt.first().map(|b| b >> 4) {
             Some(4) => pkt.len() >= 8 && (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0,
@@ -917,6 +1101,7 @@ mod unix {
     }
 
     /// IPv4/IPv6 multicast or IPv4 limited broadcast (`255.255.255.255`).
+    #[cfg(test)]
     pub(super) fn is_multicast_or_broadcast(pkt: &[u8]) -> bool {
         match pkt.first().map(|b| b >> 4) {
             Some(4) if pkt.len() >= 20 => {
@@ -948,6 +1133,33 @@ mod unix {
         }
     }
 
+    /// Defense-in-depth verification after immediate SYN ingress polling: ensures
+    /// the newly added listening socket transitioned out of `Listen` and bound to
+    /// the expected remote source endpoint. Otherwise removes and recycles it.
+    pub(super) fn verify_tun_syn_accepted(
+        handle: SocketHandle,
+        tuple: (SocketAddr, SocketAddr),
+        sockets: &mut SocketSet<'static>,
+        tcp_pool: &mut TcpSocketPool,
+        tcp_bridges: &mut FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+        active_tcp_tuples: &mut FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
+        pending_streams: &mut FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+    ) -> bool {
+        let sock = sockets.get::<smoltcp::socket::tcp::Socket>(handle);
+        if sock.state() != smoltcp::socket::tcp::State::Listen
+            && sock.remote_endpoint() == Some(to_smol_endpoint(tuple.0))
+        {
+            return true;
+        }
+        tcp_bridges.remove(&handle);
+        if active_tcp_tuples.get(&tuple) == Some(&handle) {
+            active_tcp_tuples.remove(&tuple);
+        }
+        pending_streams.remove(&tuple);
+        tcp_pool.remove_and_recycle(sockets, handle);
+        false
+    }
+
     /// Processes a single TUN RX packet whose L3 IP header starts at `offset`.
     /// Returns `true` if the packet was handed to `smoltcp` (marking TCP dirty).
     #[allow(clippy::too_many_arguments)]
@@ -964,52 +1176,164 @@ mod unix {
         sockets: &mut SocketSet<'static>,
         tcp_pool: &mut TcpSocketPool,
         dirty_queue: &Arc<DirtyBridgeQueue>,
-        tcp_bridges: &mut HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+        tcp_bridges: &mut FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
         local_dirty: &mut Vec<SocketHandle>,
-        active_tcp_tuples: &mut HashMap<(SocketAddr, SocketAddr), SocketHandle>,
-        pending_streams: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
-        udp_sessions: &mut HashMap<SocketAddr, TunUdpSession>,
+        active_tcp_tuples: &mut FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
+        pending_streams: &mut FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+        udp_sessions: &mut FastIntMap<SocketAddr, TunUdpSession>,
         udp_lru: &mut VecDeque<(SocketAddr, u64)>,
         udp_gen: &mut u64,
         udp_reply_tx: &mpsc::Sender<TunUdpReply>,
+        udp_rx_slab: &mut BytesMut,
         pool: &mut PacketPool,
+        tcp_timer_due: &mut bool,
         epoch: std::time::Instant,
         now: Instant,
     ) -> bool {
-        let ip = &pkt[offset..];
+        let Some(ip) = parse_ip_packet(&pkt[offset..]) else {
+            pool.recycle(pkt);
+            return false;
+        };
         // IP fragments carry no L4 header (except the first) and are not reassembled:
         // never let them be parsed as UDP/SYN.
-        if is_ip_fragment(ip) || is_multicast_or_broadcast(ip) {
+        if ip.is_fragment || ip.is_multicast_or_broadcast() {
             pool.recycle(pkt);
             return false;
         }
-        // 1. UDP datagram -> dispatch into xrust native UDP relay (supports FakeDNS,
-        //    QUIC sniffing, and published `udp::Direct` fast-path shortcut).
-        if let Some((src, dst, payload)) = parse_udp_packet_ref(ip) {
-            let target = Target {
-                host: Host::Ip(dst.ip()),
-                port: dst.port(),
-            };
-            // A session whose relay task ended is a black hole: evict and recreate it
-            // rather than refreshing `last_active` on a closed sender.
-            if udp_sessions.get(&src).is_some_and(|s| s.tx.is_closed()) {
-                udp_sessions.remove(&src);
-            }
-            if let Some(session) = udp_sessions.get_mut(&src) {
-                session.last_active = now;
-                let mut needs_lru_compact = false;
-                if now.saturating_duration_since(session.last_lru_touch) >= Duration::from_secs(1) {
+
+        match ip.proto {
+            // 1. UDP datagram -> dispatch into xrust native UDP relay (supports FakeDNS,
+            //    QUIC sniffing, and published `udp::Direct` fast-path shortcut).
+            17 => {
+                if let Some((src, dst, payload)) = ip.udp() {
+                    let target = Target {
+                        host: Host::Ip(dst.ip()),
+                        port: dst.port(),
+                    };
+                    if let Some(session) = udp_sessions.get_mut(&src) {
+                        if !session.tx.is_closed() {
+                            session.last_active = now;
+                            let mut needs_lru_compact = false;
+                            if now.saturating_duration_since(session.last_lru_touch)
+                                >= Duration::from_secs(1)
+                            {
+                                *udp_gen = udp_gen.wrapping_add(1);
+                                session.generation = *udp_gen;
+                                session.last_lru_touch = now;
+                                udp_lru.push_back((src, session.generation));
+                                let lru_cap = inbound.max_udp_sessions.saturating_mul(4).max(1024);
+                                needs_lru_compact = udp_lru.len() > lru_cap;
+                            }
+                            if !inbound.sniffing.udp_bittorrent(payload)
+                                && session.direct.try_send(&target, payload)
+                            {
+                                if needs_lru_compact {
+                                    udp_lru.retain(|(k, g)| {
+                                        udp_sessions.get(k).is_some_and(|s| s.generation == *g)
+                                    });
+                                }
+                                pool.recycle(pkt);
+                                return false;
+                            }
+                            session.direct.queue();
+                            match session.tx.try_reserve() {
+                                Ok(permit) => {
+                                    permit.send(Packet {
+                                        target,
+                                        data: carve_slab_bytes(udp_rx_slab, payload),
+                                    });
+                                }
+                                Err(_) => {
+                                    session.direct.unqueue();
+                                }
+                            }
+                            if needs_lru_compact {
+                                udp_lru.retain(|(k, g)| {
+                                    udp_sessions.get(k).is_some_and(|s| s.generation == *g)
+                                });
+                            }
+                            pool.recycle(pkt);
+                            return false;
+                        }
+                        // Cold path: session's relay task ended; evict and recreate below.
+                        udp_sessions.remove(&src);
+                    }
+
+                    if udp_sessions.len() >= inbound.max_udp_sessions {
+                        // Evict the oldest active session in O(1) amortized via generation-stamped LRU queue.
+                        while let Some((cand_key, cand_gen)) = udp_lru.pop_front() {
+                            if udp_sessions
+                                .get(&cand_key)
+                                .is_some_and(|s| s.generation == cand_gen)
+                            {
+                                udp_sessions.remove(&cand_key);
+                                break;
+                            }
+                        }
+                        if udp_sessions.len() >= inbound.max_udp_sessions {
+                            if let Some(&k) = udp_sessions.keys().next() {
+                                udp_sessions.remove(&k);
+                            }
+                        }
+                    }
                     *udp_gen = udp_gen.wrapping_add(1);
-                    session.generation = *udp_gen;
-                    session.last_lru_touch = now;
-                    udp_lru.push_back((src, session.generation));
+                    let generation = *udp_gen;
+                    let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
+                    let direct = Arc::new(udp::Direct::default());
+                    direct.queue();
+                    match pkt_tx.try_reserve() {
+                        Ok(permit) => {
+                            permit.send(Packet {
+                                target,
+                                data: carve_slab_bytes(udp_rx_slab, payload),
+                            });
+                        }
+                        Err(_) => {
+                            direct.unqueue();
+                        }
+                    }
+                    let inbound_for_task = inbound.clone();
+                    let backend_for_task = backend.clone();
+                    let traffic_for_task = traffic.clone();
+                    let counters_for_task = counters.clone();
+                    let direct_for_task = direct.clone();
+                    let replies = udp::Replies::Tun(udp_reply_tx.clone(), src);
+                    let task = tokio::spawn(async move {
+                        let _active = traffic_for_task
+                            .metrics
+                            .track_connection(&counters_for_task);
+                        let flow = Flow {
+                            inbound: &inbound_for_task.tag,
+                            email: "",
+                            id: Uuid::nil(),
+                            route: 0,
+                            peer: canonical_address(src),
+                            listener: listener_addr,
+                        };
+                        let ctx = ContextInfo {
+                            backend: &backend_for_task,
+                            traffic: traffic_for_task,
+                            flow,
+                            sniffing: &inbound_for_task.sniffing,
+                        };
+                        let _ =
+                            udp::relay_packets_with(pkt_rx, replies, &ctx, Some(&direct_for_task))
+                                .await;
+                    });
+                    udp_sessions.insert(
+                        src,
+                        TunUdpSession {
+                            tx: pkt_tx,
+                            direct,
+                            last_active: now,
+                            last_lru_touch: now,
+                            generation,
+                            abort: task.abort_handle(),
+                        },
+                    );
+                    udp_lru.push_back((src, generation));
                     let lru_cap = inbound.max_udp_sessions.saturating_mul(4).max(1024);
-                    needs_lru_compact = udp_lru.len() > lru_cap;
-                }
-                if !inbound.sniffing.udp_bittorrent(payload)
-                    && session.direct.try_send(&target, payload)
-                {
-                    if needs_lru_compact {
+                    if udp_lru.len() > lru_cap {
                         udp_lru.retain(|(k, g)| {
                             udp_sessions.get(k).is_some_and(|s| s.generation == *g)
                         });
@@ -1017,169 +1341,97 @@ mod unix {
                     pool.recycle(pkt);
                     return false;
                 }
-                session.direct.queue();
-                match session.tx.try_reserve() {
-                    Ok(permit) => {
-                        permit.send(Packet {
-                            target,
-                            data: Bytes::copy_from_slice(payload),
-                        });
-                    }
-                    Err(_) => {
-                        session.direct.unqueue();
-                    }
-                }
-                if needs_lru_compact {
-                    udp_lru
-                        .retain(|(k, g)| udp_sessions.get(k).is_some_and(|s| s.generation == *g));
-                }
-                pool.recycle(pkt);
-                return false;
+                device.push_rx_with_offset(pkt, offset);
+                true
             }
-
-            if udp_sessions.len() >= inbound.max_udp_sessions {
-                // Evict the oldest active session in O(1) amortized via generation-stamped LRU queue.
-                while let Some((cand_key, cand_gen)) = udp_lru.pop_front() {
-                    if udp_sessions
-                        .get(&cand_key)
-                        .is_some_and(|s| s.generation == cand_gen)
-                    {
-                        udp_sessions.remove(&cand_key);
-                        break;
+            // 2. TCP packet: SYN admission or O(dirty) bridge dispatch.
+            6 => {
+                let mut syn_inserted: Option<(SocketHandle, (SocketAddr, SocketAddr))> = None;
+                if let Some((src, dst)) = ip.tcp_tuple() {
+                    if ip.is_valid_tcp_syn() {
+                        if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
+                            if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+                                if !bridge.local_queued {
+                                    bridge.local_queued = true;
+                                    local_dirty.push(h);
+                                }
+                            }
+                        } else {
+                            if active_tcp_tuples.len() >= inbound.max_tcp_sessions {
+                                pool.recycle(pkt);
+                                return false;
+                            }
+                            let mut tcp_sock = tcp_pool.take();
+                            if tcp_sock.listen(to_smol_endpoint(dst)).is_ok() {
+                                let handle = sockets.add(tcp_sock);
+                                active_tcp_tuples.insert((src, dst), handle);
+                                let (stream, mut bridge) =
+                                    WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+                                bridge.local_queued = true;
+                                local_dirty.push(handle);
+                                tcp_bridges.insert(handle, ((src, dst), bridge));
+                                // The upstream dial starts only once the 3-way handshake completed
+                                // (see `spawn_established`), like Xray; until then the stream is parked
+                                // here, which also keeps the bridge's channels alive.
+                                pending_streams.insert((src, dst), (stream, now));
+                                syn_inserted = Some((handle, (src, dst)));
+                            } else {
+                                tcp_pool.recycle(tcp_sock);
+                            }
+                        }
+                    } else if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
+                        if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+                            if !bridge.local_queued {
+                                bridge.local_queued = true;
+                                local_dirty.push(h);
+                            }
+                        }
                     }
                 }
-                if udp_sessions.len() >= inbound.max_udp_sessions {
-                    if let Some(&k) = udp_sessions.keys().next() {
-                        udp_sessions.remove(&k);
+                device.push_rx_with_offset(pkt, offset);
+                if let Some((handle, tuple)) = syn_inserted {
+                    // Process ingress immediately only when a new listening socket was inserted so
+                    // the SYN transitions it to SynReceived before any concurrent SYN to the same
+                    // dst arrives.
+                    let syn_now = smol_instant(epoch, now.into_std());
+                    iface.poll_maintenance(syn_now);
+                    while !matches!(
+                        iface.poll_ingress_single(syn_now, device, sockets),
+                        smoltcp::iface::PollIngressSingleResult::None
+                    ) {}
+                    if verify_tun_syn_accepted(
+                        handle,
+                        tuple,
+                        sockets,
+                        tcp_pool,
+                        tcp_bridges,
+                        active_tcp_tuples,
+                        pending_streams,
+                    ) {
+                        *tcp_timer_due = true;
+                    } else if local_dirty.last() == Some(&handle) {
+                        local_dirty.pop();
                     }
                 }
+                true
             }
-            *udp_gen = udp_gen.wrapping_add(1);
-            let generation = *udp_gen;
-            let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
-            let direct = Arc::new(udp::Direct::default());
-            direct.queue();
-            match pkt_tx.try_reserve() {
-                Ok(permit) => {
-                    permit.send(Packet {
-                        target,
-                        data: Bytes::copy_from_slice(payload),
-                    });
-                }
-                Err(_) => {
-                    direct.unqueue();
-                }
-            }
-            let inbound_for_task = inbound.clone();
-            let backend_for_task = backend.clone();
-            let traffic_for_task = traffic.clone();
-            let counters_for_task = counters.clone();
-            let direct_for_task = direct.clone();
-            let replies = udp::Replies::Tun(udp_reply_tx.clone(), src);
-            let task = tokio::spawn(async move {
-                let _active = traffic_for_task
-                    .metrics
-                    .track_connection(&counters_for_task);
-                let flow = Flow {
-                    inbound: &inbound_for_task.tag,
-                    email: "",
-                    id: Uuid::nil(),
-                    route: 0,
-                    peer: canonical_address(src),
-                    listener: listener_addr,
-                };
-                let ctx = ContextInfo {
-                    backend: &backend_for_task,
-                    traffic: traffic_for_task,
-                    flow,
-                    sniffing: &inbound_for_task.sniffing,
-                };
-                let _ =
-                    udp::relay_packets_with(pkt_rx, replies, &ctx, Some(&direct_for_task)).await;
-            });
-            udp_sessions.insert(
-                src,
-                TunUdpSession {
-                    tx: pkt_tx,
-                    direct,
-                    last_active: now,
-                    last_lru_touch: now,
-                    generation,
-                    abort: task.abort_handle(),
-                },
-            );
-            udp_lru.push_back((src, generation));
-            let lru_cap = inbound.max_udp_sessions.saturating_mul(4).max(1024);
-            if udp_lru.len() > lru_cap {
-                udp_lru.retain(|(k, g)| udp_sessions.get(k).is_some_and(|s| s.generation == *g));
-            }
-            pool.recycle(pkt);
-            return false;
-        }
-
-        // 2. TCP SYN -> create listening smoltcp socket on `dst` and feed SYN immediately.
-        if let Some((src, dst)) = parse_tcp_syn(ip) {
-            let mut syn_inserted = false;
-            if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
-                if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+            // 3. IPv6 extension headers (Hop-by-Hop, Routing, Destination Options; Fragment already dropped).
+            0 | 43 | 60 if ip.dst.is_ipv6() => {
+                for (&h, (_, bridge)) in tcp_bridges.iter_mut() {
                     if !bridge.local_queued {
                         bridge.local_queued = true;
                         local_dirty.push(h);
                     }
                 }
-            } else {
-                if active_tcp_tuples.len() >= inbound.max_tcp_sessions {
-                    pool.recycle(pkt);
-                    return false;
-                }
-                let mut tcp_sock = tcp_pool.take();
-                if tcp_sock.listen(to_smol_endpoint(dst)).is_ok() {
-                    let handle = sockets.add(tcp_sock);
-                    active_tcp_tuples.insert((src, dst), handle);
-                    let (stream, mut bridge) =
-                        WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
-                    bridge.local_queued = true;
-                    local_dirty.push(handle);
-                    tcp_bridges.insert(handle, ((src, dst), bridge));
-                    // The upstream dial starts only once the 3-way handshake completed
-                    // (see `spawn_established`), like Xray; until then the stream is parked
-                    // here, which also keeps the bridge's channels alive.
-                    pending_streams.insert((src, dst), (stream, now));
-                    syn_inserted = true;
-                } else {
-                    tcp_pool.recycle(tcp_sock);
-                }
+                device.push_rx_with_offset(pkt, offset);
+                true
             }
-            device.push_rx_with_offset(pkt, offset);
-            if syn_inserted {
-                // Poll immediately only when a new listening socket was inserted so the SYN
-                // transitions it to SynReceived before any concurrent SYN to the same dst arrives.
-                iface.poll(smol_instant(epoch, now.into_std()), device, sockets);
-            }
-            return true;
-        }
-
-        // 3. Any other IP packet (TCP data/ACK/FIN/RST, ICMP, etc.) -> feed into smoltcp
-        //    and mark the matching TCP bridge dirty in O(1).
-        if let Some(tuple) = parse_tcp_tuple(ip) {
-            if let Some(&h) = active_tcp_tuples.get(&tuple) {
-                if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
-                    if !bridge.local_queued {
-                        bridge.local_queued = true;
-                        local_dirty.push(h);
-                    }
-                }
-            }
-        } else if has_ipv6_ext_header(ip) {
-            for (&h, (_, bridge)) in tcp_bridges.iter_mut() {
-                if !bridge.local_queued {
-                    bridge.local_queued = true;
-                    local_dirty.push(h);
-                }
+            // 4. Any other IP packet (ICMP, etc.) -> feed into smoltcp.
+            _ => {
+                device.push_rx_with_offset(pkt, offset);
+                true
             }
         }
-        device.push_rx_with_offset(pkt, offset);
-        true
     }
 
     async fn serve_tun_tcp(
@@ -1288,7 +1540,7 @@ mod unix {
             arr
         }
 
-        pub(super) fn create_tun(inbound: &Inbound) -> Result<OwnedFd> {
+        pub(super) fn create_tun(inbound: &Inbound) -> Result<(OwnedFd, String)> {
             let path = CString::new("/dev/net/tun").unwrap();
             let raw_fd = unsafe {
                 libc::open(
@@ -1323,8 +1575,10 @@ mod unix {
                 String::from_utf8_lossy(&bytes).into_owned()
             };
 
-            configure_interface(&actual_name, inbound.mtu, &inbound.addresses)?;
-            Ok(fd)
+            if inbound.auto_route.as_ref().is_none_or(|c| !c.enabled) {
+                configure_interface(&actual_name, inbound.mtu, &inbound.addresses)?;
+            }
+            Ok((fd, actual_name))
         }
 
         fn configure_interface(name: &str, mtu: u16, addresses: &[IpNet]) -> Result<()> {
@@ -1443,6 +1697,7 @@ mod unix {
         use super::*;
 
         const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
+        const UTUN_OPT_IFNAME: libc::c_int = 2;
 
         /// Parse a macOS `utun` interface name into a `sockaddr_ctl::sc_unit` value:
         /// `"utun"` -> `0` (auto-assign), `"utunN"` -> `N + 1`.
@@ -1463,7 +1718,90 @@ mod unix {
                 .with_context(|| format!("macOS utun unit overflow in {name:?}"))
         }
 
-        pub(super) fn create_tun(inbound: &Inbound) -> Result<OwnedFd> {
+        fn query_utun_ifname(fd: i32, requested: &str) -> Result<String> {
+            let mut buf = [0u8; 32];
+            let mut len = buf.len() as libc::socklen_t;
+            if unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SYSPROTO_CONTROL,
+                    UTUN_OPT_IFNAME,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("getsockopt(UTUN_OPT_IFNAME) for {requested:?}"));
+            }
+            let valid_len = (len as usize).min(buf.len());
+            let nul_pos = buf[..valid_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(valid_len);
+            let actual = String::from_utf8_lossy(&buf[..nul_pos]).into_owned();
+            ensure!(
+                !actual.is_empty(),
+                "UTUN_OPT_IFNAME returned empty interface name"
+            );
+            Ok(actual)
+        }
+
+        fn run_ifconfig(args: &[String]) -> Result<()> {
+            let output = std::process::Command::new("ifconfig")
+                .args(args)
+                .output()
+                .with_context(|| format!("failed to execute ifconfig {args:?}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "ifconfig {:?} exited with {}: {}",
+                    args,
+                    output.status,
+                    stderr.trim()
+                );
+            }
+            Ok(())
+        }
+
+        fn configure_interface(name: &str, mtu: u16, addresses: &[IpNet]) -> Result<()> {
+            let mtu_s = mtu.to_string();
+            if addresses.is_empty() {
+                return run_ifconfig(&[name.to_owned(), "mtu".to_owned(), mtu_s, "up".to_owned()]);
+            }
+            for net in addresses {
+                match net {
+                    IpNet::V4(v4) => {
+                        let addr = v4.addr().to_string();
+                        let netmask = v4.netmask().to_string();
+                        run_ifconfig(&[
+                            name.to_owned(),
+                            "inet".to_owned(),
+                            addr.clone(),
+                            addr,
+                            "netmask".to_owned(),
+                            netmask,
+                            "mtu".to_owned(),
+                            mtu_s.clone(),
+                            "up".to_owned(),
+                        ])?;
+                    }
+                    IpNet::V6(v6) => {
+                        run_ifconfig(&[
+                            name.to_owned(),
+                            "inet6".to_owned(),
+                            v6.to_string(),
+                            "mtu".to_owned(),
+                            mtu_s.clone(),
+                            "up".to_owned(),
+                        ])?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn create_tun(inbound: &Inbound) -> Result<(OwnedFd, String)> {
             let sc_unit = parse_utun_unit(&inbound.name)?;
             let raw_fd =
                 unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
@@ -1503,7 +1841,11 @@ mod unix {
             }
 
             set_nonblocking(fd.as_raw_fd()).context("set O_NONBLOCK on macOS utun fd")?;
-            Ok(fd)
+            let actual_name = query_utun_ifname(fd.as_raw_fd(), &inbound.name)?;
+            if inbound.auto_route.as_ref().is_none_or(|c| !c.enabled) {
+                configure_interface(&actual_name, inbound.mtu, &inbound.addresses)?;
+            }
+            Ok((fd, actual_name))
         }
     }
 }
@@ -2052,17 +2394,44 @@ mod tests {
             }))
             .is_err()
         );
-        // packetInfo only makes sense for an externally supplied fd.
-        assert!(
-            Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
-                .is_err()
-        );
-        assert!(
-            Inbound::parse(serde_json::json!({
-                "tag": "t", "settings": {"packetInfo": true, "tunFd": 5}
+        // packetInfo defaults and validation depend on Apple utun (always PI) vs non-Apple (IFF_NO_PI).
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            let p_default = Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {}
             }))
-            .is_ok()
-        );
+            .unwrap();
+            assert!(p_default.packet_info);
+            assert!(
+                Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
+                    .is_ok()
+            );
+            assert!(
+                Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": false}}))
+                    .is_err()
+            );
+            assert!(
+                Inbound::parse(serde_json::json!({
+                    "tag": "t", "settings": {"packetInfo": false, "tunFd": 5}
+                }))
+                .is_ok()
+            );
+        } else {
+            let p_default = Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {}
+            }))
+            .unwrap();
+            assert!(!p_default.packet_info);
+            assert!(
+                Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
+                    .is_err()
+            );
+            assert!(
+                Inbound::parse(serde_json::json!({
+                    "tag": "t", "settings": {"packetInfo": true, "tunFd": 5}
+                }))
+                .is_ok()
+            );
+        }
         // Several IPv4 addresses cannot be applied by SIOCSIFADDR.
         assert!(
             Inbound::parse(serde_json::json!({
@@ -2070,6 +2439,213 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_packet_info_apple_and_non_apple() {
+        // Apple (macOS/iOS): utun created by xrust always has 4-byte PI.
+        assert_eq!(resolve_packet_info(None, false, true).unwrap(), true);
+        assert_eq!(resolve_packet_info(None, true, true).unwrap(), true);
+        assert_eq!(resolve_packet_info(Some(true), false, true).unwrap(), true);
+        assert_eq!(resolve_packet_info(Some(true), true, true).unwrap(), true);
+        assert!(resolve_packet_info(Some(false), false, true).is_err());
+        assert_eq!(resolve_packet_info(Some(false), true, true).unwrap(), false);
+
+        // Non-Apple (Linux/etc.): device created by xrust uses IFF_NO_PI.
+        assert_eq!(resolve_packet_info(None, false, false).unwrap(), false);
+        assert_eq!(resolve_packet_info(None, true, false).unwrap(), false);
+        assert!(resolve_packet_info(Some(true), false, false).is_err());
+        assert_eq!(resolve_packet_info(Some(true), true, false).unwrap(), true);
+        assert_eq!(
+            resolve_packet_info(Some(false), false, false).unwrap(),
+            false
+        );
+        assert_eq!(
+            resolve_packet_info(Some(false), true, false).unwrap(),
+            false
+        );
+    }
+
+    #[test]
+    fn tun_bind_key_tracks_sniffing_changes() {
+        let key = |cfg: serde_json::Value| Inbound::parse(cfg).unwrap().bind_key();
+
+        let default_absent = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]}
+        }));
+        let default_null = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": null
+        }));
+        let default_empty = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": false}
+        }));
+        assert_eq!(default_absent, default_null);
+        assert_eq!(default_absent, default_empty);
+
+        let enabled = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true}
+        }));
+        assert_ne!(default_absent, enabled);
+
+        let with_override = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "destOverride": ["http", "tls"]}
+        }));
+        assert_ne!(enabled, with_override);
+
+        let with_route_only = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "routeOnly": true}
+        }));
+        assert_ne!(with_override, with_route_only);
+
+        let with_domains_excluded = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "domainsExcluded": ["example.com"]}
+        }));
+        let with_excluded_alias = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "excludedDomains": ["example.com"]}
+        }));
+        assert_ne!(enabled, with_domains_excluded);
+        assert_eq!(with_domains_excluded, with_excluded_alias);
+
+        let with_ips_excluded = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "ipsExcluded": ["10.0.0.0/8"]}
+        }));
+        assert_ne!(enabled, with_ips_excluded);
+    }
+
+    #[test]
+    fn verify_tun_syn_accepted_recycles_stuck_or_mismatched_socket() {
+        let src: SocketAddr = "198.18.0.2:41000".parse().unwrap();
+        let other_src: SocketAddr = "198.18.0.2:41001".parse().unwrap();
+        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        let wake = Arc::new(Notify::new());
+        let dirty_queue = Arc::new(DirtyBridgeQueue::new(wake));
+
+        // 1. Socket still in Listen -> immediately removed and recycled.
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut tcp_pool = TcpSocketPool::new();
+        let mut tcp_bridges = FastIntMap::default();
+        let mut active_tcp_tuples = FastIntMap::default();
+        let mut pending_streams = FastIntMap::default();
+
+        let mut sock = tcp_pool.take();
+        sock.listen(to_smol_endpoint(dst)).unwrap();
+        let handle = sockets.add(sock);
+        let (stream, bridge) = WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+        tcp_bridges.insert(handle, ((src, dst), bridge));
+        active_tcp_tuples.insert((src, dst), handle);
+        pending_streams.insert((src, dst), (stream, Instant::now()));
+
+        assert!(!unix::verify_tun_syn_accepted(
+            handle,
+            (src, dst),
+            &mut sockets,
+            &mut tcp_pool,
+            &mut tcp_bridges,
+            &mut active_tcp_tuples,
+            &mut pending_streams,
+        ));
+        assert!(tcp_bridges.is_empty());
+        assert!(active_tcp_tuples.is_empty());
+        assert!(pending_streams.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
+        assert_eq!(tcp_pool.len(), 1);
+
+        // 2. Socket accepted SYN from `other_src`, but expected `src` -> rejected & recycled.
+        let epoch = std::time::Instant::now();
+        let now = smol_instant(epoch, epoch);
+        let mut client_dev = ChannelDevice::new(1500);
+        let mut client_iface = build_interface(&mut client_dev, &[src.ip()], false, now);
+        let mut client_sockets = SocketSet::new(Vec::new());
+        let mut client_sock = new_tcp_socket();
+        client_sock
+            .connect(
+                client_iface.context(),
+                to_smol_endpoint(dst),
+                to_smol_endpoint(other_src),
+            )
+            .unwrap();
+        client_sockets.add(client_sock);
+        client_iface.poll(now, &mut client_dev, &mut client_sockets);
+        let syn_pkt = client_dev.pop_tx().expect("client SYN packet");
+
+        let mut server_dev = ChannelDevice::new(1500);
+        let mut server_iface = build_interface(
+            &mut server_dev,
+            &[IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))],
+            true,
+            now,
+        );
+        let mut sock = tcp_pool.take();
+        sock.listen(to_smol_endpoint(dst)).unwrap();
+        let handle = sockets.add(sock);
+        let (stream, bridge) = WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+        tcp_bridges.insert(handle, ((src, dst), bridge));
+        active_tcp_tuples.insert((src, dst), handle);
+        pending_streams.insert((src, dst), (stream, Instant::now()));
+        server_dev.push_rx(syn_pkt.clone());
+        while !matches!(
+            server_iface.poll_ingress_single(now, &mut server_dev, &mut sockets),
+            smoltcp::iface::PollIngressSingleResult::None
+        ) {}
+        assert!(!unix::verify_tun_syn_accepted(
+            handle,
+            (src, dst),
+            &mut sockets,
+            &mut tcp_pool,
+            &mut tcp_bridges,
+            &mut active_tcp_tuples,
+            &mut pending_streams,
+        ));
+        assert!(tcp_bridges.is_empty());
+        assert!(active_tcp_tuples.is_empty());
+        assert!(pending_streams.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
+        assert_eq!(tcp_pool.len(), 1);
+
+        // 3. Socket accepted SYN from matching `other_src` -> accepted and retained.
+        let mut sock = tcp_pool.take();
+        sock.listen(to_smol_endpoint(dst)).unwrap();
+        let handle = sockets.add(sock);
+        let (stream, bridge) = WgTcpStream::pair_for_bridge(handle, dirty_queue, None);
+        tcp_bridges.insert(handle, ((other_src, dst), bridge));
+        active_tcp_tuples.insert((other_src, dst), handle);
+        pending_streams.insert((other_src, dst), (stream, Instant::now()));
+        server_dev.push_rx(syn_pkt);
+        while !matches!(
+            server_iface.poll_ingress_single(now, &mut server_dev, &mut sockets),
+            smoltcp::iface::PollIngressSingleResult::None
+        ) {}
+        assert!(unix::verify_tun_syn_accepted(
+            handle,
+            (other_src, dst),
+            &mut sockets,
+            &mut tcp_pool,
+            &mut tcp_bridges,
+            &mut active_tcp_tuples,
+            &mut pending_streams,
+        ));
+        assert_eq!(tcp_bridges.len(), 1);
+        assert_eq!(active_tcp_tuples.len(), 1);
+        assert_eq!(pending_streams.len(), 1);
+        assert_eq!(tcp_pool.len(), 0);
     }
 
     #[test]
@@ -2312,5 +2888,100 @@ mod tests {
         assert!(unix::macos::parse_utun_unit("utun-1").is_err());
         assert!(unix::macos::parse_utun_unit("utun+1").is_err());
         assert!(unix::macos::parse_utun_unit("utunabc").is_err());
+    }
+
+    #[test]
+    fn tun_auto_route_bool_and_object_parsing_and_plan() {
+        let inbound_bool = Inbound::parse(serde_json::json!({
+            "tag": "tun-auto-bool",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun8",
+                "mtu": 1400,
+                "address": ["198.18.0.1/30"],
+                "autoRoute": true
+            }
+        }))
+        .unwrap();
+        let cfg = inbound_bool
+            .auto_route
+            .as_ref()
+            .expect("auto_route enabled");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.interface_name, "utun8");
+        assert_eq!(cfg.mtu, 1400);
+        assert_eq!(cfg.inet4_address, Some("198.18.0.1/30".parse().unwrap()));
+        let mgr = crate::tun_auto_route::AutoRouteManager::new(cfg.clone());
+        let plan = mgr.plan();
+        assert!(!plan.setup.is_empty());
+        assert!(!plan.teardown.is_empty());
+
+        let inbound_obj = Inbound::parse(serde_json::json!({
+            "tag": "tun-auto-obj",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun9",
+                "address": ["198.18.1.1/30"],
+                "auto_route": {
+                    "enabled": true,
+                    "strictRoute": true,
+                    "excludeCidrs": ["10.0.0.0/8"]
+                }
+            }
+        }))
+        .unwrap();
+        let obj_cfg = inbound_obj.auto_route.as_ref().expect("auto_route object");
+        assert!(obj_cfg.enabled);
+        assert!(obj_cfg.strict_route);
+        assert_eq!(obj_cfg.interface_name, "utun9");
+        assert_eq!(
+            obj_cfg.inet4_address,
+            Some("198.18.1.1/30".parse().unwrap())
+        );
+        assert_eq!(obj_cfg.exclude_cidrs.len(), 1);
+
+        let inbound_disabled = Inbound::parse(serde_json::json!({
+            "tag": "tun-auto-off",
+            "protocol": "tun",
+            "settings": {
+                "autoRoute": false
+            }
+        }))
+        .unwrap();
+        assert!(inbound_disabled.auto_route.is_none());
+    }
+
+    #[test]
+    fn tun_auto_route_object_inherits_or_overrides_mtu() {
+        let inherited = Inbound::parse(serde_json::json!({
+            "tag": "tun-mtu-inherit",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun9",
+                "mtu": 1400,
+                "address": ["198.18.1.1/30"],
+                "autoRoute": {
+                    "enabled": true
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(inherited.auto_route.as_ref().unwrap().mtu, 1400);
+
+        let overridden = Inbound::parse(serde_json::json!({
+            "tag": "tun-mtu-override",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun9",
+                "mtu": 1400,
+                "address": ["198.18.1.1/30"],
+                "autoRoute": {
+                    "enabled": true,
+                    "mtu": 1280
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(overridden.auto_route.as_ref().unwrap().mtu, 1280);
     }
 }

@@ -98,6 +98,7 @@ const OUTBOUND_SOCKOPT: Schema = &[
     ("tcpMptcp", Leaf),
     ("tcpWindowClamp", Leaf),
     ("ktls", Leaf),
+    ("customSockopt", Seq(CUSTOM_SOCKOPT)),
 ];
 
 const QUIC_PARAMS: Schema = &[
@@ -135,6 +136,8 @@ const QUIC_CERTIFICATE: Schema = &[
     ("keyFile", Leaf),
     ("ocspStapling", Leaf),
     ("oneTimeLoading", Leaf),
+    ("usage", Leaf),
+    ("buildChain", Leaf),
 ];
 
 const BRUTAL_OPTS: Schema = &[("enabled", Leaf), ("up", Leaf), ("down", Leaf)];
@@ -313,6 +316,7 @@ const IO_URING_CONFIG: Schema = &[
     ("sqpoll", Leaf),
     ("buf_size", Leaf),
     ("registered_buffers", Leaf),
+    ("send_zc", Leaf),
 ];
 
 const PROBE_DEFENSE_CONFIG: Schema = &[
@@ -325,8 +329,32 @@ const PROBE_DEFENSE_CONFIG: Schema = &[
     ("webhookUrl", Leaf),
 ];
 
+const PROXY_GROUP: Schema = &[
+    ("name", Leaf),
+    ("type", Leaf),
+    ("proxies", Leaf),
+    ("use_providers", Leaf),
+    ("use", Leaf),
+    ("url", Leaf),
+    ("interval_secs", Leaf),
+    ("interval", Leaf),
+    ("tolerance_ms", Leaf),
+    ("tolerance", Leaf),
+    ("lazy", Leaf),
+];
+
+const PROXY_PROVIDER: Schema = &[
+    ("name", Leaf),
+    ("type", Leaf),
+    ("url", Leaf),
+    ("path", Leaf),
+    ("interval_secs", Leaf),
+    ("interval", Leaf),
+];
+
 const PROFILE: Schema = &[
     ("language", Leaf),
+    ("env", Leaf),
     ("version", Obj(VERSION_CONFIG)),
     ("log", Obj(LOG_CONFIG)),
     ("api", Obj(API_CONFIG)),
@@ -348,6 +376,10 @@ const PROFILE: Schema = &[
     ("io_uring", Obj(IO_URING_CONFIG)),
     ("probeDefense", Obj(PROBE_DEFENSE_CONFIG)),
     ("probe_defense", Obj(PROBE_DEFENSE_CONFIG)),
+    ("proxyGroups", Seq(PROXY_GROUP)),
+    ("proxy_groups", Seq(PROXY_GROUP)),
+    ("proxyProviders", Seq(PROXY_PROVIDER)),
+    ("proxy_providers", Seq(PROXY_PROVIDER)),
 ];
 
 const WEBHOOK_CONFIG: Schema = &[("url", Leaf), ("deduplication", Leaf), ("headers", Leaf)];
@@ -586,11 +618,34 @@ const HYSTERIA_PROFILE: Schema = &[
 
 const NAME_PASSWORD_USER: Schema = &[("name", Leaf), ("password", Leaf)];
 
+const PLAIN_INBOUND_STREAM: Schema = &[("security", Leaf)];
+
 const ANYTLS_INBOUND: Schema = &[
     ("listen", Leaf),
     ("port", Leaf),
     ("users", Seq(NAME_PASSWORD_USER)),
     ("paddingScheme", Leaf),
+];
+
+const ANYTLS_PROFILE: Schema = &[
+    ("tag", Leaf),
+    ("listen", Leaf),
+    ("port", Leaf),
+    ("settings", Obj(ANYTLS_INBOUND)),
+    ("streamSettings", Obj(PLAIN_INBOUND_STREAM)),
+];
+
+const AUTO_ROUTE: Schema = &[
+    ("enabled", Leaf),
+    ("interfaceName", Leaf),
+    ("inet4Address", Leaf),
+    ("inet6Address", Leaf),
+    ("mtu", Leaf),
+    ("strictRoute", Leaf),
+    ("autoDetectInterface", Leaf),
+    ("excludeCidrs", Leaf),
+    ("includeCidrs", Leaf),
+    ("dnsServers", Leaf),
 ];
 
 const TUN_SETTINGS: Schema = &[
@@ -599,7 +654,8 @@ const TUN_SETTINGS: Schema = &[
     ("tunFd", Leaf),
     ("address", Leaf),
     ("gateway", Leaf),
-    ("autoRoute", Leaf),
+    ("autoRoute", Obj(AUTO_ROUTE)),
+    ("auto_route", Obj(AUTO_ROUTE)),
     ("dns", Leaf),
     ("autoSystemRoutingTable", Leaf),
     ("autoSystemDnsToGateway", Leaf),
@@ -671,6 +727,8 @@ const TUIC_INBOUND: Schema = &[
     ("sniffing", Obj(SNIFFING)),
 ];
 
+const TUIC_PROFILE: Schema = &[("tag", Leaf), ("settings", Obj(TUIC_INBOUND))];
+
 const SHADOWTLS_HANDSHAKE_SERVER: Schema = &[("server", Leaf), ("port", Leaf)];
 
 const SHADOWTLS_INBOUND: Schema = &[
@@ -681,6 +739,13 @@ const SHADOWTLS_INBOUND: Schema = &[
     ("handshakeForServerName", Map(SHADOWTLS_HANDSHAKE_SERVER)),
     ("strictMode", Leaf),
     ("wildcardSni", Leaf),
+];
+
+const SHADOWTLS_PROFILE: Schema = &[
+    ("tag", Leaf),
+    ("listen", Leaf),
+    ("port", Leaf),
+    ("settings", Obj(SHADOWTLS_INBOUND)),
 ];
 
 const USERNAME_PASSWORD_EMAIL_USER: Schema =
@@ -697,6 +762,14 @@ const NAIVE_INBOUND: Schema = &[
     ("extraHeaders", Leaf),
 ];
 
+const NAIVE_PROFILE: Schema = &[
+    ("tag", Leaf),
+    ("listen", Leaf),
+    ("port", Leaf),
+    ("settings", Obj(NAIVE_INBOUND)),
+    ("streamSettings", Obj(PLAIN_INBOUND_STREAM)),
+];
+
 const MIERU_INBOUND: Schema = &[
     ("listen", Leaf),
     ("port", Leaf),
@@ -704,6 +777,13 @@ const MIERU_INBOUND: Schema = &[
     ("transport", Leaf),
     ("mtu", Leaf),
     ("replayWindowSecs", Leaf),
+];
+
+const MIERU_PROFILE: Schema = &[
+    ("tag", Leaf),
+    ("listen", Leaf),
+    ("port", Leaf),
+    ("settings", Obj(MIERU_INBOUND)),
 ];
 
 const SHADOWQUIC_INBOUND: Schema = &[
@@ -726,6 +806,8 @@ const SHADOWQUIC_INBOUND: Schema = &[
     ("sniffing", Obj(SNIFFING)),
 ];
 
+const SHADOWQUIC_PROFILE: Schema = &[("tag", Leaf), ("settings", Obj(SHADOWQUIC_INBOUND))];
+
 const MASQUE_INBOUND: Schema = &[
     ("tag", Leaf),
     ("listen", Leaf),
@@ -740,6 +822,13 @@ const MASQUE_INBOUND: Schema = &[
     ("mtu", Leaf),
     ("idleTimeoutSecs", Leaf),
     ("congestionControl", Leaf),
+];
+
+const MASQUE_PROFILE: Schema = &[
+    ("tag", Leaf),
+    ("listen", Leaf),
+    ("port", Leaf),
+    ("settings", Obj(MASQUE_INBOUND)),
 ];
 
 const VLESS_CLIENTS_DEFAULTS: Schema = &[("flow", Leaf)];
@@ -791,6 +880,99 @@ const INBOUND_WS_SETTINGS: Schema = &[
     ("heartbeatPeriod", Leaf),
 ];
 
+const XHTTP_XMUX: Schema = &[
+    ("maxConcurrency", Leaf),
+    ("maxConnections", Leaf),
+    ("cMaxReuseTimes", Leaf),
+    ("hMaxRequestTimes", Leaf),
+    ("hMaxReusableSecs", Leaf),
+    ("hKeepAlivePeriod", Leaf),
+];
+
+const XHTTP_EXTRA: Schema = &[
+    ("host", Leaf),
+    ("path", Leaf),
+    ("mode", Leaf),
+    ("headers", Leaf),
+    ("xPaddingBytes", Leaf),
+    ("xPaddingObfsMode", Leaf),
+    ("xPaddingKey", Leaf),
+    ("xPaddingHeader", Leaf),
+    ("xPaddingPlacement", Leaf),
+    ("xPaddingMethod", Leaf),
+    ("uplinkHTTPMethod", Leaf),
+    ("sessionIDPlacement", Leaf),
+    ("sessionIDKey", Leaf),
+    ("sessionPlacement", Leaf),
+    ("sessionKey", Leaf),
+    ("sessionIDTable", Leaf),
+    ("sessionIDLength", Leaf),
+    ("seqPlacement", Leaf),
+    ("seqKey", Leaf),
+    ("uplinkDataPlacement", Leaf),
+    ("uplinkDataKey", Leaf),
+    ("uplinkChunkSize", Leaf),
+    ("noGRPCHeader", Leaf),
+    ("noSSEHeader", Leaf),
+    ("noSseHeader", Leaf),
+    ("scMaxEachPostBytes", Leaf),
+    ("scMinPostsIntervalMs", Leaf),
+    ("scMaxBufferedPosts", Leaf),
+    ("scStreamUpServerSecs", Leaf),
+    ("serverMaxHeaderBytes", Leaf),
+    ("xmux", Obj(XHTTP_XMUX)),
+    ("maxConcurrency", Leaf),
+    ("maxConnections", Leaf),
+    ("cMaxReuseTimes", Leaf),
+    ("hMaxRequestTimes", Leaf),
+    ("hMaxReusableSecs", Leaf),
+    ("h2Params", Leaf),
+    ("extra", Leaf),
+    ("downloadSettings", Leaf),
+];
+
+const XHTTP_SETTINGS: Schema = &[
+    ("host", Leaf),
+    ("path", Leaf),
+    ("mode", Leaf),
+    ("headers", Leaf),
+    ("xPaddingBytes", Leaf),
+    ("xPaddingObfsMode", Leaf),
+    ("xPaddingKey", Leaf),
+    ("xPaddingHeader", Leaf),
+    ("xPaddingPlacement", Leaf),
+    ("xPaddingMethod", Leaf),
+    ("uplinkHTTPMethod", Leaf),
+    ("sessionIDPlacement", Leaf),
+    ("sessionIDKey", Leaf),
+    ("sessionPlacement", Leaf),
+    ("sessionKey", Leaf),
+    ("sessionIDTable", Leaf),
+    ("sessionIDLength", Leaf),
+    ("seqPlacement", Leaf),
+    ("seqKey", Leaf),
+    ("uplinkDataPlacement", Leaf),
+    ("uplinkDataKey", Leaf),
+    ("uplinkChunkSize", Leaf),
+    ("noGRPCHeader", Leaf),
+    ("noSSEHeader", Leaf),
+    ("noSseHeader", Leaf),
+    ("scMaxEachPostBytes", Leaf),
+    ("scMinPostsIntervalMs", Leaf),
+    ("scMaxBufferedPosts", Leaf),
+    ("scStreamUpServerSecs", Leaf),
+    ("serverMaxHeaderBytes", Leaf),
+    ("xmux", Obj(XHTTP_XMUX)),
+    ("maxConcurrency", Leaf),
+    ("maxConnections", Leaf),
+    ("cMaxReuseTimes", Leaf),
+    ("hMaxRequestTimes", Leaf),
+    ("hMaxReusableSecs", Leaf),
+    ("h2Params", Leaf),
+    ("extra", Obj(XHTTP_EXTRA)),
+    ("downloadSettings", Leaf),
+];
+
 const VLESS_STREAM_SETTINGS: Schema = &[
     ("method", Leaf),
     ("network", Leaf),
@@ -803,8 +985,8 @@ const VLESS_STREAM_SETTINGS: Schema = &[
     ("rawSettings", Obj(INBOUND_TCP_SETTINGS)),
     ("wsSettings", Obj(INBOUND_WS_SETTINGS)),
     ("httpupgradeSettings", Obj(HTTPUPGRADE_SETTINGS)),
-    ("xhttpSettings", Leaf),
-    ("splithttpSettings", Leaf),
+    ("xhttpSettings", Obj(XHTTP_SETTINGS)),
+    ("splithttpSettings", Obj(XHTTP_SETTINGS)),
     ("grpcSettings", Obj(GRPC_SETTINGS)),
     ("sockopt", Obj(SOCKET_OPTIONS)),
     ("finalmask", Obj(FINALMASK)),
@@ -871,6 +1053,10 @@ const INBOUND_TLS_SETTINGS: Schema = &[
     ("curvePreferences", Leaf),
     ("masterKeyLog", Leaf),
     ("echServerKeys", Leaf),
+    ("pinnedPeerCertSha256", Leaf),
+    ("verifyPeerCertByName", Leaf),
+    ("echConfigList", Leaf),
+    ("echSockopt", Leaf),
     ("allowInsecure", Leaf),
 ];
 
@@ -898,6 +1084,12 @@ const REALITY_SETTINGS: Schema = &[
     ("spiderX", Leaf),
     ("fingerprint", Leaf),
     ("publicKey", Leaf),
+    ("type", Leaf),
+    ("masterKeyLog", Leaf),
+    ("serverName", Leaf),
+    ("password", Leaf),
+    ("shortId", Leaf),
+    ("mldsa65Verify", Leaf),
 ];
 
 // --- Outbound schemas ---
@@ -1077,8 +1269,8 @@ const CASCADE_STREAM: Schema = &[
     ("wsSettings", Obj(OUTBOUND_WS_SETTINGS)),
     ("httpupgradeSettings", Obj(HTTPUPGRADE_SETTINGS)),
     ("grpcSettings", Obj(GRPC_SETTINGS)),
-    ("xhttpSettings", Leaf),
-    ("splithttpSettings", Leaf),
+    ("xhttpSettings", Obj(XHTTP_SETTINGS)),
+    ("splithttpSettings", Obj(XHTTP_SETTINGS)),
     ("sockopt", Obj(OUTBOUND_SOCKOPT)),
     ("finalmask", Obj(FINALMASK)),
 ];
@@ -1367,18 +1559,45 @@ impl Lint {
             "dokodemo-door" | "tunnel" => self.schema(v, base, DOKODEMO_PROFILE),
             "shadowsocks" => self.schema(v, base, SHADOWSOCKS_PROFILE),
             "hysteria" | "hysteria2" => self.schema(v, base, HYSTERIA_PROFILE),
-            "anytls" => self.schema(settings, &path, ANYTLS_INBOUND),
+            "anytls" => self.schema(v, base, ANYTLS_PROFILE),
             "tun" => self.schema(v, base, TUN_PROFILE),
             "wireguard" => {
                 self.schema(v, base, WIREGUARD_INBOUND_PROFILE);
                 self.schema(settings, &path, WIREGUARD_SETTINGS);
             }
-            "tuic" | "tuic5" => self.schema(settings, &path, TUIC_INBOUND),
-            "shadowtls" => self.schema(settings, &path, SHADOWTLS_INBOUND),
-            "naive" => self.schema(settings, &path, NAIVE_INBOUND),
-            "mieru" => self.schema(settings, &path, MIERU_INBOUND),
-            "shadowquic" => self.schema(settings, &path, SHADOWQUIC_INBOUND),
-            "masque" => self.schema(settings, &path, MASQUE_INBOUND),
+            "tuic" | "tuic5" => {
+                if v.get("settings").is_some_and(|s| !s.is_null()) {
+                    self.schema(v, base, TUIC_PROFILE);
+                } else {
+                    self.schema(v, base, TUIC_INBOUND);
+                    if v.get("settings").is_some_and(Value::is_null) {
+                        self.0.remove(&path);
+                    }
+                }
+            }
+            "shadowtls" => self.schema(v, base, SHADOWTLS_PROFILE),
+            "naive" => self.schema(v, base, NAIVE_PROFILE),
+            "mieru" => self.schema(v, base, MIERU_PROFILE),
+            "shadowquic" => {
+                if v.get("settings").is_some_and(|s| !s.is_null()) {
+                    self.schema(v, base, SHADOWQUIC_PROFILE);
+                } else {
+                    self.schema(v, base, SHADOWQUIC_INBOUND);
+                    if v.get("settings").is_some_and(Value::is_null) {
+                        self.0.remove(&path);
+                    }
+                }
+            }
+            "masque" => {
+                if v.get("settings").is_some_and(|s| !s.is_null()) {
+                    self.schema(v, base, MASQUE_PROFILE);
+                } else {
+                    self.schema(v, base, MASQUE_INBOUND);
+                    if v.get("settings").is_some_and(Value::is_null) {
+                        self.0.remove(&path);
+                    }
+                }
+            }
             "vless" => {
                 self.schema(v, base, VLESS_INBOUND);
                 self.0.remove(&format!("{base}.smux"));
@@ -1387,7 +1606,8 @@ impl Lint {
                 let sp = format!("{base}.streamSettings");
                 let network = s["method"]
                     .as_str()
-                    .or(s["network"].as_str())
+                    .filter(|v| !v.is_empty())
+                    .or_else(|| s["network"].as_str().filter(|v| !v.is_empty()))
                     .unwrap_or("raw")
                     .to_ascii_lowercase();
                 let security = s["security"]
@@ -1441,7 +1661,27 @@ impl Lint {
                 self.ignored(
                     &s["tlsSettings"],
                     &format!("{sp}.tlsSettings"),
-                    &["cipherSuites", "curvePreferences", "masterKeyLog"],
+                    &[
+                        "cipherSuites",
+                        "curvePreferences",
+                        "masterKeyLog",
+                        "pinnedPeerCertSha256",
+                        "verifyPeerCertByName",
+                        "echConfigList",
+                        "echSockopt",
+                    ],
+                );
+                self.ignored(
+                    &s["realitySettings"],
+                    &format!("{sp}.realitySettings"),
+                    &[
+                        "type",
+                        "masterKeyLog",
+                        "serverName",
+                        "password",
+                        "shortId",
+                        "mldsa65Verify",
+                    ],
                 );
                 self.ignored(settings, &path, &["testseed"]);
                 if settings["clients"].is_array() {
@@ -1473,11 +1713,15 @@ impl Lint {
         let p = format!("{base}.settings");
         let stream = &v["streamSettings"];
         let sp = format!("{base}.streamSettings");
-        let proto = v["protocol"].as_str().unwrap_or_default();
+        let proto = v["protocol"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let proto = proto.as_str();
         if proto != "vless" && v["smux"]["enabled"] == true {
             self.ignored(v, base, &["smux"]);
         }
-        if matches!(proto, "http" | "socks") {
+        if matches!(proto, "http" | "socks" | "anytls") {
             self.schema(stream, &sp, PROXY_STREAM);
             self.schema(
                 &stream["tlsSettings"],
@@ -1577,8 +1821,15 @@ impl Lint {
                 }
             }
             "http" => self.schema(s, &p, HTTP_OUTBOUND_SETTINGS),
-            "socks" if s.get("servers").is_some() => self.schema(s, &p, SOCKS_SETTINGS),
-            "socks" => self.schema(s, &p, SOCKS_SERVER),
+            "socks" if s.get("servers").is_some_and(Value::is_array) => {
+                self.schema(s, &p, SOCKS_SETTINGS)
+            }
+            "socks" => {
+                self.schema(s, &p, SOCKS_SERVER);
+                if s.get("servers").is_some_and(Value::is_null) {
+                    self.0.remove(&format!("{p}.servers"));
+                }
+            }
             "anytls" => self.schema(s, &p, ANYTLS_OUTBOUND),
             "tuic" | "tuic5" => self.schema(s, &p, TUIC_OUTBOUND),
             "shadowtls" => self.schema(s, &p, SHADOWTLS_OUTBOUND),
@@ -1633,7 +1884,7 @@ fn items(v: &Value) -> impl Iterator<Item = (usize, &Value)> {
     v.as_array().into_iter().flatten().enumerate()
 }
 
-pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
+async fn collect_issues(paths: &[String]) -> Vec<Value> {
     let mut issues = Vec::new();
     let mut source = 1;
     let result = crate::log::CHECK_ONLY
@@ -1651,28 +1902,49 @@ pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
                             "Remove this unused setting or select a supported transport"
                         };
                         issues.push(json!({
-                            "source": index+1, "path":path, "line":line, "column":column,
-                            "kind":kind, "hint":hint
+                            "source": index + 1,
+                            "path": path,
+                            "line": line,
+                            "column": column,
+                            "kind": kind,
+                            "hint": hint
                         }));
                     }
                 }
                 source = index + 2;
             })
             .await?;
-            if issues.is_empty() {
-                load_value(merged).await?;
-            }
+            // Always run semantic validation even when benign `ignored` (or
+            // `unknown`) diagnostics exist so fatal config errors are never masked.
+            load_value(merged).await?;
             Ok::<(), anyhow::Error>(())
         })
         .await;
     if let Err(e) = result {
-        let pos = e.downcast_ref::<serde_json::Error>();
-        issues.push(
-            json!({"source":source.min(paths.len()),"path":"$","kind":"invalid",
-            "line":pos.map_or(1,|e|e.line().max(1)),"column":pos.map_or(1,|e|e.column().max(1)),
-            "hint":"Check JSON syntax, types and required configuration fields"}),
-        );
+        let has_unknown = issues.iter().any(|d| d["kind"] == "unknown");
+        let duplicate_unknown = has_unknown
+            && e.chain().any(|cause| {
+                cause
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some_and(|err| err.to_string().starts_with("unknown field "))
+            });
+        if !duplicate_unknown {
+            let pos = e.downcast_ref::<serde_json::Error>();
+            issues.push(json!({
+                "source": source.min(paths.len()),
+                "path": "$",
+                "kind": "invalid",
+                "line": pos.map_or(1, |e| e.line().max(1)),
+                "column": pos.map_or(1, |e| e.column().max(1)),
+                "hint": "Check JSON syntax, types and required configuration fields"
+            }));
+        }
     }
+    issues
+}
+
+pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
+    let issues = collect_issues(paths).await;
     let ok = issues.is_empty();
     if json_output {
         println!("{}", json!({"ok":ok,"diagnostics":issues}));
@@ -1791,5 +2063,481 @@ mod tests {
         let doc = "{\n  \"inbounds\": [\n    {\n      \"typo\": \"secret\"\n    }\n  ]\n}\n";
         let pos = positions(doc);
         assert_eq!(pos.get("$.inbounds[0].typo"), Some(&(4, 7)));
+    }
+
+    #[test]
+    fn accepts_implemented_fields_and_normalizes_empty_vless_network() {
+        let v = json!({
+            "env": {},
+            "ioUring": {
+                "enabled": true,
+                "ring_entries": 64,
+                "sqpoll": false,
+                "buf_size": 65536,
+                "registered_buffers": 2,
+                "send_zc": true
+            },
+            "inbounds": [
+                {
+                    "protocol": "vless",
+                    "port": 443,
+                    "settings": {
+                        "clients": [{
+                            "id": "11111111-1111-1111-1111-111111111111",
+                            "flow": "xtls-rprx-vision"
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "",
+                        "security": "reality",
+                        "tcpSettings": { "acceptProxyProtocol": false },
+                        "realitySettings": {
+                            "target": "example.com:443",
+                            "privateKey": "k",
+                            "serverNames": ["example.com"],
+                            "shortIds": [""]
+                        }
+                    }
+                },
+                {
+                    "protocol": "vless",
+                    "port": 8443,
+                    "settings": {
+                        "clients": [{ "id": "11111111-1111-1111-1111-111111111111" }]
+                    },
+                    "streamSettings": {
+                        "method": "",
+                        "network": "ws",
+                        "security": "none",
+                        "wsSettings": { "path": "/ws" }
+                    }
+                },
+                {
+                    "protocol": "hysteria2",
+                    "port": 443,
+                    "settings": { "version": 2, "clients": [{ "auth": "pw" }] },
+                    "streamSettings": {
+                        "network": "hysteria",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "certificates": [{
+                                "certificateFile": "/tmp/cert.pem",
+                                "keyFile": "/tmp/key.pem",
+                                "usage": "encipherment",
+                                "buildChain": true
+                            }]
+                        }
+                    }
+                }
+            ],
+            "outbounds": [
+                {
+                    "protocol": "freedom",
+                    "tag": "direct",
+                    "streamSettings": {
+                        "sockopt": {
+                            "customSockopt": [{
+                                "system": "linux",
+                                "network": "tcp",
+                                "level": "6",
+                                "opt": "1",
+                                "value": "1",
+                                "type": "int"
+                            }]
+                        }
+                    }
+                },
+                {
+                    "protocol": "socks",
+                    "tag": "flat-socks",
+                    "settings": {
+                        "servers": null,
+                        "address": "127.0.0.1",
+                        "port": 1080
+                    }
+                }
+            ]
+        });
+        assert!(lint_value(&v).is_empty(), "{:?}", lint_value(&v));
+    }
+
+    #[test]
+    fn validates_newer_inbounds_top_level_and_flat_forms() {
+        let valid = json!({
+            "inbounds": [
+                {
+                    "protocol": "anytls",
+                    "tag": "at1",
+                    "listen": "127.0.0.1",
+                    "port": 8443,
+                    "settings": { "users": [{ "name": "a", "password": "p" }] },
+                    "streamSettings": { "security": "none" }
+                },
+                {
+                    "protocol": "tuic",
+                    "tag": "t1",
+                    "addresses": ["127.0.0.1:443"],
+                    "users": [{ "uuid": "11111111-1111-1111-1111-111111111111", "password": "p" }],
+                    "certificates": [{ "certificateFile": "c.pem", "keyFile": "k.pem", "usage": "encipherment" }]
+                },
+                {
+                    "protocol": "tuic5",
+                    "tag": "t2",
+                    "settings": {
+                        "addresses": ["127.0.0.1:444"],
+                        "users": [],
+                        "certificates": []
+                    }
+                },
+                {
+                    "protocol": "shadowtls",
+                    "tag": "st1",
+                    "listen": "127.0.0.1",
+                    "port": 8444,
+                    "settings": {
+                        "users": [{ "name": "u", "password": "p" }],
+                        "handshake": { "server": "example.com", "port": 443 }
+                    }
+                },
+                {
+                    "protocol": "naive",
+                    "tag": "n1",
+                    "listen": "127.0.0.1",
+                    "port": 8445,
+                    "settings": { "users": [{ "username": "u", "password": "p" }] },
+                    "streamSettings": { "security": "none" }
+                },
+                {
+                    "protocol": "mieru",
+                    "tag": "m1",
+                    "listen": "127.0.0.1",
+                    "port": 8446,
+                    "settings": { "users": [{ "name": "u", "password": "p" }] }
+                },
+                {
+                    "protocol": "shadowquic",
+                    "tag": "sq1",
+                    "addresses": ["127.0.0.1:445"],
+                    "users": [{ "username": "u", "password": "p" }],
+                    "certificates": []
+                },
+                {
+                    "protocol": "masque",
+                    "tag": "mq1",
+                    "listen": "127.0.0.1",
+                    "port": 8447,
+                    "mode": "udp"
+                },
+                {
+                    "protocol": "masque",
+                    "tag": "mq2",
+                    "listen": "127.0.0.1",
+                    "port": 8448,
+                    "settings": { "port": 8448, "mode": "ip" }
+                }
+            ]
+        });
+        assert!(lint_value(&valid).is_empty(), "{:?}", lint_value(&valid));
+
+        let invalid = json!({
+            "inbounds": [
+                { "protocol": "anytls", "lisen": "127.0.0.1", "settings": {} },
+                { "protocol": "tuic", "adress": ["127.0.0.1:443"] },
+                { "protocol": "shadowtls", "prot": 443, "settings": {} },
+                { "protocol": "naive", "badTop": 1, "settings": {} },
+                { "protocol": "mieru", "badTop": 1, "settings": {} },
+                { "protocol": "shadowquic", "badFlat": 1 },
+                { "protocol": "masque", "badFlat": 1 }
+            ]
+        });
+        let issues = lint_value(&invalid);
+        assert_eq!(issues.get("$.inbounds[0].lisen"), Some(&"unknown"));
+        assert_eq!(issues.get("$.inbounds[1].adress"), Some(&"unknown"));
+        assert_eq!(issues.get("$.inbounds[2].prot"), Some(&"unknown"));
+        assert_eq!(issues.get("$.inbounds[3].badTop"), Some(&"unknown"));
+        assert_eq!(issues.get("$.inbounds[4].badTop"), Some(&"unknown"));
+        assert_eq!(issues.get("$.inbounds[5].badFlat"), Some(&"unknown"));
+        assert_eq!(issues.get("$.inbounds[6].badFlat"), Some(&"unknown"));
+    }
+
+    #[test]
+    fn validates_proxy_groups_providers_auto_route_xhttp_anytls_and_mixed_case_outbounds() {
+        let valid = json!({
+            "proxyProviders": [{
+                "name": "sub",
+                "type": "file",
+                "path": "/tmp/sub.txt",
+                "interval": 600
+            }],
+            "proxyGroups": [{
+                "name": "AUTO",
+                "type": "url-test",
+                "proxies": ["direct"],
+                "use": ["sub"],
+                "url": "http://www.gstatic.com/generate_204",
+                "interval": 300,
+                "tolerance": 150,
+                "lazy": true
+            }],
+            "inbounds": [
+                {
+                    "protocol": "tun",
+                    "tag": "tun-in",
+                    "settings": {
+                        "name": "xrust0",
+                        "autoRoute": {
+                            "enabled": true,
+                            "interfaceName": "xrust0",
+                            "inet4Address": "172.19.0.1/30",
+                            "mtu": 1500,
+                            "strictRoute": false,
+                            "autoDetectInterface": true,
+                            "excludeCidrs": ["10.0.0.0/8"],
+                            "includeCidrs": [],
+                            "dnsServers": ["1.1.1.1"]
+                        }
+                    }
+                },
+                {
+                    "protocol": "tun",
+                    "tag": "tun-bool",
+                    "settings": { "name": "xrust1", "autoRoute": true }
+                },
+                {
+                    "protocol": "vless",
+                    "port": 443,
+                    "settings": { "clients": [] },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "none",
+                        "xhttpSettings": {
+                            "path": "/xhttp",
+                            "mode": "auto",
+                            "noSseHeader": true,
+                            "xmux": { "maxConnections": "1-4", "hKeepAlivePeriod": 30 },
+                            "extra": {
+                                "xPaddingBytes": "100-500",
+                                "xmux": { "hMaxRequestTimes": "100-200" }
+                            }
+                        }
+                    }
+                }
+            ],
+            "outbounds": [
+                {
+                    "protocol": "AnyTLS",
+                    "tag": "at-out",
+                    "settings": { "server": "example.com", "port": 443, "password": "pw" },
+                    "streamSettings": {
+                        "security": "tls",
+                        "tlsSettings": { "serverName": "example.com" },
+                        "sockopt": { "mark": 1 }
+                    }
+                }
+            ]
+        });
+        assert!(lint_value(&valid).is_empty(), "{:?}", lint_value(&valid));
+
+        let invalid = json!({
+            "proxyProviders": [{ "name": "sub", "type": "file", "badProv": 1 }],
+            "proxyGroups": [{ "name": "AUTO", "type": "select", "badGroup": 1 }],
+            "inbounds": [
+                {
+                    "protocol": "tun",
+                    "settings": { "autoRoute": { "enabled": true, "badRoute": 1 } }
+                },
+                {
+                    "protocol": "vless",
+                    "port": 443,
+                    "settings": { "clients": [] },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "none",
+                        "xhttpSettings": {
+                            "badXhttp": 1,
+                            "xmux": { "badXmux": 1 },
+                            "extra": { "badExtra": 1 }
+                        }
+                    }
+                }
+            ],
+            "outbounds": [
+                {
+                    "protocol": "VLESS",
+                    "settings": { "address": "1.2.3.4", "port": 443, "id": "u", "badVless": 1 }
+                },
+                {
+                    "protocol": "anytls",
+                    "settings": { "server": "example.com", "port": 443, "password": "pw" },
+                    "streamSettings": { "badStream": 1, "tlsSettings": { "badTls": 1 } }
+                }
+            ]
+        });
+        let issues = lint_value(&invalid);
+        assert_eq!(issues.get("$.proxyProviders[0].badProv"), Some(&"unknown"));
+        assert_eq!(issues.get("$.proxyGroups[0].badGroup"), Some(&"unknown"));
+        assert_eq!(
+            issues.get("$.inbounds[0].settings.autoRoute.badRoute"),
+            Some(&"unknown")
+        );
+        assert_eq!(
+            issues.get("$.inbounds[1].streamSettings.xhttpSettings.badXhttp"),
+            Some(&"unknown")
+        );
+        assert_eq!(
+            issues.get("$.inbounds[1].streamSettings.xhttpSettings.xmux.badXmux"),
+            Some(&"unknown")
+        );
+        assert_eq!(
+            issues.get("$.inbounds[1].streamSettings.xhttpSettings.extra.badExtra"),
+            Some(&"unknown")
+        );
+        assert_eq!(
+            issues.get("$.outbounds[0].settings.badVless"),
+            Some(&"unknown")
+        );
+        assert_eq!(
+            issues.get("$.outbounds[1].streamSettings.badStream"),
+            Some(&"unknown")
+        );
+        assert_eq!(
+            issues.get("$.outbounds[1].streamSettings.tlsSettings.badTls"),
+            Some(&"unknown")
+        );
+    }
+
+    #[test]
+    fn classifies_tls_and_reality_compat_fields_as_ignored() {
+        let v = json!({
+            "inbounds": [
+                {
+                    "protocol": "vless",
+                    "port": 443,
+                    "settings": { "clients": [] },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "certificates": [],
+                            "pinnedPeerCertSha256": "abc",
+                            "verifyPeerCertByName": "example.com",
+                            "echConfigList": "cfg",
+                            "echSockopt": {}
+                        }
+                    }
+                },
+                {
+                    "protocol": "vless",
+                    "port": 8443,
+                    "settings": { "clients": [] },
+                    "streamSettings": {
+                        "network": "tcp",
+                        "security": "reality",
+                        "realitySettings": {
+                            "target": "example.com:443",
+                            "privateKey": "k",
+                            "serverNames": ["example.com"],
+                            "shortIds": [""],
+                            "type": "tcp",
+                            "masterKeyLog": "/tmp/keylog",
+                            "serverName": "example.com",
+                            "password": "pw",
+                            "shortId": "01",
+                            "mldsa65Verify": "v"
+                        }
+                    }
+                }
+            ]
+        });
+        let issues = lint_value(&v);
+        for field in [
+            "pinnedPeerCertSha256",
+            "verifyPeerCertByName",
+            "echConfigList",
+            "echSockopt",
+        ] {
+            assert_eq!(
+                issues.get(&format!("$.inbounds[0].streamSettings.tlsSettings.{field}")),
+                Some(&"ignored"),
+                "expected {field} to be ignored, got {:?}",
+                issues
+            );
+        }
+        for field in [
+            "type",
+            "masterKeyLog",
+            "serverName",
+            "password",
+            "shortId",
+            "mldsa65Verify",
+        ] {
+            assert_eq!(
+                issues.get(&format!(
+                    "$.inbounds[1].streamSettings.realitySettings.{field}"
+                )),
+                Some(&"ignored"),
+                "expected {field} to be ignored, got {:?}",
+                issues
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn b58d_ignored_field_does_not_mask_fatal_semantic_error() {
+        let dir = std::env::temp_dir().join(format!("xrust-strict-b58d-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad_path = dir.join("ignored_plus_vmess.json");
+        let bad_cfg = json!({
+            "inbounds": [{
+                "tag": "bad",
+                "listen": "127.0.0.1",
+                "port": 18640,
+                "protocol": "vmess",
+                "settings": {
+                    "clients": [{ "id": "11111111-1111-1111-1111-111111111111" }]
+                }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+            "routing": { "domainMatcher": "hybrid", "rules": [] }
+        });
+        std::fs::write(&bad_path, serde_json::to_string_pretty(&bad_cfg).unwrap()).unwrap();
+        let bad_issues = collect_issues(&[bad_path.to_str().unwrap().to_owned()]).await;
+        assert!(
+            bad_issues
+                .iter()
+                .any(|d| d["path"] == "$.routing.domainMatcher" && d["kind"] == "ignored"),
+            "expected ignored diagnostic for routing.domainMatcher, got {bad_issues:?}"
+        );
+        assert!(
+            bad_issues.iter().any(|d| d["kind"] == "invalid"),
+            "expected semantic invalid diagnostic for retired vmess protocol, got {bad_issues:?}"
+        );
+
+        let ok_except_ignored_path = dir.join("ignored_only.json");
+        let ok_except_ignored_cfg = json!({
+            "inbounds": [{
+                "tag": "v",
+                "listen": "127.0.0.1",
+                "port": 18641,
+                "protocol": "vless",
+                "settings": { "decryption": "none", "clients": [] },
+                "streamSettings": { "network": "raw", "security": "none" }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+            "routing": { "domainMatcher": "hybrid", "rules": [] }
+        });
+        std::fs::write(
+            &ok_except_ignored_path,
+            serde_json::to_string_pretty(&ok_except_ignored_cfg).unwrap(),
+        )
+        .unwrap();
+        let ignored_only =
+            collect_issues(&[ok_except_ignored_path.to_str().unwrap().to_owned()]).await;
+        assert_eq!(ignored_only.len(), 1, "got {ignored_only:?}");
+        assert_eq!(ignored_only[0]["path"], "$.routing.domainMatcher");
+        assert_eq!(ignored_only[0]["kind"], "ignored");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

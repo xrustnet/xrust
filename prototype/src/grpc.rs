@@ -364,6 +364,7 @@ where
 enum RecvSource {
     Response(h2::client::ResponseFuture),
     Body(RecvStream),
+    Trailers(RecvStream),
     Done,
 }
 
@@ -403,6 +404,7 @@ pub struct GrpcRead {
     decode: DecodeState,
     arrived: Arc<bdp::Received>,
     window: bdp::StreamWindow,
+    check_trailers: bool,
     /// An error met while filling a read that already had data; the next read gets it.
     error: Option<io::Error>,
     _stream_guard: Arc<bdp::StreamGuard>,
@@ -445,6 +447,7 @@ impl Stream {
                 },
                 arrived,
                 window,
+                check_trailers: false,
                 error: None,
                 _stream_guard: guard.clone(),
             },
@@ -477,6 +480,7 @@ impl Stream {
                 },
                 arrived,
                 window: bdp::StreamWindow::default(),
+                check_trailers: true,
                 error: None,
                 _stream_guard: guard.clone(),
             },
@@ -497,6 +501,21 @@ impl Stream {
     }
 }
 
+fn check_grpc_status(headers: &HeaderMap) -> io::Result<()> {
+    let Some(value) = headers.get("grpc-status") else {
+        return Ok(());
+    };
+    let status = value
+        .to_str()
+        .map_err(|_| io::Error::other("invalid gRPC status header"))?;
+    if status != "0" {
+        return Err(io::Error::other(format!(
+            "gRPC call failed with status {status}"
+        )));
+    }
+    Ok(())
+}
+
 impl GrpcRead {
     fn poll_next_chunk(
         &mut self,
@@ -514,16 +533,9 @@ impl GrpcRead {
                             response.status()
                         ))));
                     }
-                    if let Some(status) = response
-                        .headers()
-                        .get("grpc-status")
-                        .and_then(|value| value.to_str().ok())
-                        && status != "0"
-                    {
+                    if let Err(err) = check_grpc_status(response.headers()) {
                         self.recv = RecvSource::Done;
-                        return Poll::Ready(Err(io::Error::other(format!(
-                            "gRPC call failed with status {status}"
-                        ))));
+                        return Poll::Ready(Err(err));
                     }
                     let mut body = response.into_body();
                     self.window = bdp::StreamWindow::open(body.flow_control(), &self.arrived);
@@ -559,11 +571,26 @@ impl GrpcRead {
                         } else {
                             Ok(())
                         };
-                        self.recv = RecvSource::Done;
+                        let prev = std::mem::replace(&mut self.recv, RecvSource::Done);
                         release?;
+                        if self.check_trailers
+                            && let RecvSource::Body(stream) = prev
+                        {
+                            self.recv = RecvSource::Trailers(stream);
+                            continue;
+                        }
                         return Poll::Ready(Ok(false));
                     }
                 },
+                RecvSource::Trailers(stream) => {
+                    let trailers = ready!(stream.poll_trailers(cx));
+                    self.recv = RecvSource::Done;
+                    let trailers = trailers.map_err(io::Error::other)?;
+                    if let Some(trailers) = trailers {
+                        check_grpc_status(&trailers)?;
+                    }
+                    return Poll::Ready(Ok(false));
+                }
                 RecvSource::Done => return Poll::Ready(Ok(false)),
             }
         }
@@ -616,11 +643,8 @@ impl GrpcWrite {
         cx: &mut Context<'_>,
         probe_len: usize,
     ) -> Poll<io::Result<usize>> {
-        let mut cap = self.send.capacity();
-        if cap < probe_len {
-            self.send.reserve_capacity(probe_len);
-            cap = self.send.capacity();
-        }
+        self.send.reserve_capacity(probe_len);
+        let cap = self.send.capacity();
         if cap != 0 {
             return Poll::Ready(Ok(cap));
         }
@@ -628,12 +652,7 @@ impl GrpcWrite {
             Poll::Ready(Some(Ok(n))) => Poll::Ready(Ok(n)),
             Poll::Ready(Some(Err(err))) => Poll::Ready(Err(io::Error::other(err))),
             Poll::Ready(None) => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
-            Poll::Pending => {
-                if self.outgoing.capacity() != 0 {
-                    self.outgoing = BytesMut::new();
-                }
-                Poll::Pending
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -657,11 +676,8 @@ impl GrpcWrite {
 
     fn poll_flush_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.pending_write.is_empty() {
+            self.send.reserve_capacity(self.pending_write.len());
             let mut cap = self.send.capacity();
-            if cap < self.pending_write.len() {
-                self.send.reserve_capacity(self.pending_write.len());
-                cap = self.send.capacity();
-            }
             if cap == 0 {
                 cap = match self.send.poll_capacity(cx) {
                     Poll::Ready(Some(Ok(n))) => n,
@@ -669,12 +685,7 @@ impl GrpcWrite {
                     Poll::Ready(None) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
                     }
-                    Poll::Pending => {
-                        if self.outgoing.capacity() != 0 {
-                            self.outgoing = BytesMut::new();
-                        }
-                        return Poll::Pending;
-                    }
+                    Poll::Pending => return Poll::Pending,
                 };
             }
             if cap != 0 {
@@ -1204,12 +1215,19 @@ impl AsyncWrite for GrpcWrite {
                 let remaining_payload = MULTI_HUNK_DATA - payload_written;
                 let mut take = slice.len().min(MULTI_CHUNK).min(remaining_payload);
                 let field_overhead = 1 + prost::length_delimiter_len(take);
-                if count != 0 && frame_bytes + field_overhead + take > frame_cap {
-                    if frame_cap <= frame_bytes + 3 {
-                        break 'outer;
-                    }
-                    take = take.min(frame_cap - frame_bytes - 3);
-                    if take == 0 {
+                if frame_bytes + field_overhead + take > frame_cap {
+                    if frame_cap > frame_bytes + 3 {
+                        take = take.min(frame_cap - frame_bytes - 3);
+                        if take == 0 {
+                            if count == 0 {
+                                take = 1;
+                            } else {
+                                break 'outer;
+                            }
+                        }
+                    } else if count == 0 {
+                        take = 1;
+                    } else {
                         break 'outer;
                     }
                 }
@@ -1246,6 +1264,7 @@ impl AsyncWrite for GrpcWrite {
         ready!(self.poll_flush_pending_send(cx))?;
         if !self.shutdown_sent {
             self.shutdown_sent = true;
+            self.outgoing = BytesMut::new();
             if self.is_server {
                 let mut trailers = HeaderMap::new();
                 trailers.insert("grpc-status", HeaderValue::from_static("0"));
@@ -2652,5 +2671,89 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[tokio::test]
+    async fn client_checks_trailing_grpc_status_headers() {
+        async fn run_case(
+            payload: Option<&'static [u8]>,
+            trailing_status: HeaderValue,
+        ) -> (Vec<u8>, io::Result<usize>) {
+            let (client_io, server_io) = tokio::io::duplex(1 << 16);
+            let server = tokio::spawn(async move {
+                let mut conn = server_builder().handshake(server_io).await.unwrap();
+                let (_req, mut respond) = conn.accept().await.unwrap().unwrap();
+                let mut send = respond
+                    .send_response(
+                        Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap(),
+                        false,
+                    )
+                    .unwrap();
+                if let Some(data) = payload {
+                    let mut frame = BytesMut::new();
+                    put_hunk(&mut frame, data);
+                    send.send_data(frame.freeze(), false).unwrap();
+                }
+                let mut trailers = HeaderMap::new();
+                trailers.insert("grpc-status", trailing_status);
+                send.send_trailers(trailers).unwrap();
+                while conn.accept().await.is_some() {}
+            });
+
+            let (sender, arrived) = crate::transport::connect_grpc(client_io, None, None)
+                .await
+                .unwrap();
+            let (single_path, _) = paths("svc");
+            let mut stream = crate::transport::grpc_tunnel(
+                sender,
+                arrived,
+                "http",
+                "example.test",
+                &single_path,
+                "grpc-go/1.76.0",
+                false,
+            )
+            .await
+            .unwrap();
+            let mut got = Vec::new();
+            let res = stream.read_to_end(&mut got).await;
+            server.abort();
+            (got, res)
+        }
+
+        // 1. Trailing grpc-status: 0 after payload yields clean EOF.
+        let (got, res) = run_case(Some(b"hello"), HeaderValue::from_static("0")).await;
+        assert_eq!(res.unwrap(), 5);
+        assert_eq!(got, b"hello");
+
+        // 2. Trailing grpc-status: 13 after payload delivers payload then surfaces error.
+        let (got, res) = run_case(Some(b"partial"), HeaderValue::from_static("13")).await;
+        assert_eq!(got, b"partial");
+        let err = res.unwrap_err();
+        assert!(
+            err.to_string().contains("status 13"),
+            "expected gRPC status 13 error, got: {err}"
+        );
+
+        // 3. Trailing grpc-status: 13 with no payload frames returns error directly.
+        let (got, res) = run_case(None, HeaderValue::from_static("13")).await;
+        assert!(got.is_empty());
+        let err = res.unwrap_err();
+        assert!(
+            err.to_string().contains("status 13"),
+            "expected gRPC status 13 error, got: {err}"
+        );
+
+        // 4. Non-UTF-8 trailing grpc-status is rejected as an error.
+        let (got, res) = run_case(Some(b"bad"), HeaderValue::from_bytes(&[0xff]).unwrap()).await;
+        assert_eq!(got, b"bad");
+        let err = res.unwrap_err();
+        assert!(
+            err.to_string().contains("invalid gRPC status header"),
+            "expected invalid status header error, got: {err}"
+        );
     }
 }

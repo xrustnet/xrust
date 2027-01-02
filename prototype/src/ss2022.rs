@@ -102,10 +102,15 @@ impl Method {
     /// Pre-initialized AWS-LC `EVP_AEAD_CTX` for a stream or UDP session.
     pub(crate) fn session_evp(self, key: &[u8], salt: &[u8]) -> Result<EvpAead> {
         let (subkey, len) = self.derive("shadowsocks 2022 session subkey", key, salt);
+        self.evp_from_subkey(&subkey[..len])
+    }
+
+    /// Constructs a pre-initialized `EvpAead` from an already-derived session subkey.
+    pub(crate) fn evp_from_subkey(self, subkey: &[u8]) -> Result<EvpAead> {
         match self {
-            Self::Aes128 => EvpAead::aes_128_gcm(&subkey[..len]),
-            Self::Aes256 => EvpAead::aes_256_gcm(&subkey[..len]),
-            Self::ChaCha20Poly1305 => EvpAead::chacha20_poly1305(&subkey[..len]),
+            Self::Aes128 => EvpAead::aes_128_gcm(subkey),
+            Self::Aes256 => EvpAead::aes_256_gcm(subkey),
+            Self::ChaCha20Poly1305 => EvpAead::chacha20_poly1305(subkey),
         }
     }
 
@@ -371,6 +376,18 @@ impl EvpAead {
     ) -> Result<&'a mut [u8]> {
         evp_open_into_ctx(&self.ctx, nonce, ciphertext_and_tag, out)
     }
+
+    /// Decrypts and authenticates `ciphertext_and_tag` directly into
+    /// uninitialized output memory `out`, returning the plaintext length written.
+    #[inline]
+    pub(crate) fn open_into_uninit(
+        &self,
+        nonce: &[u8],
+        ciphertext_and_tag: &[u8],
+        out: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<usize> {
+        evp_open_into_uninit_ctx(&self.ctx, nonce, ciphertext_and_tag, out)
+    }
 }
 
 struct StackCtxGuard(*mut aws_lc_sys::EVP_AEAD_CTX);
@@ -456,31 +473,30 @@ fn evp_open_in_place_ctx<'a>(
 }
 
 #[inline]
-fn evp_open_into_ctx<'a>(
+fn evp_open_into_uninit_ctx(
     ctx: &aws_lc_sys::EVP_AEAD_CTX,
     nonce: &[u8],
     ciphertext_and_tag: &[u8],
-    out: &'a mut Vec<u8>,
-) -> Result<&'a mut [u8]> {
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<usize> {
     ensure!(
         ciphertext_and_tag.len() >= TAG,
         "invalid Shadowsocks AEAD data"
     );
     let pt_len = ciphertext_and_tag.len() - TAG;
+    ensure!(
+        out.len() >= pt_len,
+        "output buffer too small for Shadowsocks AEAD plaintext"
+    );
     let (ct, tag) = ciphertext_and_tag.split_at(pt_len);
-    out.clear();
-    out.reserve(pt_len);
     let (in_ptr, out_ptr) = if pt_len == 0 {
         (std::ptr::null(), std::ptr::null_mut())
     } else {
-        (
-            ct.as_ptr(),
-            out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-        )
+        (ct.as_ptr(), out.as_mut_ptr().cast::<u8>())
     };
-    // SAFETY: `ctx` is initialized; `out_ptr` has capacity >= `pt_len` and is
-    // disjoint from `ct` and `tag`. On success (`ok == 1`), all `pt_len` bytes
-    // are initialized.
+    // SAFETY: `ctx` is initialized; `out.len() >= pt_len` and `out` is disjoint
+    // from `ct` and `tag`. On success (`ok == 1`), the first `pt_len` bytes of
+    // `out` are initialized.
     let ok = unsafe {
         aws_lc_sys::EVP_AEAD_CTX_open_gather(
             ctx,
@@ -496,11 +512,63 @@ fn evp_open_into_ctx<'a>(
         )
     };
     ensure!(ok == 1, "invalid Shadowsocks AEAD data");
-    // SAFETY: All `pt_len` bytes were initialized by `EVP_AEAD_CTX_open_gather`.
+    Ok(pt_len)
+}
+
+#[inline]
+fn evp_open_into_ctx<'a>(
+    ctx: &aws_lc_sys::EVP_AEAD_CTX,
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &'a mut Vec<u8>,
+) -> Result<&'a mut [u8]> {
+    ensure!(
+        ciphertext_and_tag.len() >= TAG,
+        "invalid Shadowsocks AEAD data"
+    );
+    let pt_len = ciphertext_and_tag.len() - TAG;
+    out.clear();
+    out.reserve(pt_len);
+    let written = evp_open_into_uninit_ctx(
+        ctx,
+        nonce,
+        ciphertext_and_tag,
+        &mut out.spare_capacity_mut()[..pt_len],
+    )?;
+    // SAFETY: All `written` bytes were initialized by `EVP_AEAD_CTX_open_gather`.
     unsafe {
-        out.set_len(pt_len);
+        out.set_len(written);
     }
     Ok(out.as_mut_slice())
+}
+
+/// Stack-allocated one-shot AEAD open directly into uninitialized output
+/// memory `out` (zero heap allocation), returning the plaintext length written.
+#[inline]
+pub(crate) fn evp_open_into_uninit_oneshot(
+    aead_fn: unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD,
+    key: &[u8],
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<usize> {
+    let mut ctx = std::mem::MaybeUninit::<aws_lc_sys::EVP_AEAD_CTX>::zeroed();
+    // SAFETY: `ctx` stays pinned on the stack for the entire call and is cleaned
+    // up unconditionally by `_guard`.
+    unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_zero(ctx.as_mut_ptr());
+        let _guard = StackCtxGuard(ctx.as_mut_ptr());
+        let ok = aws_lc_sys::EVP_AEAD_CTX_init(
+            ctx.as_mut_ptr(),
+            aead_fn(),
+            key.as_ptr(),
+            key.len(),
+            TAG,
+            std::ptr::null_mut(),
+        );
+        ensure!(ok == 1, "AEAD context initialization failed");
+        evp_open_into_uninit_ctx(&*ctx.as_ptr(), nonce, ciphertext_and_tag, out)
+    }
 }
 
 /// Stack-allocated one-shot AEAD open directly into `out` (zero heap allocation).
@@ -737,19 +805,35 @@ pub(crate) fn parse_request_fixed_evp(key: &EvpAead, fixed: &mut [u8]) -> Result
     Ok(length)
 }
 
-/// Opens and parses a request's variable header (nonce 1) in place using `EvpAead`.
-pub(crate) fn parse_request_body_evp(key: &EvpAead, body: &mut [u8]) -> Result<(Target, Vec<u8>)> {
+/// Opens and parses a request's variable header (nonce 1) in place using
+/// `EvpAead`, returning the target and the byte range of the initial payload
+/// inside `body` without copying it into a separate `Vec`.
+pub(crate) fn parse_request_body_evp_range(
+    key: &EvpAead,
+    body: &mut [u8],
+) -> Result<(Target, std::ops::Range<usize>)> {
+    let base = body.as_ptr() as usize;
     let plain = key.open_in_place(&nonce_bytes(1), body)?;
     let (target, rest) = parse_socks_target(plain)?;
     ensure!(rest.len() >= 2, "short Shadowsocks 2022 request");
     let padding = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    ensure!(
+        padding <= MAX_PADDING,
+        "Shadowsocks 2022 padding exceeds limit"
+    );
     ensure!(rest.len() >= 2 + padding, "short Shadowsocks 2022 padding");
     let payload = &rest[2 + padding..];
     ensure!(
         padding != 0 || !payload.is_empty(),
         "Shadowsocks 2022 request with neither padding nor payload"
     );
-    Ok((target, payload.to_vec()))
+    let start = if payload.is_empty() {
+        0
+    } else {
+        payload.as_ptr() as usize - base
+    };
+    let end = start + payload.len();
+    Ok((target, start..end))
 }
 
 /// Opens and validates a request's fixed header (nonce 0), returning the variable body length.
@@ -773,6 +857,10 @@ pub(crate) fn parse_request_body(
     let (target, rest) = parse_socks_target(&body[..size])?;
     ensure!(rest.len() >= 2, "short Shadowsocks 2022 request");
     let padding = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+    ensure!(
+        padding <= MAX_PADDING,
+        "Shadowsocks 2022 padding exceeds limit"
+    );
     ensure!(rest.len() >= 2 + padding, "short Shadowsocks 2022 padding");
     let payload = &rest[2 + padding..];
     ensure!(
@@ -998,26 +1086,29 @@ impl Keys {
     }
 
     /// Writes the salt, identity headers and header chunks that open a connection
-    /// directly into `wire`, carrying `payload`, returning `(salt, EvpAead)` so
-    /// subsequent chunks scatter-seal directly into `wire` without a pre-seal copy.
+    /// directly into `wire`, carrying `payload`, returning `(salt, salt_len, EvpAead)`
+    /// so subsequent chunks scatter-seal directly into `wire` without a pre-seal copy.
     pub(crate) fn request_into_evp(
         &self,
         target: &Target,
         payload: &[u8],
         wire: &mut Vec<u8>,
-    ) -> Result<(Vec<u8>, EvpAead)> {
+    ) -> Result<([u8; 32], usize, EvpAead)> {
         let method = self.method;
         let salt_len = method.key_length();
         let mut salt = [0u8; 32];
         random(&mut salt[..salt_len])?;
-        let mut target_buf = Vec::with_capacity(32);
-        put_socks_target(&mut target_buf, target)?;
+        let target_len = match &target.host {
+            crate::routing::Host::Ip(std::net::IpAddr::V4(_)) => 1 + 4 + 2,
+            crate::routing::Host::Ip(std::net::IpAddr::V6(_)) => 1 + 16 + 2,
+            crate::routing::Host::Name(name) => 1 + 1 + usize::from(u8::try_from(name.len())?) + 2,
+        };
         let padding = if payload.len() < MAX_PADDING {
             padding_length(MAX_PADDING)
         } else {
             0
         };
-        let body_len = target_buf.len() + 2 + padding + payload.len();
+        let body_len = target_len + 2 + padding + payload.len();
         let body_len_u16 = u16::try_from(body_len)?;
         wire.clear();
         wire.reserve(
@@ -1046,13 +1137,14 @@ impl Keys {
         fixed[9..11].copy_from_slice(&body_len_u16.to_be_bytes());
         key.append_sealed(&nonce_bytes(0), &fixed, wire)?;
         let body_start = wire.len();
-        wire.extend_from_slice(&target_buf);
+        put_socks_target(wire, target)?;
+        debug_assert_eq!(wire.len() - body_start, target_len);
         wire.extend_from_slice(&(padding as u16).to_be_bytes());
         wire.resize(wire.len() + padding, 0);
         wire.extend_from_slice(payload);
         let tag = key.seal_in_place_separate_tag(&nonce_bytes(1), &mut wire[body_start..])?;
         wire.extend_from_slice(&tag);
-        Ok((salt[..salt_len].to_vec(), key))
+        Ok((salt, salt_len, key))
     }
 
     /// Writes the salt, identity headers and header chunks that open a connection
@@ -1206,9 +1298,10 @@ impl Keys {
         wire: &mut Vec<u8>,
     ) -> Result<()> {
         let method = self.method;
-        // As Xray, DNS queries are padded so their size says less.
+        // As Xray, DNS queries are padded so their size says less, keeping
+        // padding + payload within MAX_PADDING so EDNS0 queries stay under MTU.
         let padding = if target.port == 53 && data.len() < MAX_PADDING {
-            padding_length(MAX_PADDING)
+            padding_length(MAX_PADDING - data.len())
         } else {
             0
         };
@@ -1300,10 +1393,28 @@ impl Keys {
     /// Decrypts a server UDP packet answering session `session` in place,
     /// using a per-flow `(server_session, EvpAead)` cache instead of the shared
     /// `Keys` RX mutex.
+    #[cfg(test)]
     pub(crate) fn open_datagram_in_place_with_cache<'a>(
         &self,
         session: u64,
         rx_cache: &Mutex<Option<(u64, Arc<EvpAead>)>>,
+        packet: &'a mut [u8],
+    ) -> Result<&'a [u8]> {
+        self.open_datagram_in_place_with_replay(session, rx_cache, None, packet)
+    }
+
+    /// Decrypts a server UDP packet answering session `session` in place with
+    /// per-flow RX key caching and optional sliding-window replay protection
+    /// keyed by `server_session_id`.
+    ///
+    /// RX key cache insertion and replay-window updates are deferred until
+    /// after every header validation (`SERVER` type, timestamp freshness,
+    /// `client_session_id`, `padding <= MAX_PADDING`, and SOCKS target) passes.
+    pub(crate) fn open_datagram_in_place_with_replay<'a>(
+        &self,
+        session: u64,
+        rx_cache: &Mutex<Option<(u64, Arc<EvpAead>)>>,
+        rx_windows: Option<&Mutex<Vec<(u64, Window)>>>,
         packet: &'a mut [u8],
     ) -> Result<&'a [u8]> {
         if self.method.is_chacha() {
@@ -1321,6 +1432,8 @@ impl Keys {
                 plain.len() >= 16 + 19 && plain[16] == SERVER,
                 "not a Shadowsocks 2022 response packet"
             );
+            let server_session = u64::from_be_bytes(plain[..8].try_into().unwrap());
+            let packet_id = u64::from_be_bytes(plain[8..16].try_into().unwrap());
             let body = &plain[16..];
             fresh(&body[1..9])?;
             ensure!(
@@ -1328,8 +1441,16 @@ impl Keys {
                 "Shadowsocks 2022 packet for another session"
             );
             let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+            ensure!(
+                padding <= MAX_PADDING,
+                "Shadowsocks 2022 padding exceeds limit"
+            );
             let rest = body.get(19 + padding..).context("short padding")?;
-            return skip_socks_target(rest);
+            let payload = skip_socks_target(rest)?;
+            if let Some(windows) = rx_windows {
+                accept_client_rx_packet(windows, server_session, packet_id)?;
+            }
+            return Ok(payload);
         }
         ensure!(packet.len() > BLOCK + TAG, "short Shadowsocks 2022 packet");
         let (header, body) = packet.split_at_mut(BLOCK);
@@ -1339,6 +1460,13 @@ impl Keys {
             .expect("AES method has ECB keys")
             .decrypt_block(&mut header);
         let server_session = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let packet_id = u64::from_be_bytes(header[8..16].try_into().unwrap());
+        if let Some(windows) = rx_windows {
+            ensure!(
+                is_client_rx_packet_fresh(windows, server_session, packet_id),
+                "repeated Shadowsocks 2022 packet"
+            );
+        }
         let cached = {
             let guard = rx_cache.lock().unwrap_or_else(|p| p.into_inner());
             guard
@@ -1346,12 +1474,13 @@ impl Keys {
                 .filter(|(id, _)| *id == server_session)
                 .map(|(_, key)| Arc::clone(key))
         };
+        let mut derived_key = None;
         let body = if let Some(key) = cached {
             key.open_in_place(&header[4..], body)?
         } else {
             let key = Arc::new(self.method.session_evp(self.user(), &header[..8])?);
             let opened = key.open_in_place(&header[4..], body)?;
-            *rx_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((server_session, key));
+            derived_key = Some(key);
             opened
         };
         ensure!(
@@ -1364,8 +1493,19 @@ impl Keys {
             "Shadowsocks 2022 packet for another session"
         );
         let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+        ensure!(
+            padding <= MAX_PADDING,
+            "Shadowsocks 2022 padding exceeds limit"
+        );
         let rest = body.get(19 + padding..).context("short padding")?;
-        skip_socks_target(rest)
+        let payload = skip_socks_target(rest)?;
+        if let Some(windows) = rx_windows {
+            accept_client_rx_packet(windows, server_session, packet_id)?;
+        }
+        if let Some(key) = derived_key {
+            *rx_cache.lock().unwrap_or_else(|p| p.into_inner()) = Some((server_session, key));
+        }
+        Ok(payload)
     }
 
     /// Decrypts a server UDP packet answering session `session` in place,
@@ -1397,6 +1537,10 @@ impl Keys {
                 "Shadowsocks 2022 packet for another session"
             );
             let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+            ensure!(
+                padding <= MAX_PADDING,
+                "Shadowsocks 2022 padding exceeds limit"
+            );
             let rest = body.get(19 + padding..).context("short padding")?;
             return skip_socks_target(rest);
         }
@@ -1408,12 +1552,13 @@ impl Keys {
             .expect("AES method has ECB keys")
             .decrypt_block(&mut header);
         let server_session = u64::from_be_bytes(header[..8].try_into().unwrap());
+        let mut derived_key = None;
         let body = if let Some(key) = self.cached_rx_session_key(server_session) {
             open_packet(&key, &header, body)?
         } else {
             let key = self.method.session(self.user(), &header[..8]);
             let opened = open_packet(&key, &header, body)?;
-            self.cache_rx_session_key(server_session, key);
+            derived_key = Some(key);
             opened
         };
         ensure!(
@@ -1426,8 +1571,16 @@ impl Keys {
             "Shadowsocks 2022 packet for another session"
         );
         let padding = usize::from(u16::from_be_bytes([body[17], body[18]]));
+        ensure!(
+            padding <= MAX_PADDING,
+            "Shadowsocks 2022 padding exceeds limit"
+        );
         let rest = body.get(19 + padding..).context("short padding")?;
-        skip_socks_target(rest)
+        let payload = skip_socks_target(rest)?;
+        if let Some(key) = derived_key {
+            self.cache_rx_session_key(server_session, key);
+        }
+        Ok(payload)
     }
 
     /// The payload of a server's UDP packet answering session `session`.
@@ -1472,6 +1625,10 @@ fn parse_chacha_client_plain<'a>(
     let body = &plain[16..];
     fresh_at(&body[1..9], now_secs)?;
     let padding = usize::from(u16::from_be_bytes([body[9], body[10]]));
+    ensure!(
+        padding <= MAX_PADDING,
+        "Shadowsocks 2022 padding exceeds limit"
+    );
     let rest = body.get(11 + padding..).context("short padding")?;
     let (target, payload) = parse_socks_target(rest)?;
     Ok((session, number, target, payload))
@@ -1649,6 +1806,10 @@ fn parse_aes_client_body<'a>(body: &'a [u8], now_secs: u64) -> Result<(Target, &
     );
     fresh_at(&body[1..9], now_secs)?;
     let padding = usize::from(u16::from_be_bytes([body[9], body[10]]));
+    ensure!(
+        padding <= MAX_PADDING,
+        "Shadowsocks 2022 padding exceeds limit"
+    );
     let rest = body.get(11 + padding..).context("short padding")?;
     parse_socks_target(rest)
 }
@@ -1664,6 +1825,31 @@ pub(crate) fn packet_payload_with_evp_into<'a>(
 ) -> Result<(Target, &'a [u8])> {
     let plain = key.open_into(&header[4..], body, out)?;
     parse_aes_client_body(plain, now_secs)
+}
+
+/// Opens an uncached AES client UDP packet using a stack-allocated one-shot AEAD
+/// context (zero heap allocation), returning `(target, payload, subkey, key_len)`
+/// so callers only heap-allocate a cached `EvpAead` after authentication and
+/// replay checks succeed.
+pub(crate) fn packet_payload_oneshot_into<'a>(
+    method: Method,
+    user: &[u8],
+    header: &[u8; BLOCK],
+    body: &[u8],
+    now_secs: u64,
+    out: &'a mut Vec<u8>,
+) -> Result<(Target, &'a [u8], [u8; 32], usize)> {
+    let aead_fn = match method {
+        Method::Aes128 => aws_lc_sys::EVP_aead_aes_128_gcm,
+        Method::Aes256 => aws_lc_sys::EVP_aead_aes_256_gcm,
+        Method::ChaCha20Poly1305 => {
+            bail!("2022-blake3-chacha20-poly1305 does not use AES UDP subkeys")
+        }
+    };
+    let (subkey, len) = method.derive("shadowsocks 2022 session subkey", user, &header[..8]);
+    let plain = evp_open_into_oneshot(aead_fn, &subkey[..len], &header[4..], body, out)?;
+    let (target, payload) = parse_aes_client_body(plain, now_secs)?;
+    Ok((target, payload, subkey, len))
 }
 
 /// The target and payload slice of a client packet, using a pre-derived session AEAD key.
@@ -1795,6 +1981,46 @@ impl Replies {
         self.seal_into(from, data, &mut wire)?;
         Ok(wire)
     }
+}
+
+const MAX_CLIENT_RX_WINDOWS: usize = 16;
+
+fn is_client_rx_packet_fresh(
+    windows: &Mutex<Vec<(u64, Window)>>,
+    server_session: u64,
+    packet_id: u64,
+) -> bool {
+    if packet_id == u64::MAX {
+        return false;
+    }
+    let guard = windows.lock().unwrap_or_else(|p| p.into_inner());
+    guard
+        .iter()
+        .rev()
+        .find(|(id, _)| *id == server_session)
+        .is_none_or(|(_, win)| win.fresh(packet_id))
+}
+
+fn accept_client_rx_packet(
+    windows: &Mutex<Vec<(u64, Window)>>,
+    server_session: u64,
+    packet_id: u64,
+) -> Result<()> {
+    let mut guard = windows.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(pos) = guard.iter().rposition(|(id, _)| *id == server_session) {
+        guard[pos].1.take(packet_id)?;
+        if pos + 1 < guard.len() {
+            guard[pos..].rotate_left(1);
+        }
+        return Ok(());
+    }
+    let mut window = Window::default();
+    window.take(packet_id)?;
+    if guard.len() >= MAX_CLIENT_RX_WINDOWS {
+        guard.remove(0);
+    }
+    guard.push((server_session, window));
+    Ok(())
 }
 
 /// Packet numbers already seen, over the last `WINDOW` of them.
@@ -2272,5 +2498,271 @@ mod tests {
                 h.join().unwrap();
             }
         }
+    }
+
+    #[test]
+    fn evp_open_into_uninit_and_oneshot_packet_payload_roundtrip() {
+        for (name, len) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+        ] {
+            let method = Method::parse(name).unwrap();
+            let psk = vec![0x91u8; len];
+            let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+            let keys = Keys::parse(method, &psk_b64).unwrap();
+            let target = Target::socket("1.1.1.1:53".parse().unwrap());
+            let pkt = keys.seal_datagram(123, 0, &target, b"oneshot-udp").unwrap();
+            let (hdr, id) = packet_identity(method, &psk, &pkt, false).unwrap();
+            assert!(id.is_none());
+
+            // 1. One-shot UDP open + evp_from_subkey reuse.
+            let mut scratch = Vec::new();
+            let (got_target, got_payload, subkey, subkey_len) =
+                packet_payload_oneshot_into(method, &psk, &hdr, &pkt[BLOCK..], now(), &mut scratch)
+                    .unwrap();
+            assert_eq!(got_target, target);
+            assert_eq!(got_payload, b"oneshot-udp");
+            let cached = method.evp_from_subkey(&subkey[..subkey_len]).unwrap();
+            let (got_target2, got_payload2) =
+                packet_payload_with_evp_into(&cached, &hdr, &pkt[BLOCK..], now(), &mut scratch)
+                    .unwrap();
+            assert_eq!(got_target2, target);
+            assert_eq!(got_payload2, b"oneshot-udp");
+
+            // 2. Tampered UDP packet fails cleanly without panicking.
+            let mut tampered = pkt.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(
+                packet_payload_oneshot_into(
+                    method,
+                    &psk,
+                    &hdr,
+                    &tampered[BLOCK..],
+                    now(),
+                    &mut scratch
+                )
+                .is_err()
+            );
+
+            // 3. `open_into_uninit` matches `open_into` for empty and non-empty plaintexts.
+            let nonce = nonce_bytes(7);
+            for plain in [b"".as_slice(), b"direct-into-uninit-payload".as_slice()] {
+                let mut sealed = Vec::new();
+                cached.append_sealed(&nonce, plain, &mut sealed).unwrap();
+                let mut uninit = vec![std::mem::MaybeUninit::<u8>::uninit(); plain.len()];
+                let written = cached
+                    .open_into_uninit(&nonce, &sealed, &mut uninit)
+                    .unwrap();
+                assert_eq!(written, plain.len());
+                // SAFETY: `open_into_uninit` initialized all `written` bytes.
+                let out: Vec<u8> = uninit[..written]
+                    .iter()
+                    .map(|b| unsafe { b.assume_init() })
+                    .collect();
+                assert_eq!(out.as_slice(), plain);
+            }
+        }
+    }
+
+    #[test]
+    fn sip022_rejects_padding_above_max_padding_and_bounds_dns_padding() {
+        let target = Target::socket("1.1.1.1:53".parse().unwrap());
+        let psk = vec![0x44u8; 32];
+        let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+
+        // 1. TCP request body parsers reject padding > MAX_PADDING (900).
+        let salt = [0x11u8; 32];
+        let key = Method::Aes256.session(&psk, &salt);
+        let key_evp = Method::Aes256.session_evp(&psk, &salt).unwrap();
+        let make_tcp_body = |pad_len: usize| {
+            let mut body = Vec::new();
+            put_socks_target(&mut body, &target).unwrap();
+            body.extend_from_slice(&(pad_len as u16).to_be_bytes());
+            body.resize(body.len() + pad_len, 0);
+            body.extend_from_slice(b"hi");
+            let tag = key
+                .seal_in_place_separate_tag(aead_nonce(1), aead::Aad::empty(), &mut body)
+                .unwrap();
+            body.extend_from_slice(tag.as_ref());
+            body
+        };
+        let mut ok_body = make_tcp_body(MAX_PADDING);
+        assert!(parse_request_body(&key, &mut ok_body).is_ok());
+        let mut ok_body_evp = make_tcp_body(MAX_PADDING);
+        assert!(parse_request_body_evp_range(&key_evp, &mut ok_body_evp).is_ok());
+        let mut over_body = make_tcp_body(MAX_PADDING + 1);
+        assert!(parse_request_body(&key, &mut over_body).is_err());
+        let mut over_body_evp = make_tcp_body(MAX_PADDING + 1);
+        assert!(parse_request_body_evp_range(&key_evp, &mut over_body_evp).is_err());
+
+        // 2. AES and ChaCha20 client UDP parsers reject padding > MAX_PADDING.
+        let now_secs = now();
+        let mut aes_plain = Vec::new();
+        aes_plain.push(CLIENT);
+        aes_plain.extend_from_slice(&now_secs.to_be_bytes());
+        aes_plain.extend_from_slice(&((MAX_PADDING + 1) as u16).to_be_bytes());
+        aes_plain.resize(aes_plain.len() + MAX_PADDING + 1, 0);
+        put_socks_target(&mut aes_plain, &target).unwrap();
+        aes_plain.extend_from_slice(b"q");
+        assert!(parse_aes_client_body(&aes_plain, now_secs).is_err());
+
+        let mut chacha_plain = Vec::new();
+        chacha_plain.extend_from_slice(&1u64.to_be_bytes());
+        chacha_plain.extend_from_slice(&0u64.to_be_bytes());
+        chacha_plain.extend_from_slice(&aes_plain);
+        assert!(parse_chacha_client_plain(&chacha_plain, now_secs).is_err());
+
+        // 3. Server UDP response parsers (AES + ChaCha20, cached + uncached) reject padding > MAX_PADDING.
+        for method in [Method::Aes256, Method::ChaCha20Poly1305] {
+            let keys = Keys::parse(method, &psk_b64).unwrap();
+            let mut wire = Vec::new();
+            let client_session = 77u64;
+            let server_session = 88u64;
+            let header = udp_header(server_session, 0);
+            if method.is_chacha() {
+                let nonce = [0x22u8; CHACHA_UDP_NONCE];
+                wire.extend_from_slice(&nonce);
+                wire.extend_from_slice(&server_session.to_be_bytes());
+                wire.extend_from_slice(&0u64.to_be_bytes());
+                wire.push(SERVER);
+                wire.extend_from_slice(&now_secs.to_be_bytes());
+                wire.extend_from_slice(&client_session.to_be_bytes());
+                wire.extend_from_slice(&((MAX_PADDING + 1) as u16).to_be_bytes());
+                wire.resize(wire.len() + MAX_PADDING + 1, 0);
+                put_socks_target(&mut wire, &target).unwrap();
+                wire.extend_from_slice(b"ans");
+                let tag = keys
+                    .xchacha
+                    .as_ref()
+                    .unwrap()
+                    .seal_in_place_separate_tag(&nonce, &mut wire[CHACHA_UDP_NONCE..])
+                    .unwrap();
+                wire.extend_from_slice(&tag);
+            } else {
+                let mut sealed_hdr = header;
+                keys.chain_ecb[0].encrypt_block(&mut sealed_hdr);
+                wire.extend_from_slice(&sealed_hdr);
+                wire.push(SERVER);
+                wire.extend_from_slice(&now_secs.to_be_bytes());
+                wire.extend_from_slice(&client_session.to_be_bytes());
+                wire.extend_from_slice(&((MAX_PADDING + 1) as u16).to_be_bytes());
+                wire.resize(wire.len() + MAX_PADDING + 1, 0);
+                put_socks_target(&mut wire, &target).unwrap();
+                wire.extend_from_slice(b"ans");
+                let resp_key = method.session_evp(&psk, &header[..8]).unwrap();
+                let tag = resp_key
+                    .seal_in_place_separate_tag(&header[4..], &mut wire[BLOCK..])
+                    .unwrap();
+                wire.extend_from_slice(&tag);
+            }
+            let rx_cache = Mutex::new(None);
+            assert!(
+                keys.open_datagram_in_place_with_cache(
+                    client_session,
+                    &rx_cache,
+                    &mut wire.clone()
+                )
+                .is_err()
+            );
+            assert!(
+                keys.open_datagram_in_place(client_session, &mut wire)
+                    .is_err()
+            );
+        }
+
+        // 4. Outbound DNS UDP padding keeps padding + data.len() <= MAX_PADDING (900).
+        let keys = Keys::parse(Method::Aes256, &psk_b64).unwrap();
+        let large_dns_query = vec![0x55u8; 850];
+        for i in 0..32u64 {
+            let pkt = keys
+                .seal_datagram(10, i, &target, &large_dns_query)
+                .unwrap();
+            let (hdr, _) = packet_identity(Method::Aes256, &psk, &pkt, false).unwrap();
+            let mut body = pkt[BLOCK..].to_vec();
+            let body_plain =
+                open_packet(&Method::Aes256.session(&psk, &hdr[..8]), &hdr, &mut body).unwrap();
+            let padding = usize::from(u16::from_be_bytes([body_plain[9], body_plain[10]]));
+            assert!(padding >= 1);
+            assert!(
+                padding + large_dns_query.len() <= MAX_PADDING,
+                "padding ({padding}) + data ({}) must stay <= {MAX_PADDING}",
+                large_dns_query.len()
+            );
+        }
+    }
+
+    #[test]
+    fn rx_key_cache_is_not_polluted_by_invalid_header_or_wrong_session() {
+        let method = Method::Aes256;
+        let psk = vec![0x66u8; 32];
+        let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+        let keys = Keys::parse(method, &psk_b64).unwrap();
+        let target = Target::socket("1.1.1.1:53".parse().unwrap());
+
+        // 1. Reflected client packet (body[0] == CLIENT) must not enter RX cache.
+        let reflected = keys.seal_datagram(500, 0, &target, b"reflected").unwrap();
+        let rx_cache = Mutex::new(None);
+        let rx_windows = Mutex::new(Vec::new());
+        assert!(
+            keys.open_datagram_in_place_with_replay(
+                500,
+                &rx_cache,
+                Some(&rx_windows),
+                &mut reflected.clone()
+            )
+            .is_err()
+        );
+        assert!(rx_cache.lock().unwrap().is_none());
+        assert!(rx_windows.lock().unwrap().is_empty());
+        assert!(
+            keys.open_datagram_in_place(500, &mut reflected.clone())
+                .is_err()
+        );
+        assert!(keys.rx_session_cache.lock().unwrap().is_empty());
+
+        // 2. Valid server reply for a DIFFERENT client session must not pollute cache.
+        let other_replies = Replies::new(method, &psk, 999).unwrap();
+        let wrong_session_pkt = other_replies.seal(&target, b"other").unwrap();
+        assert!(
+            keys.open_datagram_in_place_with_replay(
+                500,
+                &rx_cache,
+                Some(&rx_windows),
+                &mut wrong_session_pkt.clone()
+            )
+            .is_err()
+        );
+        assert!(rx_cache.lock().unwrap().is_none());
+        assert!(rx_windows.lock().unwrap().is_empty());
+        assert!(
+            keys.open_datagram_in_place(500, &mut wrong_session_pkt.clone())
+                .is_err()
+        );
+        assert!(keys.rx_session_cache.lock().unwrap().is_empty());
+
+        // 3. Valid reply populates cache & replay window, and replaying it is rejected.
+        let replies = Replies::new(method, &psk, 500).unwrap();
+        let pkt0 = replies.seal(&target, b"ok-0").unwrap();
+        assert_eq!(
+            keys.open_datagram_in_place_with_replay(
+                500,
+                &rx_cache,
+                Some(&rx_windows),
+                &mut pkt0.clone()
+            )
+            .unwrap(),
+            b"ok-0"
+        );
+        assert!(rx_cache.lock().unwrap().is_some());
+        assert!(
+            keys.open_datagram_in_place_with_replay(
+                500,
+                &rx_cache,
+                Some(&rx_windows),
+                &mut pkt0.clone()
+            )
+            .is_err(),
+            "replayed server UDP packet must be rejected by sliding window"
+        );
     }
 }

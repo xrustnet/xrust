@@ -78,29 +78,38 @@ struct Api {
     host_tun: Option<Arc<crate::embed::HostTun>>,
 }
 
+static OVERRIDDEN_BALANCERS: OnceLock<std::sync::RwLock<HashSet<String>>> = OnceLock::new();
+
+fn overridden_balancers() -> &'static std::sync::RwLock<HashSet<String>> {
+    OVERRIDDEN_BALANCERS.get_or_init(|| std::sync::RwLock::new(HashSet::new()))
+}
+
 impl Api {
     fn alter_shadowsocks(
         &self,
+        tag: &str,
         users: &crate::shadowsocks::Users,
         modern: Option<crate::shadowsocks::ModernInfo>,
         operation: TypedMessage,
     ) -> Result<Response<AlterInboundResponse>, Status> {
-        let mut users = users.write().unwrap();
         // Xray: the 2022 relay server is not a UserManager.
-        if modern.is_some_and(crate::shadowsocks::ModernInfo::is_relay)
-            || users.values().any(|client| client.is_relay())
         {
-            return Err(Status::unimplemented(
-                "Shadowsocks 2022 relay inbound does not support user changes",
-            ));
-        }
-        // Single-key AES-2022 and ChaCha-2022 authenticate the server key, not
-        // a mutable user list. Removing the sole built-in client would break
-        // the listener, and an added client would never be used.
-        if modern.is_some_and(|info| !info.supports_user_management()) {
-            return Err(Status::unimplemented(
-                "Shadowsocks 2022 single-user inbound does not support user changes",
-            ));
+            let guard = users.read().unwrap();
+            if modern.is_some_and(crate::shadowsocks::ModernInfo::is_relay)
+                || guard.values().any(|client| client.is_relay())
+            {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 relay inbound does not support user changes",
+                ));
+            }
+            // Single-key AES-2022 and ChaCha-2022 authenticate the server key, not
+            // a mutable user list. Removing the sole built-in client would break
+            // the listener, and an added client would never be used.
+            if modern.is_some_and(|info| !info.supports_user_management()) {
+                return Err(Status::unimplemented(
+                    "Shadowsocks 2022 single-user inbound does not support user changes",
+                ));
+            }
         }
         match operation.r#type.as_str() {
             "xray.app.proxyman.command.AddUserOperation" => {
@@ -114,7 +123,7 @@ impl Api {
                     Some(_) => crate::ss2022::ACCOUNT_TYPE,
                     None => crate::shadowsocks::ACCOUNT_TYPE,
                 };
-                if account.r#type != expected || user.level != 0 {
+                if account.r#type != expected {
                     return Err(Status::unimplemented(
                         "unsupported Shadowsocks account settings",
                     ));
@@ -132,37 +141,78 @@ impl Api {
                 }
                 .map_err(|_| Status::invalid_argument("invalid Shadowsocks account"))?;
                 let mut client = client;
-                client.user = client.user.with_dynamic();
-                // Xray validator.go: emails are compared case-insensitively.
-                let same_email = || users.keys_with_email(&client.user.email, true);
-                if same_email().any(|id| users[id].same_key(&client)) {
-                    return Ok(Response::new(AlterInboundResponse {}));
-                }
-                let secret = crate::state::Account::secret(&client).unwrap_or_default();
-                if users.contains_key(&client.id())
-                    || same_email().next().is_some()
-                    || users
-                        .keys_with_secret(secret)
-                        .iter()
-                        .any(|id| users[id].same_key(&client))
+                client.user = client.user.with_level(user.level).with_dynamic();
                 {
-                    return Err(Status::already_exists("user already exists"));
+                    let users = users.read().unwrap();
+                    // Xray validator.go: emails are compared case-insensitively.
+                    let same_email = || users.keys_with_email(&client.user.email, true);
+                    if same_email().any(|id| {
+                        users[id].same_key(&client) && users[id].user.level == client.user.level
+                    }) {
+                        return Ok(Response::new(AlterInboundResponse {}));
+                    }
+                    let secret = crate::state::Account::secret(&client).unwrap_or_default();
+                    if users.contains_key(&client.id())
+                        || same_email().next().is_some()
+                        || users
+                            .keys_with_secret(secret)
+                            .iter()
+                            .any(|id| users[id].same_key(&client))
+                    {
+                        return Err(Status::already_exists("user already exists"));
+                    }
                 }
-                users.insert(client.id(), client);
+                let was_removed_from_config = if !client.user.email.is_empty() {
+                    let tombstone = crate::state::removed_email_key(&client.user.email);
+                    let mut removed_map = self.state.removed_users.write().unwrap();
+                    let removed = removed_map
+                        .get_mut(tag)
+                        .is_some_and(|set| set.remove(&tombstone));
+                    if removed && removed_map.get(tag).is_some_and(HashSet::is_empty) {
+                        removed_map.remove(tag);
+                    }
+                    removed
+                } else {
+                    false
+                };
+                if was_removed_from_config {
+                    client.user = client.user.with_from_config(true);
+                }
+                users.write().unwrap().insert(client.id(), client);
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&operation.value)?.email;
                 require_remove_email(&email)?;
-                // Xray validator.go: emails are matched case-insensitively.
-                let removed = users
-                    .keys_with_email(&email, true)
-                    .next()
-                    .map(|id| (*id, users[id].user.email.clone()));
-                if let Some((id, stored)) = removed {
-                    if let Some(client) = users.remove(&id) {
-                        client.user.cancel();
+                let removed = {
+                    let mut users = users.write().unwrap();
+                    // Xray validator.go: emails are matched case-insensitively.
+                    let found = users
+                        .keys_with_email(&email, true)
+                        .next()
+                        .map(|id| (*id, users[id].user.email.clone()));
+                    if let Some((id, stored)) = found {
+                        let from_config = if let Some(client) = users.remove(&id) {
+                            let fc = client.user.is_from_config();
+                            client.user.cancel();
+                            fc
+                        } else {
+                            false
+                        };
+                        Some((stored, from_config))
+                    } else {
+                        None
                     }
-                    drop(users);
+                };
+                if let Some((stored, from_config)) = removed {
+                    if from_config && !stored.is_empty() {
+                        self.state
+                            .removed_users
+                            .write()
+                            .unwrap()
+                            .entry(tag.to_owned())
+                            .or_default()
+                            .insert(crate::state::removed_email_key(&stored));
+                    }
                     self.state.stats.remove_user(&stored);
                 }
             }
@@ -191,6 +241,7 @@ impl Api {
 
     fn alter_hysteria(
         &self,
+        tag: &str,
         users: &crate::hysteria::Users,
         op: TypedMessage,
     ) -> Result<Response<AlterInboundResponse>, Status> {
@@ -203,7 +254,7 @@ impl Api {
                 let typed = user
                     .account
                     .ok_or_else(|| Status::invalid_argument("account missing"))?;
-                if typed.r#type != crate::hysteria::ACCOUNT_TYPE || user.level != 0 {
+                if typed.r#type != crate::hysteria::ACCOUNT_TYPE {
                     return Err(Status::unimplemented(
                         "only Hysteria accounts are supported",
                     ));
@@ -211,41 +262,72 @@ impl Api {
                 let client = Client::new(decode::<Account>(&typed.value)?.auth, user.email)
                     .map_err(|_| Status::invalid_argument("invalid account"))?;
                 let mut client = client;
-                client.user = client.user.with_dynamic();
+                client.user = client.user.with_level(user.level).with_dynamic();
                 let key = Client::key(&client.auth);
-                let mut users = users.write().unwrap();
-                if users.get(&key).is_some_and(|old| {
-                    old.user.email.eq_ignore_ascii_case(&client.user.email)
-                        && old.auth == client.auth
-                }) {
-                    return Ok(Response::new(AlterInboundResponse {}));
-                }
-                if users.contains_key(&key)
-                    || !client.user.email.is_empty()
-                        && users
-                            .keys_with_email(&client.user.email, true)
-                            .next()
-                            .is_some()
                 {
-                    return Err(Status::already_exists("user already exists"));
+                    let users = users.read().unwrap();
+                    if users.get(&key).is_some_and(|old| {
+                        old.user.email.eq_ignore_ascii_case(&client.user.email)
+                            && old.auth == client.auth
+                            && old.user.level == client.user.level
+                    }) {
+                        return Ok(Response::new(AlterInboundResponse {}));
+                    }
+                    if users.contains_key(&key)
+                        || !client.user.email.is_empty()
+                            && users
+                                .keys_with_email(&client.user.email, true)
+                                .next()
+                                .is_some()
+                    {
+                        return Err(Status::already_exists("user already exists"));
+                    }
                 }
-                users.insert(key, client);
+                let was_removed_from_config = if !client.user.email.is_empty() {
+                    let tombstone = crate::state::removed_email_key(&client.user.email);
+                    let mut removed_map = self.state.removed_users.write().unwrap();
+                    let removed = removed_map
+                        .get_mut(tag)
+                        .is_some_and(|set| set.remove(&tombstone));
+                    if removed && removed_map.get(tag).is_some_and(HashSet::is_empty) {
+                        removed_map.remove(tag);
+                    }
+                    removed
+                } else {
+                    false
+                };
+                if was_removed_from_config {
+                    client.user = client.user.with_from_config(true);
+                }
+                users.write().unwrap().insert(key, client);
             }
             "xray.app.proxyman.command.RemoveUserOperation" => {
                 let email = decode::<RemoveUserOperation>(&op.value)?.email;
                 require_remove_email(&email)?;
-                let mut users = users.write().unwrap();
-                let keys: Vec<String> = users.keys_with_email(&email, true).cloned().collect();
-                let mut removed = Vec::new();
-                for key in keys {
-                    if let Some(client) = users.remove(&key) {
-                        removed.push(client.user.email.clone());
-                        client.user.cancel();
+                let removed: Vec<(String, bool)> = {
+                    let mut users = users.write().unwrap();
+                    let keys: Vec<String> = users.keys_with_email(&email, true).cloned().collect();
+                    let mut out = Vec::new();
+                    for key in keys {
+                        if let Some(client) = users.remove(&key) {
+                            let from_config = client.user.is_from_config();
+                            out.push((client.user.email.clone(), from_config));
+                            client.user.cancel();
+                        }
                     }
-                }
-                drop(users);
-                for email in removed {
-                    self.state.stats.remove_user(&email);
+                    out
+                };
+                for (stored, from_config) in removed {
+                    if from_config && !stored.is_empty() {
+                        self.state
+                            .removed_users
+                            .write()
+                            .unwrap()
+                            .entry(tag.to_owned())
+                            .or_default()
+                            .insert(crate::state::removed_email_key(&stored));
+                    }
+                    self.state.stats.remove_user(&stored);
                 }
             }
             _ => return Err(Status::unimplemented("unsupported inbound operation")),
@@ -372,6 +454,9 @@ impl Api {
         let _guard = self.state.mutations.lock().await;
         let dynamic = self.state.dynamic_inbounds.write().unwrap().remove(&tag);
         let is_dynamic = dynamic.is_some();
+        if !is_dynamic && self.is_removed(&tag) {
+            return Err(Status::not_found("unknown inbound"));
+        }
         let mut users_to_cancel: Vec<Arc<Users>> = Vec::new();
         let mut ss_to_cancel: Vec<Arc<crate::shadowsocks::Users>> = Vec::new();
         if let Some(dynamic) = dynamic {
@@ -389,12 +474,19 @@ impl Api {
             ss_to_cancel.push(users);
         }
         let hysteria = self.state.hysteria.read().unwrap().get(&tag).cloned();
+        let configured = self
+            .state
+            .configured_inbounds
+            .read()
+            .unwrap()
+            .contains_key(&tag);
         let stopped = match &self.reloader {
             Some(reloader) => reloader.stop_inbound(&tag).await,
             None => false,
         };
         let existed = is_dynamic
             || stopped
+            || configured
             || !users_to_cancel.is_empty()
             || !ss_to_cancel.is_empty()
             || hysteria.is_some();
@@ -598,26 +690,56 @@ pub async fn serve_configured(
     let mut clash_task = None;
     if api_mode.enable_clash_rest() {
         let cfg = clash_config.unwrap_or_default();
-        let clash_state = Arc::new(crate::api_clash::ClashApiState::new(None));
+        let clash_state = Arc::new(crate::api_clash::ClashApiState::new(Some(
+            state.stats.metrics.clone(),
+        )));
+        clash_state.attach_backend(&backend);
+        backend.set_clash_api(Some(clash_state.clone()));
+        let clash_backend = backend.clone();
         let rx = shutdown.clone();
         clash_task = Some(tokio::spawn(async move {
-            crate::api_clash::serve(cfg, clash_state, rx).await
+            let res = crate::api_clash::serve(cfg, clash_state, rx).await;
+            clash_backend.set_clash_api(None);
+            res
         }));
     }
 
-    if api_mode.enable_xray_grpc() {
-        if let Some(socket) = grpc_socket {
-            serve_with_reloader(socket, state, backend, reloader).await?;
-        } else if let Some(addr) = grpc_tcp {
-            serve_tcp_with_reloader(addr, state, backend, reloader).await?;
-        } else if let Some(task) = clash_task.take() {
-            task.await.context("Clash API task panicked")??;
+    let has_grpc = api_mode.enable_xray_grpc() && (grpc_socket.is_some() || grpc_tcp.is_some());
+    let res = if has_grpc {
+        let grpc_backend = backend.clone();
+        let grpc_fut = async move {
+            if let Some(socket) = grpc_socket {
+                serve_with_reloader(socket, state, grpc_backend, reloader).await
+            } else if let Some(addr) = grpc_tcp {
+                serve_tcp_with_reloader(addr, state, grpc_backend, reloader).await
+            } else {
+                Ok(())
+            }
+        };
+        if let Some(mut task) = clash_task.take() {
+            tokio::select! {
+                grpc_res = grpc_fut => {
+                    task.abort();
+                    let _ = task.await;
+                    grpc_res
+                }
+                clash_res = &mut task => {
+                    clash_res.context("Clash API task panicked")?
+                }
+            }
+        } else {
+            grpc_fut.await
         }
     } else if let Some(task) = clash_task.take() {
-        task.await.context("Clash API task panicked")??;
-    }
+        task.await.context("Clash API task panicked")?
+    } else {
+        Ok(())
+    };
 
-    Ok(())
+    if api_mode.enable_clash_rest() {
+        backend.set_clash_api(None);
+    }
+    res
 }
 
 #[tonic::async_trait]
@@ -788,6 +910,14 @@ struct PbUser {
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
+struct PbVlessReverse {
+    #[prost(string, tag = "1")]
+    tag: String,
+    #[prost(bytes = "vec", tag = "2")]
+    sniffing: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
 struct PbVlessAccount {
     #[prost(string, tag = "1")]
     id: String,
@@ -795,6 +925,8 @@ struct PbVlessAccount {
     flow: String,
     #[prost(string, tag = "3")]
     encryption: String,
+    #[prost(message, optional, tag = "7")]
+    reverse: Option<PbVlessReverse>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -1151,36 +1283,63 @@ fn pb_ip(bytes: &[u8]) -> Result<Vec<String>, Status> {
     )])
 }
 
+/// Inspects top-level protobuf wire tags in `bytes`, returning `Some(true)` if
+/// `(target_tag, target_wire_type)` is present and the message framing is valid,
+/// `Some(false)` if valid without that field, or `None` if malformed.
+fn pb_wire_has_field(
+    mut bytes: &[u8],
+    target_tag: u32,
+    target_wire_type: prost::encoding::WireType,
+) -> Option<bool> {
+    use prost::encoding::{DecodeContext, decode_key, skip_field};
+    let mut found = false;
+    while !bytes.is_empty() {
+        let (tag, wire) = decode_key(&mut bytes).ok()?;
+        if tag == target_tag && wire == target_wire_type {
+            found = true;
+        }
+        skip_field(wire, tag, &mut bytes, DecodeContext::default()).ok()?;
+    }
+    Some(found)
+}
+
 /// One domain condition as a config matcher.
 fn pb_domain(bytes: &[u8]) -> Result<String, Status> {
-    let domain: PbDomain = match bytes.first() {
-        // Legacy `Domain`, which starts with its type.
-        Some(0x08) => pb_decode(bytes, "domain")?,
-        Some(0x0a) => {
-            let rule: PbGeoSiteRule = pb_decode(bytes, "domain rule")?;
-            let site: PbGeoSite = pb_decode(&rule.geosite, "GeoSite rule")?;
-            if site.code.is_empty() {
-                return Err(pb_invalid("empty GeoSite code"));
-            }
-            let mut matcher = pb_geo_ref("geosite", &site.file, &site.code);
-            if !site.attrs.is_empty() {
-                matcher = format!("{matcher}@{}", site.attrs);
-            }
-            return Ok(matcher);
+    use prost::encoding::WireType;
+    if bytes.is_empty() {
+        return Err(pb_invalid("empty domain rule"));
+    }
+    let domain: PbDomain = if pb_wire_has_field(bytes, 1, WireType::Varint) == Some(true) {
+        // Legacy `Domain`, regardless of whether field 1 (`type`) precedes or follows field 2 (`value`).
+        pb_decode(bytes, "domain")?
+    } else if pb_wire_has_field(bytes, 1, WireType::LengthDelimited) == Some(true) {
+        let rule: PbGeoSiteRule = pb_decode(bytes, "domain rule")?;
+        let site: PbGeoSite = pb_decode(&rule.geosite, "GeoSite rule")?;
+        if site.code.is_empty() {
+            return Err(pb_invalid("empty GeoSite code"));
         }
-        Some(0x12) => {
-            let rule: PbCustomDomain = pb_decode(bytes, "domain rule")?;
-            // `DomainRule.custom` nests a `Domain`; a legacy keyword is text.
-            if matches!(rule.custom.first(), Some(0x08 | 0x12)) {
-                pb_decode(&rule.custom, "custom domain")?
-            } else {
-                PbDomain {
-                    r#type: 0,
-                    value: String::from_utf8(rule.custom).map_err(|_| pb_invalid("domain"))?,
-                }
+        let mut matcher = pb_geo_ref("geosite", &site.file, &site.code);
+        if !site.attrs.is_empty() {
+            matcher = format!("{matcher}@{}", site.attrs);
+        }
+        return Ok(matcher);
+    } else if pb_wire_has_field(bytes, 2, WireType::LengthDelimited) == Some(true) {
+        let rule: PbCustomDomain = pb_decode(bytes, "domain rule")?;
+        // `DomainRule.custom` nests a `Domain` (field 1 varint and/or field 2 length-delimited);
+        // a legacy keyword `Domain` (with default type = 0 omitted) carries raw UTF-8 text in field 2.
+        if !rule.custom.is_empty()
+            && (pb_wire_has_field(&rule.custom, 1, WireType::Varint) == Some(true)
+                || pb_wire_has_field(&rule.custom, 2, WireType::LengthDelimited) == Some(true))
+        {
+            pb_decode(&rule.custom, "custom domain")?
+        } else {
+            PbDomain {
+                r#type: 0,
+                value: String::from_utf8(rule.custom).map_err(|_| pb_invalid("domain"))?,
             }
         }
-        _ => return Err(pb_invalid("empty domain rule")),
+    } else {
+        return Err(pb_invalid("empty domain rule"));
     };
     if domain.value.is_empty() {
         return Err(pb_invalid("empty domain value"));
@@ -1435,7 +1594,11 @@ fn event_to_proto(event: &RoutingEvent, selectors: &[String]) -> routing::Routin
         } else {
             0
         },
-        vless_route: if all { u32::from(event.vless_route) } else { 0 },
+        vless_route: if want("vless_route") {
+            u32::from(event.vless_route)
+        } else {
+            0
+        },
     }
 }
 
@@ -1518,6 +1681,9 @@ impl RoutingService for Api {
         .await
         .map_err(|err| Status::internal(format!("add rule task failed: {err}")))?
         .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        if let Some(clash) = self.backend.clash_api() {
+            clash.refresh_from_backend(&self.backend);
+        }
         Ok(Response::new(routing::AddRuleResponse {}))
     }
 
@@ -1532,6 +1698,9 @@ impl RoutingService for Api {
                 return Err(Status::invalid_argument("empty tag name!"));
             }
             let _ = router.remove_rule(&rule_tag);
+            if let Some(clash) = self.backend.clash_api() {
+                clash.refresh_from_backend(&self.backend);
+            }
             return Ok(Response::new(routing::RemoveRuleResponse {}));
         }
         let router = self.backend.go().expect("Go backend");
@@ -1594,6 +1763,16 @@ impl RoutingService for Api {
         router
             .override_balancer_target(&req.balancer_tag, &req.target)
             .map_err(|err| Status::invalid_argument(err.to_string()))?;
+        {
+            let mut tracked = overridden_balancers()
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if req.target.is_empty() {
+                tracked.remove(&req.balancer_tag);
+            } else {
+                tracked.insert(req.balancer_tag);
+            }
+        }
         Ok(Response::new(routing::OverrideBalancerTargetResponse {}))
     }
 }
@@ -1866,12 +2045,28 @@ fn pb_vless_inbound(config: &PbVlessInbound) -> Result<serde_json::Value, Status
                 .ok_or_else(|| Status::invalid_argument("VLESS user account missing"))?;
             let account = PbVlessAccount::decode(account.value.as_slice())
                 .map_err(|_| Status::invalid_argument("invalid VLESS user account"))?;
-            Ok(serde_json::json!({
+            if !matches!(account.encryption.as_str(), "" | "none") {
+                return Err(Status::unimplemented(
+                    "unsupported VLESS account encryption setting",
+                ));
+            }
+            let mut entry = serde_json::json!({
                 "id": account.id,
                 "flow": account.flow,
                 "email": user.email,
                 "level": user.level,
-            }))
+            });
+            if let Some(reverse) = account.reverse {
+                if reverse.tag.trim().is_empty() || !reverse.sniffing.is_empty() {
+                    return Err(Status::invalid_argument(
+                        "expected nonempty reverse.tag only",
+                    ));
+                }
+                entry["reverse"] = serde_json::json!({
+                    "tag": reverse.tag.trim(),
+                });
+            }
+            Ok(entry)
         })
         .collect::<Result<Vec<_>, Status>>()?;
     let fallbacks = config
@@ -2272,11 +2467,11 @@ fn parse_dynamic_outbound(config: OutboundHandlerConfig) -> Result<Outbound, Sta
     if is_json {
         let mut val: serde_json::Value = serde_json::from_slice(&proxy.value)
             .map_err(|err| Status::invalid_argument(format!("invalid outbound JSON: {err}")))?;
-        if let Some(obj) = val.as_object_mut()
-            && !obj.contains_key("tag")
-        {
-            obj.insert("tag".to_owned(), serde_json::Value::String(config.tag));
-        }
+        let obj = val
+            .as_object_mut()
+            .ok_or_else(|| Status::invalid_argument("outbound JSON must be an object"))?;
+        // The request's handler tag is authoritative, even if JSON had an existing or null tag.
+        obj.insert("tag".to_owned(), serde_json::Value::String(config.tag));
         return serde_json::from_value(val)
             .map_err(|err| Status::invalid_argument(format!("invalid outbound config: {err}")));
     }
@@ -2291,17 +2486,57 @@ fn parse_dynamic_outbound(config: OutboundHandlerConfig) -> Result<Outbound, Sta
             )));
         }
     };
-    let settings = if protocol == "loopback" {
-        #[derive(prost::Message)]
-        struct PbLoopback {
-            #[prost(string, tag = "1")]
-            inbound_tag: String,
+    let settings = match protocol {
+        "loopback" => {
+            #[derive(prost::Message)]
+            struct PbLoopback {
+                #[prost(string, tag = "1")]
+                inbound_tag: String,
+            }
+            let lb = PbLoopback::decode(proxy.value.as_slice())
+                .map_err(|_| Status::invalid_argument("invalid loopback config"))?;
+            serde_json::json!({ "inboundTag": lb.inbound_tag })
         }
-        let lb = PbLoopback::decode(proxy.value.as_slice())
-            .map_err(|_| Status::invalid_argument("invalid loopback config"))?;
-        serde_json::json!({ "inboundTag": lb.inbound_tag })
-    } else {
-        serde_json::json!({})
+        "blackhole" => {
+            if proxy.value.is_empty() {
+                serde_json::json!({})
+            } else {
+                #[derive(prost::Message)]
+                struct PbBlackhole {
+                    #[prost(message, optional, tag = "1")]
+                    response: Option<TypedMessage>,
+                }
+                let bh = PbBlackhole::decode(proxy.value.as_slice())
+                    .map_err(|_| Status::invalid_argument("invalid blackhole config"))?;
+                let Some(resp) = bh.response else {
+                    return Err(Status::unimplemented(
+                        "unsupported protobuf blackhole settings; pass JSON in proxy_settings",
+                    ));
+                };
+                match resp.r#type.as_str() {
+                    "" | "xray.proxy.blackhole.NoneResponse" => {
+                        serde_json::json!({ "response": { "type": "none" } })
+                    }
+                    "xray.proxy.blackhole.HTTPResponse" => {
+                        serde_json::json!({ "response": { "type": "http" } })
+                    }
+                    other => {
+                        return Err(Status::unimplemented(format!(
+                            "unsupported blackhole response type {other:?}; pass JSON in proxy_settings"
+                        )));
+                    }
+                }
+            }
+        }
+        "freedom" | "dns" => {
+            if !proxy.value.is_empty() {
+                return Err(Status::unimplemented(format!(
+                    "non-empty protobuf {protocol} outbound settings are not supported; pass JSON in proxy_settings"
+                )));
+            }
+            serde_json::json!({})
+        }
+        _ => unreachable!(),
     };
     serde_json::from_value(serde_json::json!({
         "tag": config.tag,
@@ -2362,6 +2597,25 @@ impl HandlerService for Api {
         let users = self.state.inbounds.read().unwrap().get(&tag).cloned();
         let ss_users = self.state.shadowsocks.read().unwrap().get(&tag).cloned();
         let ss2022 = self.state.ss2022.read().unwrap().get(&tag).copied();
+        if let Some(users_arc) = &users
+            && let Backend::Native(router) = self.backend.as_ref()
+        {
+            let reverse_tags: Vec<String> = users_arc
+                .read()
+                .unwrap()
+                .values()
+                .filter_map(|u| u.reverse_tag.clone())
+                .collect();
+            for rtag in reverse_tags {
+                if router.add_vless_portal(&rtag).is_err() {
+                    let _ = reloader.stop_inbound(&tag).await;
+                    router.prune_vless_portals(&self.state);
+                    return Err(Status::already_exists(
+                        "reverse tag conflicts with outbound",
+                    ));
+                }
+            }
+        }
         self.state.removed_inbounds.write().unwrap().remove(&tag);
         self.state.dynamic_inbounds.write().unwrap().insert(
             tag,
@@ -2559,6 +2813,9 @@ impl HandlerService for Api {
                 Status::invalid_argument(msg)
             }
         })?;
+        if let Some(clash) = self.backend.clash_api() {
+            clash.refresh_from_backend(&self.backend);
+        }
         Ok(Response::new(AddOutboundResponse {}))
     }
 
@@ -2573,8 +2830,41 @@ impl HandlerService for Api {
                 router.disable_torrent();
                 return Ok(Response::new(RemoveOutboundResponse {}));
             }
+            // Clear any balancer override pointing to the outbound being removed.
+            let mut candidate_balancers: HashSet<String> = router
+                .list_rules()
+                .into_iter()
+                .map(|(tag, _)| tag)
+                .collect();
+            candidate_balancers.extend(
+                overridden_balancers()
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned(),
+            );
+            let mut cleared = Vec::new();
+            for btag in candidate_balancers {
+                if let Ok((Some(override_target), _)) = router.balancer_info(&btag)
+                    && override_target == request.tag
+                {
+                    let _ = router.override_balancer_target(&btag, "");
+                    cleared.push(btag);
+                }
+            }
+            if !cleared.is_empty() {
+                let mut tracked = overridden_balancers()
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
+                for btag in cleared {
+                    tracked.remove(&btag);
+                }
+            }
             // Xray's RemoveHandler drops an unknown tag silently.
             let _ = router.remove_outbound(&request.tag);
+            if let Some(clash) = self.backend.clash_api() {
+                clash.refresh_from_backend(&self.backend);
+            }
             return Ok(Response::new(RemoveOutboundResponse {}));
         }
         let router = self.backend.go().expect("Go backend");
@@ -2673,7 +2963,7 @@ impl HandlerService for Api {
         }
         let _guard = self.state.mutations.lock().await;
         if let Some((users, modern)) = self.shadowsocks_inbound(&request.tag) {
-            return self.alter_shadowsocks(&users, modern, op);
+            return self.alter_shadowsocks(&request.tag, &users, modern, op);
         }
         if !self.is_removed(&request.tag)
             && let Some(users) = self
@@ -2684,7 +2974,7 @@ impl HandlerService for Api {
                 .get(&request.tag)
                 .cloned()
         {
-            return self.alter_hysteria(&users, op);
+            return self.alter_hysteria(&request.tag, &users, op);
         }
         let users = self.inbound(&request.tag)?;
         match op.r#type.as_str() {
@@ -2713,7 +3003,7 @@ impl HandlerService for Api {
                 } else {
                     None
                 };
-                if !matches!(account.encryption.as_str(), "" | "none") || user.level != 0 {
+                if !matches!(account.encryption.as_str(), "" | "none") {
                     return Err(Status::unimplemented("unsupported VLESS account settings"));
                 }
                 let id = uuid::Uuid::parse_str(&account.id)
@@ -2721,6 +3011,7 @@ impl HandlerService for Api {
                 let mut client = Client::new(user.email.clone(), &account.flow)
                     .map_err(|_| Status::invalid_argument("invalid account"))?
                     .with_id(id)
+                    .with_level(user.level)
                     .with_reverse_tag(reverse_tag)
                     .with_dynamic();
                 let key = user_key(id);
@@ -2729,6 +3020,7 @@ impl HandlerService for Api {
                     if users.get(&key).is_some_and(|old| {
                         old.email.eq_ignore_ascii_case(&client.email)
                             && old.vision == client.vision
+                            && old.level == client.level
                             && old.reverse_tag == client.reverse_tag
                     }) {
                         return Ok(Response::new(AlterInboundResponse {}));
@@ -2819,7 +3111,7 @@ impl HandlerService for Api {
                 return Err(error);
             }
             let to_proto = |client: &crate::shadowsocks::Client| User {
-                level: 0,
+                level: client.user.level,
                 email: client.user.email.clone(),
                 account: Some({
                     let (kind, value) = client.typed_account();
@@ -2851,7 +3143,7 @@ impl HandlerService for Api {
                 .cloned()
         {
             let to_proto = |client: &crate::hysteria::Client| User {
-                level: 0,
+                level: client.user.level,
                 email: client.user.email.clone(),
                 account: Some(TypedMessage {
                     r#type: crate::hysteria::ACCOUNT_TYPE.into(),
@@ -2890,7 +3182,7 @@ impl HandlerService for Api {
                 ..Default::default()
             };
             User {
-                level: 0,
+                level: user.level,
                 email: user.email.clone(),
                 account: Some(TypedMessage {
                     r#type: "xray.proxy.vless.Account".into(),
@@ -2952,17 +3244,55 @@ struct RawNamedItem {
 }
 
 #[derive(prost::Message)]
+struct RawDescriptorProto {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(message, repeated, tag = "3")]
+    nested_type: Vec<RawDescriptorProto>,
+    #[prost(message, repeated, tag = "4")]
+    enum_type: Vec<RawNamedItem>,
+}
+
+#[derive(prost::Message)]
+struct RawServiceDescriptorProto {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(message, repeated, tag = "2")]
+    method: Vec<RawNamedItem>,
+}
+
+#[derive(prost::Message)]
 struct RawFileDescriptorProto {
     #[prost(string, tag = "1")]
     name: String,
     #[prost(string, tag = "2")]
     package: String,
     #[prost(message, repeated, tag = "4")]
-    message_type: Vec<RawNamedItem>,
+    message_type: Vec<RawDescriptorProto>,
     #[prost(message, repeated, tag = "5")]
     enum_type: Vec<RawNamedItem>,
     #[prost(message, repeated, tag = "6")]
-    service: Vec<RawNamedItem>,
+    service: Vec<RawServiceDescriptorProto>,
+}
+
+fn index_descriptor_recursive(
+    by_symbol: &mut HashMap<String, Vec<u8>>,
+    prefix: &str,
+    desc: &RawDescriptorProto,
+    raw: &Vec<u8>,
+) {
+    let full = if prefix.is_empty() {
+        desc.name.clone()
+    } else {
+        format!("{prefix}.{}", desc.name)
+    };
+    by_symbol.insert(full.clone(), raw.clone());
+    for nested in &desc.nested_type {
+        index_descriptor_recursive(by_symbol, &full, nested, raw);
+    }
+    for en in &desc.enum_type {
+        by_symbol.insert(format!("{full}.{}", en.name), raw.clone());
+    }
 }
 
 fn descriptor_index() -> &'static DescriptorIndex {
@@ -2981,13 +3311,18 @@ fn descriptor_index() -> &'static DescriptorIndex {
                             format!("{}.{item}", fd.package)
                         }
                     };
-                    for item in fd
-                        .service
-                        .iter()
-                        .chain(fd.message_type.iter())
-                        .chain(fd.enum_type.iter())
-                    {
-                        by_symbol.insert(qualify(&item.name), raw.clone());
+                    for svc in &fd.service {
+                        let svc_full = qualify(&svc.name);
+                        by_symbol.insert(svc_full.clone(), raw.clone());
+                        for method in &svc.method {
+                            by_symbol.insert(format!("{svc_full}.{}", method.name), raw.clone());
+                        }
+                    }
+                    for msg in &fd.message_type {
+                        index_descriptor_recursive(&mut by_symbol, &fd.package, msg, &raw);
+                    }
+                    for en in &fd.enum_type {
+                        by_symbol.insert(qualify(&en.name), raw.clone());
                     }
                 }
             }
@@ -6540,5 +6875,472 @@ Threads:\t16
         // Removing the listener clears its removed_users entry.
         api.remove_listener("vless-in".into()).await.unwrap();
         assert!(api.state.removed_users.read().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn shadowsocks_and_hysteria_remove_user_record_and_clear_tombstones() {
+        let api = test_api(HashMap::new());
+        let ss_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let ss_client = crate::shadowsocks::Client::modern(
+            crate::ss2022::Method::Aes256,
+            "SSUser@Test".to_owned(),
+            ss_key.to_owned(),
+        )
+        .unwrap();
+        let ss_id = ss_client.id();
+        let ss_users: Arc<crate::shadowsocks::Users> = Arc::new(RwLock::new(
+            crate::state::UserMap::from_iter([(ss_id, ss_client)]),
+        ));
+        let ss_inbound = crate::shadowsocks::Inbound::parse(serde_json::json!({
+            "tag": "ss-multi", "port": 18450, "protocol": "shadowsocks",
+            "settings": {
+                "method": "2022-blake3-aes-256-gcm",
+                "password": ss_key,
+                "clients": [{"password": ss_key, "email": "SSUser@Test"}],
+            },
+        }))
+        .unwrap();
+        api.state
+            .shadowsocks
+            .write()
+            .unwrap()
+            .insert("ss-multi".to_owned(), ss_users.clone());
+        api.state.ss2022.write().unwrap().insert(
+            "ss-multi".to_owned(),
+            ss_inbound.modern.as_ref().unwrap().info(),
+        );
+
+        let expected_ss_tombstone = crate::state::removed_email_key("ssuser@test");
+        api.alter_inbound(Request::new(remove_user_req("ss-multi", "ssuser@test")))
+            .await
+            .unwrap();
+        assert_eq!(
+            api.state.removed_users.read().unwrap().get("ss-multi"),
+            Some(&HashSet::from([expected_ss_tombstone]))
+        );
+
+        // Re-adding clears tombstone and keeps from_config = true.
+        api.alter_inbound(Request::new(add_ss2022_req(
+            "ss-multi",
+            "SSUser@Test",
+            ss_key,
+        )))
+        .await
+        .unwrap();
+        assert!(
+            !api.state
+                .removed_users
+                .read()
+                .unwrap()
+                .contains_key("ss-multi")
+        );
+        assert!(
+            ss_users
+                .read()
+                .unwrap()
+                .values()
+                .next()
+                .unwrap()
+                .user
+                .is_from_config()
+        );
+
+        // Hysteria config user tombstone lifecycle.
+        let hy_client =
+            crate::hysteria::Client::new("hy-pass".to_owned(), "HyUser@Test".to_owned()).unwrap();
+        let hy_key = crate::hysteria::Client::key(&hy_client.auth);
+        let hy_users: Arc<crate::hysteria::Users> = Arc::new(RwLock::new(
+            crate::state::UserMap::from_iter([(hy_key, hy_client)]),
+        ));
+        api.state
+            .hysteria
+            .write()
+            .unwrap()
+            .insert("hy-in".to_owned(), hy_users.clone());
+
+        let expected_hy_tombstone = crate::state::removed_email_key("hyuser@test");
+        api.alter_inbound(Request::new(remove_user_req("hy-in", "hyuser@test")))
+            .await
+            .unwrap();
+        assert_eq!(
+            api.state.removed_users.read().unwrap().get("hy-in"),
+            Some(&HashSet::from([expected_hy_tombstone]))
+        );
+
+        let add_hy = AlterInboundRequest {
+            tag: "hy-in".to_owned(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: AddUserOperation {
+                    user: Some(User {
+                        level: 2,
+                        email: "HyUser@Test".to_owned(),
+                        account: Some(TypedMessage {
+                            r#type: crate::hysteria::ACCOUNT_TYPE.into(),
+                            value: crate::hysteria::Account {
+                                auth: "hy-pass".to_owned(),
+                            }
+                            .encode_to_vec(),
+                        }),
+                    }),
+                }
+                .encode_to_vec(),
+            }),
+        };
+        api.alter_inbound(Request::new(add_hy)).await.unwrap();
+        assert!(
+            !api.state
+                .removed_users
+                .read()
+                .unwrap()
+                .contains_key("hy-in")
+        );
+        let stored_hy = hy_users.read().unwrap().values().next().unwrap().clone();
+        assert!(stored_hy.user.is_from_config());
+        assert_eq!(stored_hy.user.level, 2);
+    }
+
+    #[tokio::test]
+    async fn user_level_is_propagated_and_returned_across_vless_ss_and_hysteria() {
+        let api = test_api(HashMap::new());
+        let uid = uuid::Uuid::new_v4();
+        let req = AlterInboundRequest {
+            tag: "vless-in".to_owned(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: AddUserOperation {
+                    user: Some(User {
+                        level: 3,
+                        email: "lvl@test".to_owned(),
+                        account: Some(TypedMessage {
+                            r#type: "xray.proxy.vless.Account".into(),
+                            value: Account {
+                                id: uid.to_string(),
+                                flow: String::new(),
+                                encryption: "none".into(),
+                                reverse: None,
+                            }
+                            .encode_to_vec(),
+                        }),
+                    }),
+                }
+                .encode_to_vec(),
+            }),
+        };
+        api.alter_inbound(Request::new(req.clone())).await.unwrap();
+        // Idempotent retry with same level succeeds.
+        api.alter_inbound(Request::new(req)).await.unwrap();
+        // Retrying same UUID/email with a different level is rejected as AlreadyExists.
+        let diff_level = AlterInboundRequest {
+            tag: "vless-in".to_owned(),
+            operation: Some(TypedMessage {
+                r#type: "xray.app.proxyman.command.AddUserOperation".into(),
+                value: AddUserOperation {
+                    user: Some(User {
+                        level: 4,
+                        email: "lvl@test".to_owned(),
+                        account: Some(TypedMessage {
+                            r#type: "xray.proxy.vless.Account".into(),
+                            value: Account {
+                                id: uid.to_string(),
+                                flow: String::new(),
+                                encryption: "none".into(),
+                                reverse: None,
+                            }
+                            .encode_to_vec(),
+                        }),
+                    }),
+                }
+                .encode_to_vec(),
+            }),
+        };
+        assert_eq!(
+            api.alter_inbound(Request::new(diff_level))
+                .await
+                .unwrap_err()
+                .code(),
+            tonic::Code::AlreadyExists
+        );
+
+        let listed = api
+            .get_inbound_users(Request::new(GetInboundUserRequest {
+                tag: "vless-in".into(),
+                email: "lvl@test".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(listed.users.len(), 1);
+        assert_eq!(listed.users[0].level, 3);
+    }
+
+    #[tokio::test]
+    async fn remove_outbound_clears_matching_balancer_override() {
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "DIRECT", "protocol": "freedom"},
+            {"tag": "PROXY_A", "protocol": "blackhole"},
+            {"tag": "PROXY_B", "protocol": "blackhole"}
+        ]))
+        .unwrap();
+        let routing_cfg: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "balancers": [{
+                "tag": "bal-clean",
+                "selector": ["PROXY_"]
+            }],
+            "rules": [{
+                "type": "field",
+                "domain": ["full:bal.test"],
+                "balancerTag": "bal-clean"
+            }]
+        }))
+        .unwrap();
+        let router = Router::new(routing_cfg, outbounds, None, None).unwrap();
+        let state = Arc::new(State {
+            inbounds: RwLock::new(HashMap::new()),
+            ss2022: RwLock::new(HashMap::new()),
+            shadowsocks: RwLock::new(HashMap::new()),
+            hysteria: RwLock::new(HashMap::new()),
+            configured_inbounds: RwLock::new(HashMap::new()),
+            dynamic_inbounds: RwLock::new(HashMap::new()),
+            removed_inbounds: RwLock::new(HashSet::new()),
+            removed_users: RwLock::new(HashMap::new()),
+            mutations: tokio::sync::Mutex::new(()),
+            stats: Arc::new(Traffic::default()),
+            started: Instant::now(),
+        });
+        let api = Api {
+            state,
+            backend: Arc::new(Backend::Native(router)),
+            reloader: None,
+            host_tun: None,
+        };
+
+        api.override_balancer_target(Request::new(routing::OverrideBalancerTargetRequest {
+            balancer_tag: "bal-clean".into(),
+            target: "PROXY_A".into(),
+        }))
+        .await
+        .unwrap();
+        let info = api
+            .get_balancer_info(Request::new(routing::GetBalancerInfoRequest {
+                tag: "bal-clean".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .balancer
+            .unwrap();
+        assert_eq!(info.r#override.unwrap().target, "PROXY_A");
+
+        api.remove_outbound(Request::new(RemoveOutboundRequest {
+            tag: "PROXY_A".into(),
+        }))
+        .await
+        .unwrap();
+
+        let info_after = api
+            .get_balancer_info(Request::new(routing::GetBalancerInfoRequest {
+                tag: "bal-clean".into(),
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .balancer
+            .unwrap();
+        assert_eq!(
+            info_after.r#override.unwrap().target,
+            "",
+            "removing the overridden outbound must clear the balancer override"
+        );
+    }
+
+    #[test]
+    fn pb_vless_inbound_maps_reverse_and_rejects_unsupported_encryption() {
+        let uid = uuid::Uuid::new_v4();
+        let with_reverse = PbVlessInbound {
+            users: vec![PbUser {
+                level: 1,
+                email: "rev@test".into(),
+                account: Some(TypedMessage {
+                    r#type: "xray.proxy.vless.Account".into(),
+                    value: PbVlessAccount {
+                        id: uid.to_string(),
+                        flow: String::new(),
+                        encryption: "none".into(),
+                        reverse: Some(PbVlessReverse {
+                            tag: "portal-1".into(),
+                            sniffing: Vec::new(),
+                        }),
+                    }
+                    .encode_to_vec(),
+                }),
+            }],
+            fallbacks: Vec::new(),
+            decryption: "none".into(),
+        };
+        let built = pb_vless_inbound(&with_reverse).unwrap();
+        assert_eq!(
+            built["settings"]["clients"][0]["reverse"]["tag"],
+            "portal-1"
+        );
+        assert_eq!(built["settings"]["clients"][0]["level"], 1);
+
+        let bad_enc = PbVlessInbound {
+            users: vec![PbUser {
+                level: 0,
+                email: "enc@test".into(),
+                account: Some(TypedMessage {
+                    r#type: "xray.proxy.vless.Account".into(),
+                    value: PbVlessAccount {
+                        id: uid.to_string(),
+                        flow: String::new(),
+                        encryption: "mlkem768x25519plus".into(),
+                        reverse: None,
+                    }
+                    .encode_to_vec(),
+                }),
+            }],
+            fallbacks: Vec::new(),
+            decryption: "none".into(),
+        };
+        assert_eq!(
+            pb_vless_inbound(&bad_enc).unwrap_err().code(),
+            tonic::Code::Unimplemented
+        );
+    }
+
+    #[test]
+    fn parse_dynamic_outbound_overrides_json_tag_and_rejects_unhandled_protobuf_settings() {
+        let from_json = parse_dynamic_outbound(OutboundHandlerConfig {
+            tag: "authoritative-tag".into(),
+            sender_settings: None,
+            proxy_settings: Some(TypedMessage {
+                r#type: "json".into(),
+                value: serde_json::to_vec(&serde_json::json!({
+                    "tag": "stale-tag",
+                    "protocol": "freedom"
+                }))
+                .unwrap(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        })
+        .unwrap();
+        assert_eq!(from_json.tag, "authoritative-tag");
+
+        let from_null_tag = parse_dynamic_outbound(OutboundHandlerConfig {
+            tag: "authoritative-null".into(),
+            sender_settings: None,
+            proxy_settings: Some(TypedMessage {
+                r#type: "json".into(),
+                value: serde_json::to_vec(&serde_json::json!({
+                    "tag": serde_json::Value::Null,
+                    "protocol": "blackhole"
+                }))
+                .unwrap(),
+            }),
+            expire: 0,
+            comment: String::new(),
+        })
+        .unwrap();
+        assert_eq!(from_null_tag.tag, "authoritative-null");
+
+        // Non-empty protobuf freedom settings must fail with UNIMPLEMENTED, not silently become {}.
+        let err = parse_dynamic_outbound(OutboundHandlerConfig {
+            tag: "pb-freedom".into(),
+            sender_settings: None,
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.freedom.Config".into(),
+                value: vec![0x08, 0x01],
+            }),
+            expire: 0,
+            comment: String::new(),
+        })
+        .err()
+        .unwrap();
+        assert_eq!(err.code(), tonic::Code::Unimplemented);
+
+        // Protobuf blackhole with HTTPResponse decodes cleanly.
+        let http_resp = TypedMessage {
+            r#type: "xray.proxy.blackhole.HTTPResponse".into(),
+            value: Vec::new(),
+        };
+        let bh_val = field(1, &http_resp.encode_to_vec());
+        let bh = parse_dynamic_outbound(OutboundHandlerConfig {
+            tag: "pb-bh-http".into(),
+            sender_settings: None,
+            proxy_settings: Some(TypedMessage {
+                r#type: "xray.proxy.blackhole.Config".into(),
+                value: bh_val,
+            }),
+            expire: 0,
+            comment: String::new(),
+        })
+        .unwrap();
+        assert_eq!(bh.settings["response"]["type"], "http");
+    }
+
+    #[test]
+    fn pb_domain_decodes_out_of_order_legacy_and_custom_domains() {
+        // Legacy Domain with field 2 ("full.test") encoded BEFORE field 1 (type = 3 = Full).
+        let out_of_order_legacy = [field(2, b"full.test"), vec![0x08, 3]].concat();
+        assert_eq!(pb_domain(&out_of_order_legacy).unwrap(), "full:full.test");
+
+        // Current DomainRule.custom wrapping an out-of-order Domain.
+        let wrapped = field(2, &out_of_order_legacy);
+        assert_eq!(pb_domain(&wrapped).unwrap(), "full:full.test");
+
+        // Legacy keyword Domain (only field 2, default type = 0 omitted).
+        let legacy_keyword = field(2, b"ads");
+        assert_eq!(pb_domain(&legacy_keyword).unwrap(), "keyword:ads");
+    }
+
+    #[tokio::test]
+    async fn remove_listener_without_reloader_returns_not_found_on_repeat() {
+        let api = test_api(HashMap::new());
+        api.remove_listener("vless-in".into()).await.unwrap();
+        let err = api.remove_listener("vless-in".into()).await.unwrap_err();
+        assert_eq!(err.code(), tonic::Code::NotFound);
+    }
+
+    #[test]
+    fn event_to_proto_honors_vless_route_field_selector() {
+        let event = RoutingEvent {
+            inbound_tag: "vless-in".into(),
+            vless_route: 42,
+            ..Default::default()
+        };
+        let selected = event_to_proto(&event, &["vless_route".to_owned()]);
+        assert_eq!(selected.vless_route, 42);
+        assert!(selected.inbound_tag.is_empty());
+
+        let omitted = event_to_proto(&event, &["inbound".to_owned()]);
+        assert_eq!(omitted.vless_route, 0);
+        assert_eq!(omitted.inbound_tag, "vless-in");
+    }
+
+    #[test]
+    fn descriptor_index_indexes_service_methods_and_nested_symbols() {
+        let idx = descriptor_index();
+        assert!(
+            idx.by_symbol
+                .contains_key("xray.app.proxyman.command.HandlerService.AddInbound"),
+            "RPC method symbol must be indexed for gRPC Server Reflection"
+        );
+        assert!(
+            idx.by_symbol
+                .contains_key("xray.app.router.command.RoutingService.TestRoute"),
+            "RoutingService RPC method symbol must be indexed"
+        );
+        assert!(
+            idx.by_symbol
+                .contains_key("xray.app.stats.command.StatsService.GetStats"),
+            "StatsService RPC method symbol must be indexed"
+        );
+        assert!(
+            idx.by_symbol
+                .contains_key("xray.app.proxyman.command.AddInboundRequest"),
+            "top-level message symbol must remain indexed"
+        );
     }
 }

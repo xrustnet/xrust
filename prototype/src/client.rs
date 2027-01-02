@@ -34,6 +34,7 @@ pub struct Inbound {
     accounts: Vec<Account>,
     udp: bool,
     udp_ip: Option<IpAddr>,
+    user_level: u32,
     pub(crate) socket_options: crate::config::SocketOptions,
     pub(crate) sniffing: Sniffing,
 }
@@ -95,7 +96,6 @@ impl Inbound {
             other => bail!("unsupported local inbound {other}"),
         };
         let settings = profile.settings.unwrap_or_default();
-        let _ = settings.user_level;
         // Xray: when `accounts` is set it takes precedence over `users`.
         let configured = settings.accounts.unwrap_or(settings.users);
         let accounts = match (protocol, settings.auth.as_str()) {
@@ -132,7 +132,6 @@ impl Inbound {
             .map(|port| SocketAddr::new(listen, *port))
             .collect();
         let socket_options = profile.stream_settings.sockopt;
-        socket_options.warn_unimplemented_inbound("local socks/http inbound");
         Ok(Self {
             tag: profile.tag,
             // Xray's default is every address; a client proxy without a password
@@ -145,6 +144,7 @@ impl Inbound {
                 .ip
                 .as_deref()
                 .and_then(|s| s.trim().parse::<IpAddr>().ok()),
+            user_level: settings.user_level,
             socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
@@ -277,15 +277,21 @@ async fn session(
         peer,
         listener,
     };
+    let user_level = inbound.user_level;
     match request {
         Request::Associate => {
-            let bind_ip = inbound.udp_ip.unwrap_or_else(|| listener.ip());
+            let (bind_ip, advertise_ip) =
+                udp_associate_addrs(local_listener.ip(), listener.ip(), inbound.udp_ip);
             let relay = crate::address::bind_inbound_udp(
                 SocketAddr::new(bind_ip, 0),
                 &inbound.socket_options,
             )?;
+            let bound_port = relay.local_addr()?.port();
             let mut reply = vec![5, 0, 0];
-            put_socks_target(&mut reply, &Target::socket(relay.local_addr()?))?;
+            put_socks_target(
+                &mut reply,
+                &Target::socket(SocketAddr::new(advertise_ip, bound_port)),
+            )?;
             stream.write_all(&reply).await?;
             stream.flush().await?;
             let ctx = ContextInfo {
@@ -294,7 +300,12 @@ async fn session(
                 sniffing: &inbound.sniffing,
                 flow,
             };
-            associate(stream, relay, peer.ip(), assoc_port, &ctx).await
+            udp::USER_LEVEL
+                .scope(
+                    user_level,
+                    associate(stream, relay, peer.ip(), assoc_port, &ctx),
+                )
+                .await
         }
         Request::Connect {
             target,
@@ -303,38 +314,77 @@ async fn session(
             // Bytes the application sent behind its request must not be lost.
             pending.extend_from_slice(stream.buffer());
             let socket = stream.into_inner();
-            if inbound.sniffing.enabled {
-                crate::relay_sniffed_tcp_with_pending(
-                    socket,
-                    backend,
-                    &target,
-                    &inbound.sniffing,
-                    flow,
-                    traffic,
-                    None,
-                    None,
-                    None,
-                    pending,
-                )
+            udp::USER_LEVEL
+                .scope(user_level, async {
+                    if inbound.sniffing.enabled {
+                        crate::relay_sniffed_tcp_level(
+                            crate::box_tunnel(socket),
+                            backend,
+                            &target,
+                            &inbound.sniffing,
+                            flow,
+                            traffic,
+                            None,
+                            None,
+                            None,
+                            user_level,
+                            crate::ReplyHeader::Empty,
+                            pending,
+                        )
+                        .await
+                    } else {
+                        let origin = crate::open_metered_tcp_level(
+                            backend,
+                            &target,
+                            &inbound.sniffing,
+                            flow,
+                            traffic,
+                            &Detected::default(),
+                            user_level,
+                        )
+                        .await?;
+                        if pending.is_empty() {
+                            crate::relay_plain_tcp(socket, origin).await
+                        } else {
+                            crate::relay_plain_tcp(Prefixed::new(pending, socket), origin).await
+                        }
+                    }
+                })
                 .await
-            } else {
-                let origin = crate::open_metered_tcp(
-                    backend,
-                    &target,
-                    &inbound.sniffing,
-                    flow,
-                    traffic,
-                    &Detected::default(),
-                )
-                .await?;
-                if pending.is_empty() {
-                    crate::relay_plain_tcp(socket, origin).await
-                } else {
-                    crate::relay_plain_tcp(Prefixed::new(pending, socket), origin).await
-                }
-            }
         }
     }
+}
+
+/// Computes `(bind_ip, advertise_ip)` for a SOCKS5 UDP ASSOCIATE relay socket.
+///
+/// - `advertise_ip` (sent in `BND.ADDR`) uses configured `udp_ip` only when it
+///   is non-unspecified; otherwise it falls back to `listener_ip`.
+/// - `bind_ip` uses `local_listener_ip` when it matches `advertise_ip` (or when
+///   `udp_ip` is unset/unspecified and the IP family matches), and falls back to
+///   the unspecified address of `advertise_ip`'s family when `udp_ip` is an
+///   external/NAT IP or another interface so `bind()` never fails with
+///   `EADDRNOTAVAIL`.
+fn udp_associate_addrs(
+    local_listener_ip: IpAddr,
+    listener_ip: IpAddr,
+    udp_ip: Option<IpAddr>,
+) -> (IpAddr, IpAddr) {
+    let explicit_ip = udp_ip.filter(|ip| !ip.is_unspecified());
+    let advertise_ip = explicit_ip.unwrap_or(listener_ip);
+    let unspecified_for = |ip: IpAddr| match ip {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+    let bind_ip = match explicit_ip {
+        Some(ip) if ip != local_listener_ip => unspecified_for(advertise_ip),
+        _ if local_listener_ip.is_ipv4() == advertise_ip.is_ipv4()
+            && !local_listener_ip.is_unspecified() =>
+        {
+            local_listener_ip
+        }
+        _ => unspecified_for(advertise_ip),
+    };
+    (bind_ip, advertise_ip)
 }
 
 /// Reads the proxy request and answers it, except for UDP ASSOCIATE.
@@ -454,10 +504,10 @@ where
         stream.flush().await?;
         bail!("unsupported SOCKS command {command}");
     }
-    let target = read_socks_target(stream).await;
+    let target = read_socks_target(stream).await?;
     match command {
         1 => {
-            let target = target?;
+            ensure!(target.port != 0, "invalid SOCKS destination port");
             // The bound address is not known yet and no client needs it.
             stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
             stream.flush().await?;
@@ -475,7 +525,7 @@ where
         3 if inbound.udp => Ok(Handshake {
             request: Request::Associate,
             user: authed_user,
-            assoc_port: target.ok().map(|t| t.port).filter(|p| *p != 0),
+            assoc_port: (target.port != 0).then_some(target.port),
         }),
         _ => {
             stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -569,7 +619,7 @@ where
         bail!("HTTP proxy request without credentials");
     };
     if method.eq_ignore_ascii_case("CONNECT") {
-        let target = authority(uri, None)?;
+        let (target, _) = authority(uri, None)?;
         stream
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
@@ -592,7 +642,7 @@ where
         Some(index) => rest.split_at(index),
         None => (rest, "/"),
     };
-    let target = authority(host, Some(80))?;
+    let (target, host_header) = authority(host, Some(80))?;
     let slash = if path.starts_with('?') { "/" } else { "" };
     let mut head = format!("{method} {slash}{path} {version}\r\n").into_bytes();
     // Hop-by-hop headers (RFC 9110 7.6.1) plus every token named by `Connection:`.
@@ -642,7 +692,7 @@ where
             host_sent = true;
             // The origin is the one named in the URL, not whatever the client claims.
             head.extend_from_slice(b"Host: ");
-            head.extend_from_slice(host.as_bytes());
+            head.extend_from_slice(host_header.as_bytes());
             head.extend_from_slice(b"\r\n");
         } else if !STATIC_HOP_HEADERS
             .iter()
@@ -655,7 +705,7 @@ where
     }
     if !host_sent {
         head.extend_from_slice(b"Host: ");
-        head.extend_from_slice(host.as_bytes());
+        head.extend_from_slice(host_header.as_bytes());
         head.extend_from_slice(b"\r\n");
     }
     // One request per connection: the next one may name another server.
@@ -750,12 +800,20 @@ fn authorized(line: &[u8], inbound: &Inbound) -> Option<String> {
     inbound.authenticate(user, pass)
 }
 
-fn authority(text: &str, default_port: Option<u16>) -> Result<Target> {
+fn authority(text: &str, default_port: Option<u16>) -> Result<(Target, String)> {
     let authority: http::uri::Authority = text.parse().context("invalid destination")?;
+    ensure!(
+        !authority.as_str().contains('@'),
+        "userinfo is not permitted in HTTP proxy target"
+    );
     let port = authority
         .port_u16()
         .or(default_port)
         .context("destination port is missing")?;
+    let host_header = match authority.port_u16() {
+        Some(port) => format!("{}:{port}", authority.host()),
+        None => authority.host().to_owned(),
+    };
     let host = authority
         .host()
         .trim_start_matches('[')
@@ -765,7 +823,7 @@ fn authority(text: &str, default_port: Option<u16>) -> Result<Target> {
         Err(_) => Host::Name(validate_domain(host)?.to_ascii_lowercase()),
     };
     ensure!(port != 0, "invalid destination port");
-    Ok(Target { host, port })
+    Ok((Target { host, port }, host_header))
 }
 
 /// Whether a datagram from `from` may use the association: same IP as the TCP
@@ -784,6 +842,18 @@ fn udp_source_allowed(
         Some(source) => from == canonical_address(source),
         None => announced_port.is_none_or(|port| from.port() == port),
     }
+}
+
+async fn parse_socks_udp_datagram(raw: &[u8]) -> Option<(Target, &[u8])> {
+    if raw.len() < 4 || raw[..3] != [0, 0, 0] {
+        return None;
+    }
+    let mut body = &raw[3..];
+    let target = read_socks_target(&mut body).await.ok()?;
+    if target.port == 0 || body.is_empty() {
+        return None;
+    }
+    Some((target, body))
 }
 
 /// Relays SOCKS UDP datagrams for as long as the control connection stays open.
@@ -806,19 +876,12 @@ async fn associate(
                     let (size, from) = received?;
                     // Only the application that opened the association may use it, and
                     // only from one source port: the announced one, else the first seen.
-                    if !udp_source_allowed(canonical_address(from), client, announced_port, source)
-                        || size < 4
-                        || data[..3] != [0, 0, 0]
-                    {
+                    if !udp_source_allowed(canonical_address(from), client, announced_port, source) {
                         continue;
                     }
-                    let mut body = &data[3..size];
-                    let Ok(target) = read_socks_target(&mut body).await else {
+                    let Some((target, body)) = parse_socks_udp_datagram(&data[..size]).await else {
                         continue;
                     };
-                    if body.is_empty() {
-                        continue;
-                    }
                     if source.is_none() {
                         source = Some(from);
                     }
@@ -1448,8 +1511,94 @@ mod tests {
         let valid = inbound(serde_json::json!({
             "protocol": "socks",
             "port": 1080,
-            "settings": {"auth": "noauth", "udp": true, "ip": "127.0.0.1"}
+            "settings": {"auth": "noauth", "udp": true, "ip": "127.0.0.1", "userLevel": 4}
         }));
         assert_eq!(valid.udp_ip, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert_eq!(valid.user_level, 4);
+    }
+
+    #[test]
+    fn udp_associate_addrs_handles_unspecified_and_external_nat_ip() {
+        let local_v4: IpAddr = "10.0.0.2".parse().unwrap();
+        let nat_v4: IpAddr = "203.0.113.5".parse().unwrap();
+        let unspec_v4: IpAddr = "0.0.0.0".parse().unwrap();
+        let local_v6: IpAddr = "::1".parse().unwrap();
+        let nat_v6: IpAddr = "2001:db8::5".parse().unwrap();
+        let unspec_v6: IpAddr = "::".parse().unwrap();
+
+        // Default (None): bind and advertise listener IP.
+        assert_eq!(
+            udp_associate_addrs(local_v4, local_v4, None),
+            (local_v4, local_v4)
+        );
+        // Unspecified settings.ip: never advertise 0.0.0.0/::, use listener IP.
+        assert_eq!(
+            udp_associate_addrs(local_v4, local_v4, Some(unspec_v4)),
+            (local_v4, local_v4)
+        );
+        assert_eq!(
+            udp_associate_addrs(local_v6, local_v6, Some(unspec_v6)),
+            (local_v6, local_v6)
+        );
+        // External/NAT IP: bind to unspecified matching family, advertise NAT IP.
+        assert_eq!(
+            udp_associate_addrs(local_v4, local_v4, Some(nat_v4)),
+            (unspec_v4, nat_v4)
+        );
+        assert_eq!(
+            udp_associate_addrs(local_v6, local_v6, Some(nat_v6)),
+            (unspec_v6, nat_v6)
+        );
+        // Same concrete IP as local listener: keep binding tightly to that IP.
+        assert_eq!(
+            udp_associate_addrs(local_v4, local_v4, Some(local_v4)),
+            (local_v4, local_v4)
+        );
+    }
+
+    #[tokio::test]
+    async fn socks5_rejects_port_zero_and_malformed_udp_associate() {
+        let socks = inbound(serde_json::json!({
+            "protocol": "socks",
+            "port": 1,
+            "settings": {"udp": true}
+        }));
+
+        // CONNECT with port == 0 must be rejected.
+        let connect_port_zero = b"\x05\x01\x00\x05\x01\x00\x01\x01\x02\x03\x04\x00\x00";
+        assert!(run(&socks, connect_port_zero).await.0.is_err());
+
+        // UDP ASSOCIATE with truncated / malformed target (EOF or bad ATYP) must fail
+        // rather than returning Request::Associate.
+        let assoc_eof = b"\x05\x01\x00\x05\x03\x00";
+        assert!(run(&socks, assoc_eof).await.0.is_err());
+        let assoc_bad_atyp = b"\x05\x01\x00\x05\x03\x00\x09\x00\x00\x00\x00\x00\x00";
+        assert!(run(&socks, assoc_bad_atyp).await.0.is_err());
+
+        // Valid UDP ASSOCIATE with 0.0.0.0:0 still succeeds.
+        let assoc_ok = b"\x05\x01\x00\x05\x03\x00\x01\x00\x00\x00\x00\x00\x00";
+        assert_eq!(run(&socks, assoc_ok).await.0.unwrap(), Request::Associate);
+
+        // UDP datagram with destination port == 0 must be dropped.
+        let dgram_port_zero = b"\x00\x00\x00\x01\x01\x02\x03\x04\x00\x00hello";
+        assert!(parse_socks_udp_datagram(dgram_port_zero).await.is_none());
+
+        // Valid UDP datagram with non-zero port succeeds.
+        let dgram_ok = b"\x00\x00\x00\x01\x01\x02\x03\x04\x00\x35hello";
+        let (target, payload) = parse_socks_udp_datagram(dgram_ok).await.unwrap();
+        assert_eq!(target, Target::socket("1.2.3.4:53".parse().unwrap()));
+        assert_eq!(payload, b"hello");
+    }
+
+    #[tokio::test]
+    async fn plain_http_rejects_userinfo_in_proxy_uri() {
+        let proxy = inbound(serde_json::json!({"protocol": "http", "port": 1}));
+        let plain_userinfo =
+            b"GET http://user:secret@example.com/path HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        assert!(run(&proxy, plain_userinfo).await.0.is_err());
+
+        let connect_userinfo =
+            b"CONNECT user:secret@example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n";
+        assert!(run(&proxy, connect_userinfo).await.0.is_err());
     }
 }

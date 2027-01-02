@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -37,6 +37,9 @@ pub const SRS_MAGIC: [u8; 3] = *b"SRS";
 
 /// Maximum decompressed `.srs` payload size (64 MiB) to guard against zip bombs.
 const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum logical-rule nesting depth in binary `.srs` and JSON source rule-sets.
+const MAX_RULE_DEPTH: usize = 64;
 
 /// Default remote rule-set refresh interval (24 hours).
 const DEFAULT_UPDATE_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -74,7 +77,6 @@ const ITEM_PROCESS_PATH_REGEX: u8 = 17;
 const ITEM_NETWORK_TYPE: u8 = 18;
 const ITEM_NETWORK_IS_EXPENSIVE: u8 = 19;
 const ITEM_NETWORK_IS_CONSTRAINED: u8 = 20;
-const ITEM_PROTOCOL: u8 = 21;
 const ITEM_FINAL: u8 = 0xFF;
 
 // ============================================================================
@@ -166,6 +168,8 @@ pub struct SrsQuery<'a> {
 pub struct RuleSet {
     version: u8,
     rules: Box<[HeadlessRule]>,
+    has_dst_ip_cond: bool,
+    has_process_cond: bool,
 }
 
 impl RuleSet {
@@ -185,11 +189,15 @@ impl RuleSet {
             usize::try_from(reader.read_uvarint()?).context("SRS rule count overflow")?;
         let mut rules = Vec::with_capacity(rule_count.min(4096));
         for _ in 0..rule_count {
-            rules.push(parse_headless_rule(&mut reader, version)?);
+            rules.push(parse_headless_rule(&mut reader, version, 0)?);
         }
+        let has_dst_ip_cond = rules.iter().any(HeadlessRule::has_dst_ip_cond);
+        let has_process_cond = rules.iter().any(HeadlessRule::has_process_cond);
         Ok(Self {
             version,
             rules: rules.into_boxed_slice(),
+            has_dst_ip_cond,
+            has_process_cond,
         })
     }
 
@@ -202,13 +210,49 @@ impl RuleSet {
             matches!(version, 1..=3),
             "unsupported source rule-set version: {version}"
         );
-        let mut rules = Vec::with_capacity(doc.rules.len());
+        let mut coalesced_ip: Option<SourceRule> = None;
+        let mut coalesced_domain: Option<SourceRule> = None;
+        let mut other_rules: Vec<SourceRule> = Vec::new();
         for raw in doc.rules {
-            rules.push(compile_source_rule(raw)?);
+            if is_pure_dst_ip_source_rule(&raw) {
+                match &mut coalesced_ip {
+                    Some(acc) => acc.ip_cidr.0.extend(raw.ip_cidr.0),
+                    None => coalesced_ip = Some(raw),
+                }
+            } else if is_pure_domain_source_rule(&raw) {
+                match &mut coalesced_domain {
+                    Some(acc) => {
+                        acc.domain.0.extend(raw.domain.0);
+                        acc.domain_suffix.0.extend(raw.domain_suffix.0);
+                        acc.domain_keyword.0.extend(raw.domain_keyword.0);
+                        acc.domain_regex.0.extend(raw.domain_regex.0);
+                    }
+                    None => coalesced_domain = Some(raw),
+                }
+            } else {
+                other_rules.push(raw);
+            }
         }
+        let total = usize::from(coalesced_domain.is_some())
+            + usize::from(coalesced_ip.is_some())
+            + other_rules.len();
+        let mut rules = Vec::with_capacity(total);
+        if let Some(raw) = coalesced_domain {
+            rules.push(compile_source_rule(raw, 0)?);
+        }
+        if let Some(raw) = coalesced_ip {
+            rules.push(compile_source_rule(raw, 0)?);
+        }
+        for raw in other_rules {
+            rules.push(compile_source_rule(raw, 0)?);
+        }
+        let has_dst_ip_cond = rules.iter().any(HeadlessRule::has_dst_ip_cond);
+        let has_process_cond = rules.iter().any(HeadlessRule::has_process_cond);
         Ok(Self {
             version,
             rules: rules.into_boxed_slice(),
+            has_dst_ip_cond,
+            has_process_cond,
         })
     }
 
@@ -254,10 +298,42 @@ impl RuleSet {
         self.rules.is_empty()
     }
 
+    /// Returns `true` if any rule in this rule-set checks destination `ip_cidr`.
+    #[inline]
+    pub fn has_dst_ip_cond(&self) -> bool {
+        self.has_dst_ip_cond
+    }
+
+    /// Returns `true` if any rule in this rule-set checks `process_name` or `package_name`.
+    #[inline]
+    pub fn has_process_cond(&self) -> bool {
+        self.has_process_cond
+    }
+
     /// Returns `true` if any top-level headless rule matches `query`.
     #[inline]
     pub fn matches(&self, query: &SrsQuery<'_>) -> bool {
         self.rules.iter().any(|rule| rule.matches(query))
+    }
+
+    /// Evaluates `query` against `ips`, evaluating IP-independent rule-sets only once.
+    /// Returns `false` when `ips` is empty to match `ips.iter().any(...)` semantics.
+    #[inline]
+    pub fn matches_any_ip(&self, query: &SrsQuery<'_>, ips: &[IpAddr]) -> bool {
+        if ips.is_empty() {
+            return false;
+        }
+        if !self.has_dst_ip_cond {
+            return self.matches(query);
+        }
+        let mut q = *query;
+        for &ip in ips {
+            q.dst_ip = Some(ip);
+            if self.matches(&q) {
+                return true;
+            }
+        }
+        false
     }
 
     /// Convenience matcher for domain-only checks.
@@ -301,6 +377,40 @@ impl HeadlessRule {
             Self::Logical(rule) => rule.matches(query),
         }
     }
+
+    fn has_dst_ip_cond(&self) -> bool {
+        match self {
+            Self::Default(rule) => !rule.has_unsupported_cond && rule.has_ip_cond,
+            Self::Logical(rule) => {
+                !rule.has_unsupported_cond
+                    && !rule.rules.is_empty()
+                    && !(rule.invert && rule.has_unsupported_child)
+                    && rule.rules.iter().any(HeadlessRule::has_dst_ip_cond)
+            }
+        }
+    }
+
+    fn has_process_cond(&self) -> bool {
+        match self {
+            Self::Default(rule) => {
+                !rule.has_unsupported_cond
+                    && (rule.has_process_name_cond || rule.has_package_name_cond)
+            }
+            Self::Logical(rule) => {
+                !rule.has_unsupported_cond
+                    && !rule.rules.is_empty()
+                    && !(rule.invert && rule.has_unsupported_child)
+                    && rule.rules.iter().any(HeadlessRule::has_process_cond)
+            }
+        }
+    }
+
+    fn has_unsupported_cond(&self) -> bool {
+        match self {
+            Self::Default(rule) => rule.has_unsupported_cond,
+            Self::Logical(rule) => rule.has_unsupported_cond || rule.has_unsupported_child,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -313,10 +423,18 @@ struct LogicalRule {
     mode: LogicalMode,
     rules: Box<[HeadlessRule]>,
     invert: bool,
+    has_unsupported_cond: bool,
+    has_unsupported_child: bool,
 }
 
 impl LogicalRule {
     fn matches(&self, query: &SrsQuery<'_>) -> bool {
+        if self.has_unsupported_cond || self.rules.is_empty() {
+            return false;
+        }
+        if self.invert && self.has_unsupported_child {
+            return false;
+        }
         let matched = match self.mode {
             LogicalMode::And => self.rules.iter().all(|r| r.matches(query)),
             LogicalMode::Or => self.rules.iter().any(|r| r.matches(query)),
@@ -346,6 +464,79 @@ fn compile_networks(raw: impl IntoIterator<Item = String>) -> (u8, Box<[Box<str>
 }
 
 #[derive(Default)]
+enum SrsPortMatcher {
+    #[default]
+    Empty,
+    Single(u16),
+    Range(u16, u16),
+    Ranges(Box<[(u16, u16)]>),
+}
+
+impl SrsPortMatcher {
+    fn from_parts(singles: Vec<u16>, ranges: Vec<(u16, u16)>) -> Self {
+        if singles.is_empty() && ranges.is_empty() {
+            return Self::Empty;
+        }
+        let mut all = Vec::with_capacity(singles.len() + ranges.len());
+        for p in singles {
+            all.push((p, p));
+        }
+        for (lo, hi) in ranges {
+            if lo <= hi {
+                all.push((lo, hi));
+            }
+        }
+        if all.is_empty() {
+            return Self::Empty;
+        }
+        all.sort_unstable_by_key(|&(lo, hi)| (lo, hi));
+        let mut merged: Vec<(u16, u16)> = Vec::with_capacity(all.len());
+        for (lo, hi) in all {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1.saturating_add(1)
+            {
+                if hi > last.1 {
+                    last.1 = hi;
+                }
+            } else {
+                merged.push((lo, hi));
+            }
+        }
+        match merged.as_slice() {
+            [] => Self::Empty,
+            &[(lo, hi)] if lo == hi => Self::Single(lo),
+            &[(lo, hi)] => Self::Range(lo, hi),
+            _ => Self::Ranges(merged.into_boxed_slice()),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, port: u16) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Single(p) => port == *p,
+            Self::Range(lo, hi) => port >= *lo && port <= *hi,
+            Self::Ranges(ranges) => {
+                if ranges.len() <= 8 {
+                    for &(lo, hi) in ranges.iter() {
+                        if port < lo {
+                            return false;
+                        }
+                        if port <= hi {
+                            return true;
+                        }
+                    }
+                    false
+                } else {
+                    let idx = ranges.partition_point(|&(_, hi)| hi < port);
+                    idx < ranges.len() && port >= ranges[idx].0
+                }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
 struct DefaultRule {
     invert: bool,
     network_mask: u8,
@@ -358,10 +549,8 @@ struct DefaultRule {
     domain_regex: Option<RegexSet>,
     ip_cidr: IpRangeSet,
     source_ip_cidr: IpRangeSet,
-    ports: Box<[u16]>,
-    port_ranges: Box<[(u16, u16)]>,
-    source_ports: Box<[u16]>,
-    source_port_ranges: Box<[(u16, u16)]>,
+    ports: SrsPortMatcher,
+    source_ports: SrsPortMatcher,
     process_names: Box<[Box<str>]>,
     package_names: Box<[Box<str>]>,
     has_domain_cond: bool,
@@ -369,16 +558,44 @@ struct DefaultRule {
     has_source_ip_cond: bool,
     has_port_cond: bool,
     has_source_port_cond: bool,
+    has_network_cond: bool,
+    has_protocol_cond: bool,
+    has_process_name_cond: bool,
+    has_package_name_cond: bool,
+    has_unsupported_cond: bool,
+    has_any_cond: bool,
 }
 
 impl DefaultRule {
     fn matches(&self, query: &SrsQuery<'_>) -> bool {
+        if self.has_unsupported_cond || !self.has_any_cond {
+            return false;
+        }
         let matched = self.matches_raw(query);
         if self.invert { !matched } else { matched }
     }
 
     fn matches_raw(&self, query: &SrsQuery<'_>) -> bool {
-        if self.network_mask != 0 || !self.other_networks.is_empty() {
+        if self.has_unsupported_cond || !self.has_any_cond {
+            return false;
+        }
+        // Evaluate cheap scalar and presence guards before expensive IP/domain matchers.
+        if self.has_port_cond && !self.ports.matches(query.dst_port) {
+            return false;
+        }
+        if self.has_source_port_cond && !self.source_ports.matches(query.src_port) {
+            return false;
+        }
+        if self.has_ip_cond && query.dst_ip.is_none() {
+            return false;
+        }
+        if self.has_source_ip_cond && query.src_ip.is_none() {
+            return false;
+        }
+        if self.has_domain_cond && query.domain.is_none() {
+            return false;
+        }
+        if self.has_network_cond {
             let bit = if query.network.eq_ignore_ascii_case("tcp") {
                 NET_TCP
             } else if query.network.eq_ignore_ascii_case("udp") {
@@ -396,7 +613,7 @@ impl DefaultRule {
                 return false;
             }
         }
-        if !self.protocols.is_empty()
+        if self.has_protocol_cond
             && !self
                 .protocols
                 .iter()
@@ -404,13 +621,21 @@ impl DefaultRule {
         {
             return false;
         }
-        if self.has_port_cond && !match_port(query.dst_port, &self.ports, &self.port_ranges) {
-            return false;
+        if self.has_process_name_cond {
+            let Some(proc_name) = query.process_name else {
+                return false;
+            };
+            if !self.process_names.iter().any(|p| p.as_ref() == proc_name) {
+                return false;
+            }
         }
-        if self.has_source_port_cond
-            && !match_port(query.src_port, &self.source_ports, &self.source_port_ranges)
-        {
-            return false;
+        if self.has_package_name_cond {
+            let Some(pkg) = query.package_name else {
+                return false;
+            };
+            if !self.package_names.iter().any(|p| p.as_ref() == pkg) {
+                return false;
+            }
         }
         if self.has_ip_cond {
             let Some(ip) = query.dst_ip else {
@@ -438,22 +663,6 @@ impl DefaultRule {
                 self.matches_domain(raw_domain)
             };
             if !matched {
-                return false;
-            }
-        }
-        if !self.process_names.is_empty() {
-            let Some(proc_name) = query.process_name else {
-                return false;
-            };
-            if !self.process_names.iter().any(|p| p.as_ref() == proc_name) {
-                return false;
-            }
-        }
-        if !self.package_names.is_empty() {
-            let Some(pkg) = query.package_name else {
-                return false;
-            };
-            if !self.package_names.iter().any(|p| p.as_ref() == pkg) {
                 return false;
             }
         }
@@ -516,11 +725,27 @@ impl DefaultRule {
 }
 
 #[inline]
-fn match_port(port: u16, singles: &[u16], ranges: &[(u16, u16)]) -> bool {
-    if singles.binary_search(&port).is_ok() {
-        return true;
+fn with_normalized_domain(raw: &str, strip_leading_dot: bool, f: impl FnOnce(&str)) {
+    let trimmed = if strip_leading_dot {
+        raw.strip_prefix('.').unwrap_or(raw).trim_end_matches('.')
+    } else {
+        raw.trim_end_matches('.')
+    };
+    if !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        f(trimmed);
+        return;
     }
-    ranges.iter().any(|&(lo, hi)| port >= lo && port <= hi)
+    if trimmed.len() <= 256 {
+        let mut stack = [0u8; 256];
+        let lower = &mut stack[..trimmed.len()];
+        lower.copy_from_slice(trimmed.as_bytes());
+        lower.make_ascii_lowercase();
+        // ASCII case folding preserves UTF-8 validity.
+        f(std::str::from_utf8(lower).unwrap());
+        return;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    f(&lower);
 }
 
 // ============================================================================
@@ -529,6 +754,25 @@ fn match_port(port: u16, singles: &[u16], ranges: &[(u16, u16)]) -> bool {
 
 const SELECT_SAMPLE_SHIFT: u32 = 6;
 const SELECT_SAMPLE: u32 = 1 << SELECT_SAMPLE_SHIFT; // 64
+const BITMAP_BLOCK_WORDS: usize = 6;
+
+/// 64-byte cache-line-aligned superblock interleaving 6 bitmap words (384 bits)
+/// with their cumulative 1-bit prefix counts to halve cache misses in `select_one`.
+#[repr(C, align(64))]
+struct BitmapBlock {
+    words: [u64; BITMAP_BLOCK_WORDS],
+    base_ones: u32,
+    rel_ones: [u16; BITMAP_BLOCK_WORDS],
+}
+
+const _: () = assert!(std::mem::size_of::<BitmapBlock>() == 64);
+const _: () = assert!(std::mem::align_of::<BitmapBlock>() == 64);
+
+enum EdgeStep {
+    Wildcard,
+    Miss,
+    Child(usize),
+}
 
 /// Sing-box `common/domain.SuccinctSet` (LOUDS bitmap trie).
 ///
@@ -536,43 +780,116 @@ const SELECT_SAMPLE: u32 = 1 << SELECT_SAMPLE_SHIFT; // 64
 /// denotes a prefix wildcard (i.e. `domain_suffix` match).
 struct SuccinctDomainSet {
     leaves: Box<[u64]>,
-    label_bitmap: Box<[u64]>,
+    blocks: Box<[BitmapBlock]>,
+    bitmap_words: usize,
+    total_ones: u32,
     labels: Box<[u8]>,
-    /// Precomputed cumulative 1-bit counts per 64-bit word of `label_bitmap`.
-    ones_prefix: Box<[u32]>,
-    /// Sampled word index for every 64th 1-bit in `label_bitmap`, plus sentinel.
+    /// Sampled superblock index for every 64th 1-bit in `label_bitmap`, plus sentinel.
     select_table: Box<[u32]>,
+    /// O(1) root-node dispatch: maps first reversed byte to `(node_id, bm_idx)`,
+    /// with `node_id == 0` meaning no root edge for that byte.
+    root_children: Box<[(u32, u32); 256]>,
+    /// True when the root node has a `0x01` wildcard child (matches any non-empty domain).
+    root_wildcard: bool,
     /// True when every node's outgoing edge bytes in `labels` are strictly sorted.
     labels_sorted: bool,
+    /// True when `labels_sorted`, `total_ones > 0`, and `labels` is untruncated up to
+    /// the last `1`-bit in `label_bitmap`, allowing per-byte bounds checks to be hoisted.
+    labels_fast_valid: bool,
 }
 
 impl SuccinctDomainSet {
     fn new(leaves: Vec<u64>, label_bitmap: Vec<u64>, labels: Vec<u8>) -> Self {
-        let mut ones_prefix = Vec::with_capacity(label_bitmap.len() + 1);
-        let mut select_table = Vec::with_capacity(label_bitmap.len() / 2 + 2);
+        let bitmap_words = label_bitmap.len();
+        let block_count = bitmap_words.div_ceil(BITMAP_BLOCK_WORDS);
+        let mut blocks = Vec::with_capacity(block_count);
+        let mut select_table = Vec::with_capacity(bitmap_words / 2 + 2);
         let mut acc = 0u32;
-        ones_prefix.push(0);
-        for (w, &word) in label_bitmap.iter().enumerate() {
-            acc = acc.saturating_add(word.count_ones());
-            ones_prefix.push(acc);
-            while (select_table.len() as u32).saturating_mul(SELECT_SAMPLE) < acc {
-                select_table.push(w as u32);
+        for (blk_idx, chunk) in label_bitmap.chunks(BITMAP_BLOCK_WORDS).enumerate() {
+            let base_ones = acc;
+            let mut words = [0u64; BITMAP_BLOCK_WORDS];
+            let mut rel_ones = [0u16; BITMAP_BLOCK_WORDS];
+            let mut rel_acc = 0u16;
+            for (lane, &word) in chunk.iter().enumerate() {
+                words[lane] = word;
+                let ones = word.count_ones();
+                acc = acc.saturating_add(ones);
+                rel_acc += ones as u16;
+                rel_ones[lane] = rel_acc;
+                while (select_table.len() as u32).saturating_mul(SELECT_SAMPLE) < acc {
+                    select_table.push(blk_idx as u32);
+                }
             }
+            for slot in &mut rel_ones[chunk.len()..] {
+                *slot = rel_acc;
+            }
+            blocks.push(BitmapBlock {
+                words,
+                base_ones,
+                rel_ones,
+            });
         }
-        select_table.push(label_bitmap.len() as u32);
+        select_table.push(blocks.len() as u32);
+        let total_ones = acc;
 
         // Verify once at load time whether every node's sibling edges are sorted
         // ascending (always true for sing-box encoders, guarded for synthetic inputs).
         let labels_sorted = Self::check_sorted(&label_bitmap, &labels);
 
-        Self {
+        let mut set = Self {
             leaves: leaves.into_boxed_slice(),
-            label_bitmap: label_bitmap.into_boxed_slice(),
+            blocks: blocks.into_boxed_slice(),
+            bitmap_words,
+            total_ones,
             labels: labels.into_boxed_slice(),
-            ones_prefix: ones_prefix.into_boxed_slice(),
             select_table: select_table.into_boxed_slice(),
+            root_children: Box::new([(0, 0); 256]),
+            root_wildcard: false,
             labels_sorted,
+            labels_fast_valid: false,
+        };
+
+        if set.labels_sorted
+            && set.total_ones > 0
+            && let Some(last_one_pos) = set.select_one_swar(set.total_ones as usize - 1)
+            && (last_one_pos + 1).checked_sub(set.total_ones as usize) == Some(set.labels.len())
+        {
+            set.labels_fast_valid = true;
         }
+
+        if set.bitmap_words > 0 && !set.labels.is_empty() {
+            let run = set.zero_run_len(0);
+            if run > 0 {
+                let truncated = run > set.labels.len();
+                let label_end = run.min(set.labels.len());
+                let root_edges = &set.labels[..label_end];
+                let has_wildcard = if set.labels_sorted {
+                    root_edges.first() == Some(&0x01)
+                } else {
+                    root_edges.contains(&0x01)
+                };
+                if has_wildcard {
+                    set.root_wildcard = true;
+                } else if !truncated {
+                    for (offset, &edge) in set.labels[..label_end].iter().enumerate() {
+                        if set.labels_sorted && set.root_children[edge as usize].0 != 0 {
+                            continue;
+                        }
+                        let entry = if let Some(one_pos) = set.select_one_swar(offset)
+                            && let (Ok(nid), Ok(bidx)) =
+                                (u32::try_from(offset + 1), u32::try_from(one_pos + 1))
+                        {
+                            (nid, bidx)
+                        } else {
+                            (0, 0)
+                        };
+                        set.root_children[edge as usize] = entry;
+                    }
+                }
+            }
+        }
+
+        set
     }
 
     fn check_sorted(label_bitmap: &[u64], labels: &[u8]) -> bool {
@@ -611,10 +928,6 @@ impl SuccinctDomainSet {
 
     /// Branchless SWAR broadword `select64`: returns the bit index (`0..64`)
     /// of the `rem`-th (0-indexed) set bit in `word`.
-    #[cfg_attr(
-        all(target_arch = "x86_64", target_feature = "bmi2", not(test)),
-        allow(dead_code)
-    )]
     #[inline]
     fn select_in_word_swar(word: u64, rem: u32) -> usize {
         debug_assert!(rem < word.count_ones());
@@ -678,66 +991,230 @@ impl SuccinctDomainSet {
         }
     }
 
-    /// Returns the bit index of the `k`-th 1-bit (0-indexed) in `label_bitmap`.
-    #[inline]
-    fn select_one(&self, k: usize) -> Option<usize> {
+    /// Locates `(word_idx, word, rem)` for the `k`-th 1-bit (0-indexed) using
+    /// the 64-byte cache-line-aligned `BitmapBlock` superblocks.
+    #[inline(always)]
+    fn select_word_and_rem(&self, k: usize) -> Option<(usize, u64, u32)> {
         let target = u32::try_from(k).ok()?;
-        let total_ones = *self.ones_prefix.last()?;
-        if target >= total_ones {
+        if target >= self.total_ones {
             return None;
         }
         let bucket = (target >> SELECT_SAMPLE_SHIFT) as usize;
         let lo = self.select_table[bucket] as usize;
-        let hi = (self.select_table[bucket + 1] as usize + 1).min(self.label_bitmap.len());
-        let w = if hi - lo <= 8 {
+        let hi = (self.select_table[bucket + 1] as usize + 1).min(self.blocks.len());
+        let b = if hi - lo <= 4 {
             let mut cur = lo;
-            while cur + 1 < hi && self.ones_prefix[cur + 1] <= target {
+            while cur + 1 < hi && self.blocks[cur + 1].base_ones <= target {
                 cur += 1;
             }
             cur
         } else {
-            let rel = self.ones_prefix[lo..=hi].partition_point(|&c| c <= target);
+            let rel = self.blocks[lo..hi].partition_point(|blk| blk.base_ones <= target);
             lo + rel - 1
         };
-        let rem = target - self.ones_prefix[w];
-        Some(w * 64 + Self::select_in_word(self.label_bitmap[w], rem))
+        let block = &self.blocks[b];
+        let rem_in_block = (target - block.base_ones) as u16;
+        let mut lane = 0usize;
+        let mut prev = 0u16;
+        while lane < BITMAP_BLOCK_WORDS - 1 && block.rel_ones[lane] <= rem_in_block {
+            prev = block.rel_ones[lane];
+            lane += 1;
+        }
+        let rem = u32::from(rem_in_block - prev);
+        Some((b * BITMAP_BLOCK_WORDS + lane, block.words[lane], rem))
+    }
+
+    /// Returns the bit index of the `k`-th 1-bit (0-indexed) using SWAR `select64`.
+    #[inline(always)]
+    fn select_one_swar(&self, k: usize) -> Option<usize> {
+        let (word_idx, word, rem) = self.select_word_and_rem(k)?;
+        Some(word_idx * 64 + Self::select_in_word_swar(word, rem))
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+    #[target_feature(enable = "bmi2")]
+    #[inline]
+    unsafe fn select_one_bmi2(&self, k: usize) -> Option<usize> {
+        let (word_idx, word, rem) = self.select_word_and_rem(k)?;
+        let bit =
+            unsafe { std::arch::x86_64::_pdep_u64(1u64 << rem, word) }.trailing_zeros() as usize;
+        Some(word_idx * 64 + bit)
+    }
+
+    #[inline]
+    fn select_one_generic(&self, k: usize) -> Option<usize> {
+        let (word_idx, word, rem) = self.select_word_and_rem(k)?;
+        Some(word_idx * 64 + Self::select_in_word(word, rem))
     }
 
     /// Counts consecutive `0`-bits starting at `bm_idx` in `label_bitmap`.
-    #[inline]
+    #[inline(always)]
     fn zero_run_len(&self, bm_idx: usize) -> usize {
         let mut w = bm_idx / 64;
         let bit = bm_idx % 64;
-        if w >= self.label_bitmap.len() {
+        if w >= self.bitmap_words {
             return 0;
         }
-        let first = self.label_bitmap[w] >> bit;
+        let mut blk_idx = w / BITMAP_BLOCK_WORDS;
+        let mut lane = w % BITMAP_BLOCK_WORDS;
+        let first = self.blocks[blk_idx].words[lane] >> bit;
         if first != 0 {
             return first.trailing_zeros() as usize;
         }
         let mut count = 64 - bit;
         w += 1;
-        while w < self.label_bitmap.len() {
-            let word = self.label_bitmap[w];
+        lane += 1;
+        while w < self.bitmap_words {
+            if lane == BITMAP_BLOCK_WORDS {
+                lane = 0;
+                blk_idx += 1;
+            }
+            let word = self.blocks[blk_idx].words[lane];
             if word != 0 {
                 return count + word.trailing_zeros() as usize;
             }
             count += 64;
             w += 1;
+            lane += 1;
         }
         count
     }
 
-    /// Returns `true` if `lower_domain` matches any exact domain or domain suffix
-    /// encoded in this succinct trie.
-    fn matches_domain(&self, lower_domain: &str) -> bool {
-        if self.label_bitmap.is_empty() || lower_domain.is_empty() {
+    #[inline(always)]
+    fn match_edge_fast(&self, node_id: usize, bm_idx: usize, b: u8) -> EdgeStep {
+        if node_id >= self.total_ones as usize {
+            return EdgeStep::Miss;
+        }
+        let run = self.zero_run_len(bm_idx);
+        if run == 0 {
+            return EdgeStep::Miss;
+        }
+        let label_start = bm_idx - node_id;
+        if run == 1 {
+            let edge = self.labels[label_start];
+            if edge == 0x01 {
+                return EdgeStep::Wildcard;
+            }
+            if edge != b {
+                return EdgeStep::Miss;
+            }
+            return EdgeStep::Child(label_start + 1);
+        }
+        let edges = &self.labels[label_start..label_start + run];
+        if edges[0] == 0x01 {
+            return EdgeStep::Wildcard;
+        }
+        let offset = if edges.len() <= 16 {
+            let mut found = usize::MAX;
+            for (i, &edge) in edges.iter().enumerate() {
+                if edge == b {
+                    found = i;
+                    break;
+                }
+                if edge > b {
+                    break;
+                }
+            }
+            if found == usize::MAX {
+                return EdgeStep::Miss;
+            }
+            found
+        } else {
+            let Ok(i) = edges.binary_search(&b) else {
+                return EdgeStep::Miss;
+            };
+            i
+        };
+        EdgeStep::Child(label_start + offset + 1)
+    }
+
+    #[inline(always)]
+    fn finish_match_fast(&self, node_id: usize, bm_idx: usize) -> bool {
+        if Self::get_bit(&self.leaves, node_id) {
+            return true;
+        }
+        if node_id >= self.total_ones as usize {
             return false;
         }
-        let mut node_id: usize = 0;
-        let mut bm_idx: usize = 0;
+        let run = self.zero_run_len(bm_idx);
+        if run == 0 {
+            return false;
+        }
+        self.labels[bm_idx - node_id] == 0x01
+    }
 
-        for b in lower_domain.bytes().rev() {
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    fn matches_domain_fast_swar(&self, rest: &[u8], mut node_id: usize, mut bm_idx: usize) -> bool {
+        for &b in rest.iter().rev() {
+            match self.match_edge_fast(node_id, bm_idx, b) {
+                EdgeStep::Wildcard => return true,
+                EdgeStep::Miss => return false,
+                EdgeStep::Child(next_node) => {
+                    node_id = next_node;
+                    let Some(one_pos) = self.select_one_swar(node_id - 1) else {
+                        return false;
+                    };
+                    bm_idx = one_pos + 1;
+                }
+            }
+        }
+        self.finish_match_fast(node_id, bm_idx)
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn matches_domain_fast_bmi2(
+        &self,
+        rest: &[u8],
+        mut node_id: usize,
+        mut bm_idx: usize,
+    ) -> bool {
+        for &b in rest.iter().rev() {
+            match self.match_edge_fast(node_id, bm_idx, b) {
+                EdgeStep::Wildcard => return true,
+                EdgeStep::Miss => return false,
+                EdgeStep::Child(next_node) => {
+                    node_id = next_node;
+                    let Some(one_pos) = (unsafe { self.select_one_bmi2(node_id - 1) }) else {
+                        return false;
+                    };
+                    bm_idx = one_pos + 1;
+                }
+            }
+        }
+        self.finish_match_fast(node_id, bm_idx)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    fn matches_domain_fast_compile_bmi2(
+        &self,
+        rest: &[u8],
+        mut node_id: usize,
+        mut bm_idx: usize,
+    ) -> bool {
+        for &b in rest.iter().rev() {
+            match self.match_edge_fast(node_id, bm_idx, b) {
+                EdgeStep::Wildcard => return true,
+                EdgeStep::Miss => return false,
+                EdgeStep::Child(next_node) => {
+                    node_id = next_node;
+                    let Some((word_idx, word, rem)) = self.select_word_and_rem(node_id - 1) else {
+                        return false;
+                    };
+                    // SAFETY: `bmi2` is guaranteed at compile time.
+                    let bit = unsafe { std::arch::x86_64::_pdep_u64(1u64 << rem, word) }
+                        .trailing_zeros() as usize;
+                    bm_idx = word_idx * 64 + bit + 1;
+                }
+            }
+        }
+        self.finish_match_fast(node_id, bm_idx)
+    }
+
+    /// Cold fallback for synthetic/unsorted/truncated tries where fast invariants do not hold.
+    #[cold]
+    fn matches_domain_generic(&self, rest: &[u8], mut node_id: usize, mut bm_idx: usize) -> bool {
+        for &b in rest.iter().rev() {
             let run = self.zero_run_len(bm_idx);
             if run == 0 {
                 return false;
@@ -752,7 +1229,6 @@ impl SuccinctDomainSet {
 
             let matched_offset = if self.labels_sorted {
                 if edges.first() == Some(&0x01) {
-                    // Prefix wildcard in reversed domain == suffix match.
                     return true;
                 }
                 if truncated {
@@ -793,7 +1269,7 @@ impl SuccinctDomainSet {
                 return false;
             };
             node_id = label_start + offset + 1;
-            let Some(one_pos) = self.select_one(node_id - 1) else {
+            let Some(one_pos) = self.select_one_generic(node_id - 1) else {
                 return false;
             };
             bm_idx = one_pos + 1;
@@ -802,7 +1278,6 @@ impl SuccinctDomainSet {
         if Self::get_bit(&self.leaves, node_id) {
             return true;
         }
-        // Check if current node has a suffix-wildcard child (`0x01`) for apex match.
         let run = self.zero_run_len(bm_idx);
         if run == 0 {
             return false;
@@ -817,6 +1292,45 @@ impl SuccinctDomainSet {
             edges.first() == Some(&0x01)
         } else {
             edges.contains(&0x01)
+        }
+    }
+
+    /// Returns `true` if `lower_domain` matches any exact domain or domain suffix
+    /// encoded in this succinct trie.
+    fn matches_domain(&self, lower_domain: &str) -> bool {
+        if self.bitmap_words == 0 || lower_domain.is_empty() {
+            return false;
+        }
+        if self.root_wildcard {
+            return true;
+        }
+        let bytes = lower_domain.as_bytes();
+        let (nid, bidx) = self.root_children[bytes[bytes.len() - 1] as usize];
+        if nid == 0 {
+            return false;
+        }
+        let node_id = nid as usize;
+        let bm_idx = bidx as usize;
+        let rest = &bytes[..bytes.len() - 1];
+        if !self.labels_fast_valid {
+            return self.matches_domain_generic(rest, node_id, bm_idx);
+        }
+        #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+        {
+            self.matches_domain_fast_compile_bmi2(rest, node_id, bm_idx)
+        }
+        #[cfg(all(target_arch = "x86_64", not(target_feature = "bmi2")))]
+        {
+            if std::arch::is_x86_feature_detected!("bmi2") {
+                // SAFETY: `bmi2` CPU feature was verified above.
+                unsafe { self.matches_domain_fast_bmi2(rest, node_id, bm_idx) }
+            } else {
+                self.matches_domain_fast_swar(rest, node_id, bm_idx)
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.matches_domain_fast_swar(rest, node_id, bm_idx)
         }
     }
 }
@@ -884,10 +1398,14 @@ impl<'a> BinReader<'a> {
         bail!("uvarint too long")
     }
 
-    fn read_string(&mut self) -> Result<String> {
+    fn read_str(&mut self) -> Result<&'a str> {
         let len = usize::try_from(self.read_uvarint()?).context("SRS string length overflow")?;
         let bytes = self.read_exact(len)?;
-        String::from_utf8(bytes.to_vec()).context("invalid UTF-8 in SRS string")
+        std::str::from_utf8(bytes).context("invalid UTF-8 in SRS string")
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        Ok(self.read_str()?.to_owned())
     }
 
     fn read_string_list(&mut self) -> Result<Vec<String>> {
@@ -900,16 +1418,28 @@ impl<'a> BinReader<'a> {
     }
 }
 
-fn parse_headless_rule(reader: &mut BinReader<'_>, version: u8) -> Result<HeadlessRule> {
+fn parse_headless_rule(
+    reader: &mut BinReader<'_>,
+    version: u8,
+    depth: usize,
+) -> Result<HeadlessRule> {
+    ensure!(
+        depth <= MAX_RULE_DEPTH,
+        "SRS rule nesting exceeds maximum depth ({MAX_RULE_DEPTH})"
+    );
     let mode = reader.read_u8()?;
     match mode {
         RULE_TYPE_DEFAULT => parse_default_rule(reader, version).map(HeadlessRule::Default),
-        RULE_TYPE_LOGICAL => parse_logical_rule(reader, version).map(HeadlessRule::Logical),
+        RULE_TYPE_LOGICAL => parse_logical_rule(reader, version, depth).map(HeadlessRule::Logical),
         other => bail!("unknown SRS rule type: {other}"),
     }
 }
 
-fn parse_logical_rule(reader: &mut BinReader<'_>, version: u8) -> Result<LogicalRule> {
+fn parse_logical_rule(
+    reader: &mut BinReader<'_>,
+    version: u8,
+    depth: usize,
+) -> Result<LogicalRule> {
     let mode = match reader.read_u8()? {
         LOGICAL_MODE_AND => LogicalMode::And,
         LOGICAL_MODE_OR => LogicalMode::Or,
@@ -918,27 +1448,37 @@ fn parse_logical_rule(reader: &mut BinReader<'_>, version: u8) -> Result<Logical
     let count = usize::try_from(reader.read_uvarint()?).context("SRS sub-rule count overflow")?;
     let mut rules = Vec::with_capacity(count.min(256));
     for _ in 0..count {
-        rules.push(parse_headless_rule(reader, version)?);
+        rules.push(parse_headless_rule(reader, version, depth + 1)?);
     }
     let invert = reader.read_bool()?;
+    let has_unsupported_child = rules.iter().any(HeadlessRule::has_unsupported_cond);
     Ok(LogicalRule {
         mode,
         rules: rules.into_boxed_slice(),
         invert,
+        has_unsupported_cond: false,
+        has_unsupported_child,
     })
 }
 
 fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<DefaultRule> {
     let mut networks_raw: Vec<String> = Vec::new();
-    let mut protocols: Vec<Box<str>> = Vec::new();
     let mut domain_succinct: Option<SuccinctDomainSet> = None;
     let mut domain_trie = DomainTrie::new();
     let mut domain_keywords: Vec<Box<str>> = Vec::new();
     let mut domain_regex_patterns: Vec<String> = Vec::new();
     let mut ip_builder = IpRangeSetBuilder::default();
     let mut src_ip_builder = IpRangeSetBuilder::default();
+    let mut has_domain_cond = false;
     let mut has_ip_cond = false;
     let mut has_source_ip_cond = false;
+    let mut has_port_cond = false;
+    let mut has_source_port_cond = false;
+    let mut has_network_cond = false;
+    let mut has_process_name_cond = false;
+    let mut has_package_name_cond = false;
+    let mut has_unsupported_cond = false;
+    let mut has_any_cond = false;
     let mut ports: Vec<u16> = Vec::new();
     let mut port_ranges: Vec<(u16, u16)> = Vec::new();
     let mut source_ports: Vec<u16> = Vec::new();
@@ -955,9 +1495,13 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
                 for _ in 0..count {
                     let _ = reader.read_u16_be()?;
                 }
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             ITEM_NETWORK => {
                 networks_raw.extend(reader.read_string_list()?);
+                has_network_cond = true;
+                has_any_cond = true;
             }
             ITEM_DOMAIN => {
                 let matcher_ver = reader.read_u8()?;
@@ -967,96 +1511,118 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
                     }
                     // Fallback simple format: exact + suffix string lists (for synthetic / future encoders).
                     2 => {
-                        for exact in reader.read_string_list()? {
-                            let lower = exact.trim_end_matches('.').to_ascii_lowercase();
-                            if is_indexable(&lower) {
-                                domain_trie.insert_exact(&lower, ());
-                            }
+                        let exact_count = usize::try_from(reader.read_uvarint()?)
+                            .context("SRS list count overflow")?;
+                        for _ in 0..exact_count {
+                            let exact = reader.read_str()?;
+                            with_normalized_domain(exact, false, |lower| {
+                                if is_indexable(lower) {
+                                    domain_trie.insert_exact(lower, ());
+                                }
+                            });
                         }
-                        for suffix in reader.read_string_list()? {
-                            let stripped = suffix
-                                .strip_prefix('.')
-                                .unwrap_or(&suffix)
-                                .trim_end_matches('.')
-                                .to_ascii_lowercase();
-                            if is_indexable(&stripped) {
-                                domain_trie.insert_suffix(&stripped, ());
-                            }
+                        let suffix_count = usize::try_from(reader.read_uvarint()?)
+                            .context("SRS list count overflow")?;
+                        for _ in 0..suffix_count {
+                            let suffix = reader.read_str()?;
+                            with_normalized_domain(suffix, true, |stripped| {
+                                if is_indexable(stripped) {
+                                    domain_trie.insert_suffix(stripped, ());
+                                }
+                            });
                         }
                     }
                     other => bail!("unsupported SRS domain matcher version: {other}"),
                 }
+                has_domain_cond = true;
+                has_any_cond = true;
             }
             ITEM_DOMAIN_KEYWORD => {
                 for kw in reader.read_string_list()? {
                     domain_keywords.push(kw.to_ascii_lowercase().into_boxed_str());
                 }
+                has_domain_cond = true;
+                has_any_cond = true;
             }
             ITEM_DOMAIN_REGEX => {
                 domain_regex_patterns.extend(reader.read_string_list()?);
+                has_domain_cond = true;
+                has_any_cond = true;
             }
             ITEM_SOURCE_IP_CIDR => {
                 read_ip_set(reader, &mut src_ip_builder)?;
                 has_source_ip_cond = true;
+                has_any_cond = true;
             }
             ITEM_IP_CIDR => {
                 read_ip_set(reader, &mut ip_builder)?;
                 has_ip_cond = true;
+                has_any_cond = true;
             }
             ITEM_SOURCE_PORT => {
                 let count = usize::try_from(reader.read_uvarint()?)?;
                 for _ in 0..count {
                     source_ports.push(reader.read_u16_be()?);
                 }
+                has_source_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_SOURCE_PORT_RANGE => {
-                let count = usize::try_from(reader.read_uvarint()?)?;
-                for _ in 0..count {
-                    let lo = reader.read_u16_be()?;
-                    let hi = reader.read_u16_be()?;
-                    source_port_ranges.push((lo, hi));
+                for raw in reader.read_string_list()? {
+                    source_port_ranges.push(parse_port_range_str(&raw)?);
                 }
+                has_source_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_PORT => {
                 let count = usize::try_from(reader.read_uvarint()?)?;
                 for _ in 0..count {
                     ports.push(reader.read_u16_be()?);
                 }
+                has_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_PORT_RANGE => {
-                let count = usize::try_from(reader.read_uvarint()?)?;
-                for _ in 0..count {
-                    let lo = reader.read_u16_be()?;
-                    let hi = reader.read_u16_be()?;
-                    port_ranges.push((lo, hi));
+                for raw in reader.read_string_list()? {
+                    port_ranges.push(parse_port_range_str(&raw)?);
                 }
+                has_port_cond = true;
+                has_any_cond = true;
             }
             ITEM_PROCESS_NAME => {
                 for s in reader.read_string_list()? {
                     process_names.push(s.into_boxed_str());
                 }
+                has_process_name_cond = true;
+                has_any_cond = true;
             }
             ITEM_PROCESS_PATH | ITEM_WIFI_SSID | ITEM_WIFI_BSSID | ITEM_PROCESS_PATH_REGEX => {
                 let _ = reader.read_string_list()?;
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             ITEM_PACKAGE_NAME => {
                 for s in reader.read_string_list()? {
                     package_names.push(s.into_boxed_str());
                 }
+                has_package_name_cond = true;
+                has_any_cond = true;
             }
             ITEM_ADGUARD_DOMAIN => {
                 let _ver = reader.read_u8()?;
                 let _ = read_succinct_set(reader)?;
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             ITEM_NETWORK_TYPE => {
                 let count = usize::try_from(reader.read_uvarint()?)?;
                 let _ = reader.read_exact(count)?;
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
-            ITEM_NETWORK_IS_EXPENSIVE | ITEM_NETWORK_IS_CONSTRAINED => {}
-            ITEM_PROTOCOL => {
-                for s in reader.read_string_list()? {
-                    protocols.push(s.into_boxed_str());
-                }
+            ITEM_NETWORK_IS_EXPENSIVE | ITEM_NETWORK_IS_CONSTRAINED => {
+                has_unsupported_cond = true;
+                has_any_cond = true;
             }
             other => bail!("unknown SRS rule item type: {other}"),
         }
@@ -1064,10 +1630,6 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
 
     let invert = reader.read_bool()?;
     domain_trie.seal();
-    ports.sort_unstable();
-    ports.dedup();
-    source_ports.sort_unstable();
-    source_ports.dedup();
 
     let (network_mask, other_networks) = compile_networks(networks_raw);
     let (domain_keywords, domain_keyword_set) = if domain_keywords.len() >= KEYWORD_REGEX_THRESHOLD
@@ -1082,19 +1644,14 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
         .transpose()
         .context("invalid regex in SRS domain_regex")?;
 
-    let has_domain_cond = domain_succinct.is_some()
-        || !domain_trie.is_empty()
-        || !domain_keywords.is_empty()
-        || domain_keyword_set.is_some()
-        || domain_regex.is_some();
-    let has_port_cond = !ports.is_empty() || !port_ranges.is_empty();
-    let has_source_port_cond = !source_ports.is_empty() || !source_port_ranges.is_empty();
+    let ports = SrsPortMatcher::from_parts(ports, port_ranges);
+    let source_ports = SrsPortMatcher::from_parts(source_ports, source_port_ranges);
 
     Ok(DefaultRule {
         invert,
         network_mask,
         other_networks,
-        protocols: protocols.into_boxed_slice(),
+        protocols: Box::default(),
         domain_succinct,
         domain_trie,
         domain_keywords,
@@ -1102,10 +1659,8 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
         domain_regex,
         ip_cidr: ip_builder.build(),
         source_ip_cidr: src_ip_builder.build(),
-        ports: ports.into_boxed_slice(),
-        port_ranges: port_ranges.into_boxed_slice(),
-        source_ports: source_ports.into_boxed_slice(),
-        source_port_ranges: source_port_ranges.into_boxed_slice(),
+        ports,
+        source_ports,
         process_names: process_names.into_boxed_slice(),
         package_names: package_names.into_boxed_slice(),
         has_domain_cond,
@@ -1113,20 +1668,32 @@ fn parse_default_rule(reader: &mut BinReader<'_>, _version: u8) -> Result<Defaul
         has_source_ip_cond,
         has_port_cond,
         has_source_port_cond,
+        has_network_cond,
+        has_protocol_cond: false,
+        has_process_name_cond,
+        has_package_name_cond,
+        has_unsupported_cond,
+        has_any_cond,
     })
+}
+
+fn read_u64_be_vec(reader: &mut BinReader<'_>, count: usize) -> Result<Vec<u64>> {
+    let byte_len = count
+        .checked_mul(8)
+        .context("SRS u64 slice length overflow")?;
+    let bytes = reader.read_exact(byte_len)?;
+    let mut out = Vec::with_capacity(count);
+    for chunk in bytes.chunks_exact(8) {
+        out.push(u64::from_be_bytes(chunk.try_into().unwrap()));
+    }
+    Ok(out)
 }
 
 fn read_succinct_set(reader: &mut BinReader<'_>) -> Result<SuccinctDomainSet> {
     let leaves_len = usize::try_from(reader.read_uvarint()?)?;
-    let mut leaves = Vec::with_capacity(leaves_len.min(4096));
-    for _ in 0..leaves_len {
-        leaves.push(reader.read_u64_be()?);
-    }
+    let leaves = read_u64_be_vec(reader, leaves_len)?;
     let bitmap_len = usize::try_from(reader.read_uvarint()?)?;
-    let mut label_bitmap = Vec::with_capacity(bitmap_len.min(4096));
-    for _ in 0..bitmap_len {
-        label_bitmap.push(reader.read_u64_be()?);
-    }
+    let label_bitmap = read_u64_be_vec(reader, bitmap_len)?;
     let labels_len = usize::try_from(reader.read_uvarint()?)?;
     let labels = reader.read_exact(labels_len)?.to_vec();
     Ok(SuccinctDomainSet::new(leaves, label_bitmap, labels))
@@ -1255,6 +1822,8 @@ struct SourceRule {
     process_name: OneOrMany<String>,
     #[serde(default)]
     package_name: OneOrMany<String>,
+    #[serde(flatten)]
+    extra: HashMap<String, serde_json::Value>,
 }
 
 fn parse_port_range_str(raw: &str) -> Result<(u16, u16)> {
@@ -1277,44 +1846,120 @@ fn parse_port_range_str(raw: &str) -> Result<(u16, u16)> {
     Ok((lo, hi))
 }
 
-fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
-    if raw
-        .rule_type
+fn is_logical_source_rule(raw: &SourceRule) -> bool {
+    raw.rule_type
         .as_deref()
         .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
+}
+
+fn is_default_source_rule_type(raw: &SourceRule) -> bool {
+    raw.rule_type
+        .as_deref()
+        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("default"))
+}
+
+fn is_pure_dst_ip_source_rule(raw: &SourceRule) -> bool {
+    !raw.invert
+        && is_default_source_rule_type(raw)
+        && raw.extra.is_empty()
+        && !raw.ip_cidr.0.is_empty()
+        && raw.domain.0.is_empty()
+        && raw.domain_suffix.0.is_empty()
+        && raw.domain_keyword.0.is_empty()
+        && raw.domain_regex.0.is_empty()
+        && raw.source_ip_cidr.0.is_empty()
+        && raw.port.0.is_empty()
+        && raw.port_range.0.is_empty()
+        && raw.source_port.0.is_empty()
+        && raw.source_port_range.0.is_empty()
+        && raw.network.0.is_empty()
+        && raw.protocol.0.is_empty()
+        && raw.process_name.0.is_empty()
+        && raw.package_name.0.is_empty()
+}
+
+fn has_indexable_domain_entry(raw: &str, strip_leading_dot: bool) -> bool {
+    let mut ok = false;
+    with_normalized_domain(raw, strip_leading_dot, |norm| {
+        ok = is_indexable(norm);
+    });
+    ok
+}
+
+fn is_pure_domain_source_rule(raw: &SourceRule) -> bool {
+    if raw.invert
+        || !is_default_source_rule_type(raw)
+        || !raw.extra.is_empty()
+        || !raw.ip_cidr.0.is_empty()
+        || !raw.source_ip_cidr.0.is_empty()
+        || !raw.port.0.is_empty()
+        || !raw.port_range.0.is_empty()
+        || !raw.source_port.0.is_empty()
+        || !raw.source_port_range.0.is_empty()
+        || !raw.network.0.is_empty()
+        || !raw.protocol.0.is_empty()
+        || !raw.process_name.0.is_empty()
+        || !raw.package_name.0.is_empty()
     {
+        return false;
+    }
+    !raw.domain_keyword.0.is_empty()
+        || !raw.domain_regex.0.is_empty()
+        || raw
+            .domain
+            .0
+            .iter()
+            .any(|d| has_indexable_domain_entry(d, false))
+        || raw
+            .domain_suffix
+            .0
+            .iter()
+            .any(|s| has_indexable_domain_entry(s, true))
+}
+
+fn compile_source_rule(raw: SourceRule, depth: usize) -> Result<HeadlessRule> {
+    ensure!(
+        depth <= MAX_RULE_DEPTH,
+        "source rule-set nesting exceeds maximum depth ({MAX_RULE_DEPTH})"
+    );
+    if is_logical_source_rule(&raw) {
         let mode = match raw.mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("and") => LogicalMode::And,
             Some("or") => LogicalMode::Or,
             other => bail!("invalid logical rule mode: {other:?}"),
         };
+        let has_unsupported_cond = !raw.extra.is_empty();
         let mut sub_rules = Vec::with_capacity(raw.rules.len());
         for sub in raw.rules {
-            sub_rules.push(compile_source_rule(sub)?);
+            sub_rules.push(compile_source_rule(sub, depth + 1)?);
         }
+        let has_unsupported_child = sub_rules.iter().any(HeadlessRule::has_unsupported_cond);
         return Ok(HeadlessRule::Logical(LogicalRule {
             mode,
             rules: sub_rules.into_boxed_slice(),
             invert: raw.invert,
+            has_unsupported_cond,
+            has_unsupported_child,
         }));
     }
 
+    let has_unsupported_cond = !raw.extra.is_empty() || !is_default_source_rule_type(&raw);
+    let has_raw_domain = !raw.domain.0.is_empty() || !raw.domain_suffix.0.is_empty();
+
     let mut domain_trie = DomainTrie::new();
-    for exact in raw.domain.0 {
-        let lower = exact.trim_end_matches('.').to_ascii_lowercase();
-        if is_indexable(&lower) {
-            domain_trie.insert_exact(&lower, ());
-        }
+    for exact in &raw.domain.0 {
+        with_normalized_domain(exact, false, |lower| {
+            if is_indexable(lower) {
+                domain_trie.insert_exact(lower, ());
+            }
+        });
     }
-    for suffix in raw.domain_suffix.0 {
-        let stripped = suffix
-            .strip_prefix('.')
-            .unwrap_or(&suffix)
-            .trim_end_matches('.')
-            .to_ascii_lowercase();
-        if is_indexable(&stripped) {
-            domain_trie.insert_suffix(&stripped, ());
-        }
+    for suffix in &raw.domain_suffix.0 {
+        with_normalized_domain(suffix, true, |stripped| {
+            if is_indexable(stripped) {
+                domain_trie.insert_suffix(stripped, ());
+            }
+        });
     }
     domain_trie.seal();
 
@@ -1354,27 +1999,26 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         src_ip_builder.add(net);
     }
 
-    let mut ports = raw.port.0;
-    ports.sort_unstable();
-    ports.dedup();
+    let ports_raw = raw.port.0;
     let mut port_ranges = Vec::with_capacity(raw.port_range.0.len());
     for pr in raw.port_range.0 {
         port_ranges.push(parse_port_range_str(&pr)?);
     }
 
-    let mut source_ports = raw.source_port.0;
-    source_ports.sort_unstable();
-    source_ports.dedup();
+    let source_ports_raw = raw.source_port.0;
     let mut source_port_ranges = Vec::with_capacity(raw.source_port_range.0.len());
     for pr in raw.source_port_range.0 {
         source_port_ranges.push(parse_port_range_str(&pr)?);
     }
 
+    let has_network_cond = !raw.network.0.is_empty();
     let (network_mask, other_networks) = compile_networks(raw.network.0);
+    let has_protocol_cond = !raw.protocol.0.is_empty();
     let protocols: Vec<Box<str>> = raw
         .protocol
         .0
         .into_iter()
+        .filter(|s| !s.is_empty())
         .map(String::into_boxed_str)
         .collect();
     let process_names: Vec<Box<str>> = raw
@@ -1390,12 +2034,27 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         .map(String::into_boxed_str)
         .collect();
 
-    let has_domain_cond = !domain_trie.is_empty()
+    let has_domain_cond = has_raw_domain
+        || !domain_trie.is_empty()
         || !domain_keywords.is_empty()
         || domain_keyword_set.is_some()
         || domain_regex.is_some();
-    let has_port_cond = !ports.is_empty() || !port_ranges.is_empty();
-    let has_source_port_cond = !source_ports.is_empty() || !source_port_ranges.is_empty();
+    let has_port_cond = !ports_raw.is_empty() || !port_ranges.is_empty();
+    let has_source_port_cond = !source_ports_raw.is_empty() || !source_port_ranges.is_empty();
+    let has_process_name_cond = !process_names.is_empty();
+    let has_package_name_cond = !package_names.is_empty();
+    let has_any_cond = has_domain_cond
+        || has_ip_cond
+        || has_source_ip_cond
+        || has_port_cond
+        || has_source_port_cond
+        || has_network_cond
+        || has_protocol_cond
+        || has_process_name_cond
+        || has_package_name_cond
+        || has_unsupported_cond;
+    let ports = SrsPortMatcher::from_parts(ports_raw, port_ranges);
+    let source_ports = SrsPortMatcher::from_parts(source_ports_raw, source_port_ranges);
 
     Ok(HeadlessRule::Default(DefaultRule {
         invert: raw.invert,
@@ -1409,10 +2068,8 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         domain_regex,
         ip_cidr: ip_builder.build(),
         source_ip_cidr: src_ip_builder.build(),
-        ports: ports.into_boxed_slice(),
-        port_ranges: port_ranges.into_boxed_slice(),
-        source_ports: source_ports.into_boxed_slice(),
-        source_port_ranges: source_port_ranges.into_boxed_slice(),
+        ports,
+        source_ports,
         process_names: process_names.into_boxed_slice(),
         package_names: package_names.into_boxed_slice(),
         has_domain_cond,
@@ -1420,6 +2077,12 @@ fn compile_source_rule(raw: SourceRule) -> Result<HeadlessRule> {
         has_source_ip_cond,
         has_port_cond,
         has_source_port_cond,
+        has_network_cond,
+        has_protocol_cond,
+        has_process_name_cond,
+        has_package_name_cond,
+        has_unsupported_cond,
+        has_any_cond,
     }))
 }
 
@@ -1455,6 +2118,8 @@ thread_local! {
 pub(crate) struct RuleSetEntry {
     id: u64,
     generation: AtomicU64,
+    has_dst_ip_cond: AtomicBool,
+    has_process_cond: AtomicBool,
     config: RuleSetConfig,
     current: RwLock<Arc<RuleSet>>,
     etag: AsyncMutex<Option<String>>,
@@ -1463,9 +2128,13 @@ pub(crate) struct RuleSetEntry {
 
 impl RuleSetEntry {
     fn new(config: RuleSetConfig, initial: Arc<RuleSet>, update_interval: Duration) -> Self {
+        let has_dst_ip_cond = initial.has_dst_ip_cond();
+        let has_process_cond = initial.has_process_cond();
         Self {
             id: NEXT_RULE_SET_ENTRY_ID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(1),
+            has_dst_ip_cond: AtomicBool::new(has_dst_ip_cond),
+            has_process_cond: AtomicBool::new(has_process_cond),
             config,
             current: RwLock::new(initial),
             etag: AsyncMutex::new(None),
@@ -1474,8 +2143,12 @@ impl RuleSetEntry {
     }
 
     fn swap(&self, new_set: Arc<RuleSet>) {
+        let has_dst_ip = new_set.has_dst_ip_cond();
+        let has_process = new_set.has_process_cond();
         let mut guard = self.current.write().unwrap_or_else(|e| e.into_inner());
         *guard = new_set;
+        self.has_dst_ip_cond.store(has_dst_ip, Ordering::Release);
+        self.has_process_cond.store(has_process, Ordering::Release);
         // Release while holding write lock so any reader observing the incremented generation
         // sees the newly swapped RuleSet when refreshing under the read lock.
         self.generation.fetch_add(1, Ordering::Release);
@@ -1495,50 +2168,136 @@ impl RuleSetEntry {
         (Arc::clone(&*guard), generation)
     }
 
+    /// Lock-free check for whether the currently active [`RuleSet`] checks destination `ip_cidr`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn has_dst_ip_cond(&self) -> bool {
+        self.has_dst_ip_cond.load(Ordering::Acquire)
+    }
+
+    /// Lock-free check for whether the currently active [`RuleSet`] checks `process_name` or `package_name`.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn has_process_cond(&self) -> bool {
+        self.has_process_cond.load(Ordering::Acquire)
+    }
+
+    fn ensure_cached_way0<'a>(
+        &self,
+        cache_opt: &'a mut Option<TlsRuleSetCache>,
+        set_idx: usize,
+        generation: u64,
+    ) -> &'a RuleSet {
+        let sets =
+            cache_opt.get_or_insert_with(|| Box::new([const { [None, None] }; TLS_RULE_SET_SETS]));
+        let ways = &mut sets[set_idx];
+        let hit_way0 = ways[0].as_ref().is_some_and(|e| e.entry_id == self.id);
+        if hit_way0 {
+            let entry = ways[0].as_mut().unwrap();
+            if entry.generation != generation {
+                let (rule_set, fresh_generation) = self.load_with_generation();
+                entry.generation = fresh_generation;
+                entry.rule_set = rule_set;
+            }
+            return &entry.rule_set;
+        }
+        let hit_way1 = ways[1].as_ref().is_some_and(|e| e.entry_id == self.id);
+        if hit_way1 {
+            let entry = ways[1].as_mut().unwrap();
+            if entry.generation != generation {
+                let (rule_set, fresh_generation) = self.load_with_generation();
+                entry.generation = fresh_generation;
+                entry.rule_set = rule_set;
+            }
+            ways.swap(0, 1);
+            return &ways[0].as_ref().unwrap().rule_set;
+        }
+        let (rule_set, fresh_generation) = self.load_with_generation();
+        ways.swap(0, 1);
+        ways[0] = Some(CachedRuleSet {
+            entry_id: self.id,
+            generation: fresh_generation,
+            rule_set,
+        });
+        &ways[0].as_ref().unwrap().rule_set
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn matches_slow(
+        &self,
+        cell: &RefCell<Option<TlsRuleSetCache>>,
+        set_idx: usize,
+        generation: u64,
+        query: &SrsQuery<'_>,
+    ) -> bool {
+        let Ok(mut cache_opt) = cell.try_borrow_mut() else {
+            let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+            return guard.matches(query);
+        };
+        self.ensure_cached_way0(&mut cache_opt, set_idx, generation)
+            .matches(query)
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(dead_code)]
+    fn matches_any_ip_slow(
+        &self,
+        cell: &RefCell<Option<TlsRuleSetCache>>,
+        set_idx: usize,
+        generation: u64,
+        query: &SrsQuery<'_>,
+        ips: &[IpAddr],
+    ) -> bool {
+        let Ok(mut cache_opt) = cell.try_borrow_mut() else {
+            let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
+            return guard.matches_any_ip(query, ips);
+        };
+        self.ensure_cached_way0(&mut cache_opt, set_idx, generation)
+            .matches_any_ip(query, ips)
+    }
+
     /// Evaluates `query` via a generation-guarded 2-way set-associative thread-local
-    /// cache, avoiding per-connection `RwLock::read()`, `Arc` refcount contention,
-    /// and mod-64 direct-mapped conflict thrashing.
+    /// cache, using a shared `try_borrow()` on way-0 hits and deferring TLS init,
+    /// way-1 promotion, generation refresh, and misses to a cold out-of-line slow path.
     #[inline]
     pub(crate) fn matches(&self, query: &SrsQuery<'_>) -> bool {
         let generation = self.generation.load(Ordering::Acquire);
         let set_idx = (self.id as usize) & TLS_RULE_SET_MASK;
         TLS_RULE_SET_CACHE.with(|cell| {
-            let Ok(mut cache_opt) = cell.try_borrow_mut() else {
-                let guard = self.current.read().unwrap_or_else(|e| e.into_inner());
-                return guard.matches(query);
-            };
-            let sets = cache_opt
-                .get_or_insert_with(|| Box::new([const { [None, None] }; TLS_RULE_SET_SETS]));
-            let ways = &mut sets[set_idx];
-            if let Some(entry) = ways[0].as_mut()
+            if let Ok(cache_opt) = cell.try_borrow()
+                && let Some(sets) = cache_opt.as_ref()
+                && let Some(entry) = sets[set_idx][0].as_ref()
                 && entry.entry_id == self.id
+                && entry.generation == generation
             {
-                if entry.generation != generation {
-                    let (rule_set, fresh_generation) = self.load_with_generation();
-                    entry.generation = fresh_generation;
-                    entry.rule_set = rule_set;
-                }
                 return entry.rule_set.matches(query);
             }
-            if let Some(entry) = ways[1].as_mut()
+            self.matches_slow(cell, set_idx, generation, query)
+        })
+    }
+
+    /// Evaluates `query` across `ips` via the thread-local cache, running only once
+    /// when the active [`RuleSet`] has no destination `ip_cidr` condition.
+    #[inline]
+    #[allow(dead_code)]
+    pub(crate) fn matches_any_ip(&self, query: &SrsQuery<'_>, ips: &[IpAddr]) -> bool {
+        if ips.is_empty() {
+            return false;
+        }
+        let generation = self.generation.load(Ordering::Acquire);
+        let set_idx = (self.id as usize) & TLS_RULE_SET_MASK;
+        TLS_RULE_SET_CACHE.with(|cell| {
+            if let Ok(cache_opt) = cell.try_borrow()
+                && let Some(sets) = cache_opt.as_ref()
+                && let Some(entry) = sets[set_idx][0].as_ref()
                 && entry.entry_id == self.id
+                && entry.generation == generation
             {
-                if entry.generation != generation {
-                    let (rule_set, fresh_generation) = self.load_with_generation();
-                    entry.generation = fresh_generation;
-                    entry.rule_set = rule_set;
-                }
-                ways.swap(0, 1);
-                return ways[0].as_ref().unwrap().rule_set.matches(query);
+                return entry.rule_set.matches_any_ip(query, ips);
             }
-            let (rule_set, fresh_generation) = self.load_with_generation();
-            ways.swap(0, 1);
-            ways[0] = Some(CachedRuleSet {
-                entry_id: self.id,
-                generation: fresh_generation,
-                rule_set,
-            });
-            ways[0].as_ref().unwrap().rule_set.matches(query)
+            self.matches_any_ip_slow(cell, set_idx, generation, query, ips)
         })
     }
 }
@@ -1654,8 +2413,11 @@ impl RuleSetManager {
     /// Evaluate `query` against the rule-set named `tag`.
     #[inline]
     pub fn matches(&self, tag: &str, query: &SrsQuery<'_>) -> bool {
-        let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
-        guard.get(tag).is_some_and(|e| e.matches(query))
+        let entry = {
+            let guard = self.entries.read().unwrap_or_else(|e| e.into_inner());
+            guard.get(tag).cloned()
+        };
+        entry.is_some_and(|e| e.matches(query))
     }
 
     /// Reload a single rule-set (from disk for `Local`, or HTTP(S) GET with
@@ -1967,32 +2729,33 @@ async fn fetch_http_bytes_inner(url: &str, if_none_match: Option<&str>) -> Resul
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .context("malformed HTTP response: missing header terminator")?;
-    let header_str =
-        std::str::from_utf8(&raw_resp[..header_end]).context("non-UTF8 HTTP response headers")?;
-    let body_raw = &raw_resp[header_end + 4..];
+    let (status_code, etag, chunked) = {
+        let header_str = std::str::from_utf8(&raw_resp[..header_end])
+            .context("non-UTF8 HTTP response headers")?;
+        let mut lines = header_str.lines();
+        let status_line = lines.next().context("empty HTTP response")?;
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .context("missing HTTP status code")?
+            .parse()
+            .context("invalid HTTP status code")?;
 
-    let mut lines = header_str.lines();
-    let status_line = lines.next().context("empty HTTP response")?;
-    let status_code: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .context("missing HTTP status code")?
-        .parse()
-        .context("invalid HTTP status code")?;
-
-    let mut etag: Option<String> = None;
-    let mut chunked = false;
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("etag") {
-                etag = Some(v.trim().to_owned());
-            } else if k.eq_ignore_ascii_case("transfer-encoding")
-                && v.to_ascii_lowercase().contains("chunked")
-            {
-                chunked = true;
+        let mut etag: Option<String> = None;
+        let mut chunked = false;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.eq_ignore_ascii_case("etag") {
+                    etag = Some(v.trim().to_owned());
+                } else if k.eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+                {
+                    chunked = true;
+                }
             }
         }
-    }
+        (status_code, etag, chunked)
+    };
 
     if status_code == 304 {
         return Ok(HttpFetchResult::NotModified);
@@ -2002,15 +2765,16 @@ async fn fetch_http_bytes_inner(url: &str, if_none_match: Option<&str>) -> Resul
         "SRS HTTP download returned status {status_code}"
     );
     let bytes = if chunked {
-        decode_chunked_body(body_raw)?
+        decode_chunked_body(&raw_resp[header_end + 4..])?
     } else {
-        body_raw.to_vec()
+        raw_resp.drain(..header_end + 4);
+        raw_resp
     };
     Ok(HttpFetchResult::Body { bytes, etag })
 }
 
 fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(input.len());
     loop {
         let crlf = input
             .windows(2)
@@ -2026,9 +2790,11 @@ fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>> {
         if size == 0 {
             break;
         }
-        ensure!(input.len() >= size + 2, "truncated HTTP chunk");
+        let needed = size.checked_add(2).context("HTTP chunk size overflow")?;
+        ensure!(input.len() >= needed, "truncated HTTP chunk");
+        ensure!(&input[size..needed] == b"\r\n", "missing chunk terminator");
         out.extend_from_slice(&input[..size]);
-        input = &input[size + 2..];
+        input = &input[needed..];
     }
     Ok(out)
 }
@@ -2095,16 +2861,19 @@ impl<'a> BitReader<'a> {
 
     #[inline]
     fn refill(&mut self) {
-        if self.bit_count <= 32 && self.byte_pos + 4 <= self.data.len() {
-            let word = u32::from_le_bytes([
-                self.data[self.byte_pos],
-                self.data[self.byte_pos + 1],
-                self.data[self.byte_pos + 2],
-                self.data[self.byte_pos + 3],
-            ]);
-            self.bit_buf |= u64::from(word) << self.bit_count;
-            self.byte_pos += 4;
-            self.bit_count += 32;
+        if self.bit_count < 56 && self.byte_pos + 8 <= self.data.len() {
+            let word = u64::from_le_bytes(
+                self.data[self.byte_pos..self.byte_pos + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            let bytes_read = ((63 - self.bit_count) >> 3) as usize;
+            let bits_read = (bytes_read as u32) << 3;
+            let masked = word & ((1u64 << bits_read) - 1);
+            self.bit_buf |= masked << self.bit_count;
+            self.byte_pos += bytes_read;
+            self.bit_count += bits_read;
+            return;
         }
         while self.bit_count <= 56 && self.byte_pos < self.data.len() {
             self.bit_buf |= u64::from(self.data[self.byte_pos]) << self.bit_count;
@@ -2256,17 +3025,20 @@ impl HuffmanTree {
     }
 }
 
-fn fixed_huffman_trees() -> Result<(HuffmanTree, HuffmanTree)> {
-    let mut lit_lengths = [0u8; 288];
-    lit_lengths[0..144].fill(8);
-    lit_lengths[144..256].fill(9);
-    lit_lengths[256..280].fill(7);
-    lit_lengths[280..288].fill(8);
-    let dist_lengths = [5u8; 32];
-    Ok((
-        HuffmanTree::from_lengths(&lit_lengths)?,
-        HuffmanTree::from_lengths(&dist_lengths)?,
-    ))
+fn fixed_huffman_trees() -> &'static (HuffmanTree, HuffmanTree) {
+    static FIXED_TREES: OnceLock<(HuffmanTree, HuffmanTree)> = OnceLock::new();
+    FIXED_TREES.get_or_init(|| {
+        let mut lit_lengths = [0u8; 288];
+        lit_lengths[0..144].fill(8);
+        lit_lengths[144..256].fill(9);
+        lit_lengths[256..280].fill(7);
+        lit_lengths[280..288].fill(8);
+        let dist_lengths = [5u8; 32];
+        (
+            HuffmanTree::from_lengths(&lit_lengths).expect("valid RFC 1951 fixed lit tree"),
+            HuffmanTree::from_lengths(&dist_lengths).expect("valid RFC 1951 fixed dist tree"),
+        )
+    })
 }
 
 fn decode_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, HuffmanTree)> {
@@ -2276,7 +3048,7 @@ fn decode_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, Huff
     let hlit = reader.read_bits(5)? as usize + 257;
     let hdist = reader.read_bits(5)? as usize + 1;
     let hclen = reader.read_bits(4)? as usize + 4;
-    ensure!(hlit <= 286 && hdist <= 30, "invalid dynamic Huffman header");
+    ensure!(hlit <= 286 && hdist <= 32, "invalid dynamic Huffman header");
 
     let mut code_lengths = [0u8; 19];
     for i in 0..hclen {
@@ -2285,33 +3057,41 @@ fn decode_dynamic_trees(reader: &mut BitReader<'_>) -> Result<(HuffmanTree, Huff
     let code_tree = HuffmanTree::from_lengths(&code_lengths)?;
 
     let total = hlit + hdist;
-    let mut lengths = Vec::with_capacity(total);
-    while lengths.len() < total {
+    let mut lengths = [0u8; 318];
+    let mut len_pos = 0usize;
+    while len_pos < total {
         let sym = code_tree.decode(reader)?;
         match sym {
-            0..=15 => lengths.push(sym as u8),
+            0..=15 => {
+                lengths[len_pos] = sym as u8;
+                len_pos += 1;
+            }
             16 => {
                 let repeat = reader.read_bits(2)? as usize + 3;
-                let prev = *lengths.last().context("invalid repeat code 16")?;
-                for _ in 0..repeat {
-                    lengths.push(prev);
-                }
+                ensure!(len_pos > 0, "invalid repeat code 16");
+                ensure!(len_pos + repeat <= total, "dynamic Huffman length overrun");
+                let prev = lengths[len_pos - 1];
+                lengths[len_pos..len_pos + repeat].fill(prev);
+                len_pos += repeat;
             }
             17 => {
                 let repeat = reader.read_bits(3)? as usize + 3;
-                lengths.resize(lengths.len() + repeat, 0);
+                ensure!(len_pos + repeat <= total, "dynamic Huffman length overrun");
+                lengths[len_pos..len_pos + repeat].fill(0);
+                len_pos += repeat;
             }
             18 => {
                 let repeat = reader.read_bits(7)? as usize + 11;
-                lengths.resize(lengths.len() + repeat, 0);
+                ensure!(len_pos + repeat <= total, "dynamic Huffman length overrun");
+                lengths[len_pos..len_pos + repeat].fill(0);
+                len_pos += repeat;
             }
             _ => bail!("invalid code length symbol: {sym}"),
         }
     }
-    ensure!(lengths.len() == total, "dynamic Huffman length overrun");
     Ok((
         HuffmanTree::from_lengths(&lengths[..hlit])?,
-        HuffmanTree::from_lengths(&lengths[hlit..])?,
+        HuffmanTree::from_lengths(&lengths[hlit..total])?,
     ))
 }
 
@@ -2353,10 +3133,13 @@ fn inflate_deflate(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                 out.extend_from_slice(block);
             }
             1 | 2 => {
+                let dynamic_trees;
                 let (lit_tree, dist_tree) = if btype == 1 {
-                    fixed_huffman_trees()?
+                    let (lit, dist) = fixed_huffman_trees();
+                    (lit, dist)
                 } else {
-                    decode_dynamic_trees(&mut reader)?
+                    dynamic_trees = decode_dynamic_trees(&mut reader)?;
+                    (&dynamic_trees.0, &dynamic_trees.1)
                 };
                 loop {
                     let sym = lit_tree.decode(&mut reader)?;
@@ -2534,9 +3317,7 @@ mod tests {
         payload.extend_from_slice(&443u16.to_be_bytes());
 
         payload.push(ITEM_PORT_RANGE);
-        write_uvarint(&mut payload, 1);
-        payload.extend_from_slice(&8000u16.to_be_bytes());
-        payload.extend_from_slice(&8080u16.to_be_bytes());
+        write_str_list(&mut payload, &["8000:8080"]);
 
         // Network: tcp
         payload.push(ITEM_NETWORK);
@@ -3241,14 +4022,27 @@ mod tests {
     #[test]
     fn rule_set_entry_two_way_tls_cache_handles_mod64_collisions() {
         let mgr = RuleSetManager::new();
-        // Create 65 entries so entry 0 and entry 64 collide on the same mod-64 set.
-        for i in 0..65 {
+        // Create 65 entries so by pigeonhole at least two collide on the same mod-64 set
+        // regardless of concurrent tests advancing `NEXT_RULE_SET_ENTRY_ID`.
+        let mut by_set: [Option<usize>; TLS_RULE_SET_SETS] = [None; TLS_RULE_SET_SETS];
+        let mut pair = None;
+        for i in 0..=TLS_RULE_SET_SETS {
             let json = format!(r#"{{"version":2,"rules":[{{"domain":["h{i}.test"]}}]}}"#);
             let rs = Arc::new(RuleSet::from_source_json(json.as_bytes()).unwrap());
             mgr.insert(format!("set-{i}"), rs);
+            let entry = mgr.entry(&format!("set-{i}")).unwrap();
+            let set_idx = (entry.id as usize) & TLS_RULE_SET_MASK;
+            if let Some(prev) = by_set[set_idx] {
+                pair = Some((prev, i));
+                break;
+            }
+            by_set[set_idx] = Some(i);
         }
-        let e0 = mgr.entry("set-0").unwrap();
-        let e64 = mgr.entry("set-64").unwrap();
+        let (a_idx, b_idx) = pair.expect("65 entries must produce a mod-64 set collision");
+        let e0 = mgr.entry(&format!("set-{a_idx}")).unwrap();
+        let e64 = mgr.entry(&format!("set-{b_idx}")).unwrap();
+        let d0 = format!("h{a_idx}.test");
+        let d64 = format!("h{b_idx}.test");
         assert_eq!(
             (e0.id as usize) & TLS_RULE_SET_MASK,
             (e64.id as usize) & TLS_RULE_SET_MASK
@@ -3256,23 +4050,23 @@ mod tests {
 
         for _ in 0..4 {
             assert!(e0.matches(&SrsQuery {
-                domain: Some("h0.test"),
+                domain: Some(&d0),
                 ..SrsQuery::default()
             }));
             assert!(e64.matches(&SrsQuery {
-                domain: Some("h64.test"),
+                domain: Some(&d64),
                 ..SrsQuery::default()
             }));
         }
 
-        // Swap set-64 and verify invalidation even when promoted between way 0 and way 1.
+        // Swap the second colliding entry and verify invalidation even when promoted between way 0 and way 1.
         let updated = Arc::new(
             RuleSet::from_source_json(br#"{"version":2,"rules":[{"domain":["h64-new.test"]}]}"#)
                 .unwrap(),
         );
-        mgr.insert("set-64", updated);
+        mgr.insert(format!("set-{b_idx}"), updated);
         assert!(!e64.matches(&SrsQuery {
-            domain: Some("h64.test"),
+            domain: Some(&d64),
             ..SrsQuery::default()
         }));
         assert!(e64.matches(&SrsQuery {
@@ -3280,8 +4074,479 @@ mod tests {
             ..SrsQuery::default()
         }));
         assert!(e0.matches(&SrsQuery {
-            domain: Some("h0.test"),
+            domain: Some(&d0),
             ..SrsQuery::default()
         }));
+    }
+
+    #[test]
+    fn succinct_domain_set_edge_cases_and_multiblock_select() {
+        // Empty set
+        let empty = SuccinctDomainSet::new(Vec::new(), Vec::new(), Vec::new());
+        assert!(!empty.matches_domain("example.com"));
+        assert!(!empty.matches_domain(""));
+
+        // Root wildcard (`0x01` child at root) matches any non-empty domain.
+        let root_wild = SuccinctDomainSet::new(vec![0], vec![0b10], vec![0x01]);
+        assert!(root_wild.root_wildcard);
+        assert!(root_wild.matches_domain("a"));
+        assert!(root_wild.matches_domain("anything.example.com"));
+        assert!(!root_wild.matches_domain(""));
+
+        // Single-byte domain (no loop iterations after root_children dispatch).
+        let single = build_succinct_set(&["x"], &["y"]);
+        assert!(single.matches_domain("x"));
+        assert!(!single.matches_domain("ax"));
+        assert!(single.matches_domain("y"));
+        assert!(single.matches_domain("sub.y"));
+        assert!(!single.matches_domain("z"));
+
+        // Multi-block BitmapBlock with all-zero superblock gap to exercise block search.
+        let mut bitmap = vec![0u64; 14];
+        bitmap[0] = 0b101; // 1-bits at bit 0 and bit 2
+        // Block 1 (words 6..12) is entirely 0.
+        bitmap[12] = 1u64 << 5; // 1-bit at 12*64 + 5 = 773
+        let set_gap = SuccinctDomainSet::new(vec![], bitmap, vec![]);
+        assert_eq!(set_gap.total_ones, 3);
+        assert_eq!(set_gap.select_one_swar(0), Some(0));
+        assert_eq!(set_gap.select_one_swar(1), Some(2));
+        assert_eq!(set_gap.select_one_swar(2), Some(12 * 64 + 5));
+        assert_eq!(set_gap.select_one_swar(3), None);
+
+        // Unsorted inner sibling labels fall back to `matches_domain_generic` loop.
+        // Root has edge 'x' (node 1); node 1 has unsorted edges ['b', 'a'] (nodes 2, 3), both leaves.
+        // Bitmap: bit 0=0, bit 1=1 (root); bits 2,3=0, bit 4=1 (node 1); bit 5=1 (node 2); bit 6=1 (node 3).
+        let unsorted = SuccinctDomainSet::new(
+            vec![0b1100], // leaves at node_id 2 ("bx") and 3 ("ax")
+            vec![0b111_0010],
+            vec![b'x', b'b', b'a'],
+        );
+        assert!(!unsorted.labels_sorted);
+        assert!(!unsorted.labels_fast_valid);
+        assert!(unsorted.matches_domain("ax"));
+        assert!(unsorted.matches_domain("bx"));
+        assert!(!unsorted.matches_domain("cx"));
+        assert!(!unsorted.matches_domain("x"));
+    }
+
+    #[test]
+    fn srs_port_matcher_merges_and_matches() {
+        assert!(!SrsPortMatcher::from_parts(vec![], vec![]).matches(80));
+        // Malformed inverted range yields Empty -> never matches.
+        assert!(!SrsPortMatcher::from_parts(vec![], vec![(8000, 7000)]).matches(7500));
+
+        // Adjacent/overlapping singles and ranges coalesce into a single Range.
+        let merged = SrsPortMatcher::from_parts(vec![80, 81, 82], vec![(82, 90), (91, 100)]);
+        assert!(matches!(merged, SrsPortMatcher::Range(80, 100)));
+        assert!(!merged.matches(79));
+        assert!(merged.matches(80));
+        assert!(merged.matches(95));
+        assert!(merged.matches(100));
+        assert!(!merged.matches(101));
+
+        // > 8 disjoint ranges exercise binary search (`partition_point`).
+        let mut ranges = Vec::new();
+        for i in 0..12u16 {
+            ranges.push((i * 100 + 10, i * 100 + 20));
+        }
+        let many = SrsPortMatcher::from_parts(vec![5000], ranges);
+        assert!(matches!(many, SrsPortMatcher::Ranges(_)));
+        assert!(many.matches(10));
+        assert!(many.matches(15));
+        assert!(many.matches(20));
+        assert!(!many.matches(21));
+        assert!(many.matches(1115));
+        assert!(many.matches(5000));
+        assert!(!many.matches(5001));
+    }
+
+    #[test]
+    fn rule_set_has_dst_ip_cond_and_matches_any_ip() {
+        let domain_only = RuleSet::from_source_json(
+            br#"{"version":2,"rules":[{"domain_suffix":["example.com"]}]}"#,
+        )
+        .unwrap();
+        assert!(!domain_only.has_dst_ip_cond());
+
+        let ips = [
+            IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+        ];
+        let dom_query = SrsQuery {
+            domain: Some("www.example.com"),
+            domain_normalized: true,
+            ..SrsQuery::default()
+        };
+        assert!(!domain_only.matches_any_ip(&dom_query, &[]));
+        assert!(domain_only.matches_any_ip(&dom_query, &ips));
+
+        let nested_ip = RuleSet::from_source_json(
+            br#"{"version":2,"rules":[{"type":"logical","mode":"and","rules":[{"domain_suffix":["example.com"]},{"ip_cidr":["10.0.0.0/8"]}]}]}"#,
+        )
+        .unwrap();
+        assert!(nested_ip.has_dst_ip_cond());
+        assert!(nested_ip.matches_any_ip(&dom_query, &ips));
+        assert!(!nested_ip.matches_any_ip(&dom_query, &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]));
+
+        let mgr = RuleSetManager::new();
+        mgr.insert("dyn", Arc::new(domain_only));
+        let entry = mgr.entry("dyn").unwrap();
+        assert!(!entry.has_dst_ip_cond());
+        assert!(entry.matches_any_ip(&dom_query, &ips));
+
+        mgr.insert("dyn", Arc::new(nested_ip));
+        assert!(entry.has_dst_ip_cond());
+        assert!(entry.matches_any_ip(&dom_query, &ips));
+        assert!(!entry.matches_any_ip(&dom_query, &[IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))]));
+    }
+
+    #[test]
+    fn source_json_coalesces_sibling_pure_rules() {
+        let json = br#"{
+            "version": 2,
+            "rules": [
+                { "domain": ["a.example.com"] },
+                { "domain_suffix": ["b.example.com"] },
+                { "domain_keyword": ["kw-c"] },
+                { "ip_cidr": ["10.0.0.0/8"] },
+                { "ip_cidr": ["172.16.0.0/12"] },
+                { "ip_cidr": ["192.168.0.0/16"], "invert": true }
+            ]
+        }"#;
+        let rs = RuleSet::from_source_json(json).unwrap();
+        // 3 pure domain rules -> 1, 2 pure IP rules -> 1, 1 inverted IP rule -> 1.
+        assert_eq!(rs.rule_count(), 3);
+        assert!(rs.has_dst_ip_cond());
+        assert!(rs.matches_domain("a.example.com"));
+        assert!(rs.matches_domain("sub.b.example.com"));
+        assert!(rs.matches_domain("host-kw-c.test"));
+        assert!(rs.matches_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(rs.matches_ip(IpAddr::V4(Ipv4Addr::new(172, 20, 0, 1))));
+    }
+
+    #[test]
+    fn unsupported_or_empty_or_non_indexable_rules_never_become_match_all() {
+        let probe_query = SrsQuery {
+            domain: Some("example.com"),
+            dst_ip: Some(IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))),
+            src_ip: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))),
+            dst_port: 443,
+            src_port: 54321,
+            network: "udp",
+            protocol: "tls",
+            process_name: Some("curl"),
+            package_name: Some("com.example.app"),
+            ..SrsQuery::default()
+        };
+
+        // 1. Binary `.srs` with only ITEM_ADGUARD_DOMAIN
+        let mut p_adguard = Vec::new();
+        write_uvarint(&mut p_adguard, 1);
+        p_adguard.push(RULE_TYPE_DEFAULT);
+        p_adguard.push(ITEM_ADGUARD_DOMAIN);
+        p_adguard.push(1); // matcher version
+        write_uvarint(&mut p_adguard, 0); // leaves
+        write_uvarint(&mut p_adguard, 0); // bitmap
+        write_uvarint(&mut p_adguard, 0); // labels
+        p_adguard.push(ITEM_FINAL);
+        p_adguard.push(0);
+        let rs_adguard = RuleSet::from_srs_bytes(&wrap_srs(2, &p_adguard)).unwrap();
+        assert!(!rs_adguard.matches(&probe_query));
+
+        // 2. Binary `.srs` with only ITEM_QUERY_TYPE (both normal and inverted)
+        for invert in [0u8, 1u8] {
+            let mut p_qt = Vec::new();
+            write_uvarint(&mut p_qt, 1);
+            p_qt.push(RULE_TYPE_DEFAULT);
+            p_qt.push(ITEM_QUERY_TYPE);
+            write_uvarint(&mut p_qt, 1);
+            p_qt.extend_from_slice(&65u16.to_be_bytes());
+            p_qt.push(ITEM_FINAL);
+            p_qt.push(invert);
+            let rs_qt = RuleSet::from_srs_bytes(&wrap_srs(2, &p_qt)).unwrap();
+            assert!(
+                !rs_qt.matches(&probe_query),
+                "ITEM_QUERY_TYPE rule (invert={invert}) must fail closed"
+            );
+        }
+
+        // 3. Binary `.srs` with mixed ITEM_NETWORK ("udp") + ITEM_QUERY_TYPE
+        let mut p_mixed = Vec::new();
+        write_uvarint(&mut p_mixed, 1);
+        p_mixed.push(RULE_TYPE_DEFAULT);
+        p_mixed.push(ITEM_NETWORK);
+        write_str_list(&mut p_mixed, &["udp"]);
+        p_mixed.push(ITEM_QUERY_TYPE);
+        write_uvarint(&mut p_mixed, 1);
+        p_mixed.extend_from_slice(&65u16.to_be_bytes());
+        p_mixed.push(ITEM_FINAL);
+        p_mixed.push(0);
+        let rs_mixed = RuleSet::from_srs_bytes(&wrap_srs(2, &p_mixed)).unwrap();
+        assert!(!rs_mixed.matches(&probe_query));
+
+        // 4. Binary `.srs` with empty rule (both normal and inverted)
+        for invert in [0u8, 1u8] {
+            let mut p_empty = Vec::new();
+            write_uvarint(&mut p_empty, 1);
+            p_empty.push(RULE_TYPE_DEFAULT);
+            p_empty.push(ITEM_FINAL);
+            p_empty.push(invert);
+            let rs_empty = RuleSet::from_srs_bytes(&wrap_srs(2, &p_empty)).unwrap();
+            assert!(
+                !rs_empty.matches(&probe_query),
+                "empty binary rule (invert={invert}) must not match"
+            );
+        }
+
+        // 5. Binary `.srs` with non-indexable ITEM_DOMAIN v2 or empty ITEM_NETWORK
+        let mut p_non_idx = Vec::new();
+        write_uvarint(&mut p_non_idx, 2);
+        p_non_idx.push(RULE_TYPE_DEFAULT);
+        p_non_idx.push(ITEM_DOMAIN);
+        p_non_idx.push(2);
+        write_str_list(&mut p_non_idx, &[".", "a..b"]);
+        write_str_list(&mut p_non_idx, &[""]);
+        p_non_idx.push(ITEM_FINAL);
+        p_non_idx.push(0);
+        p_non_idx.push(RULE_TYPE_DEFAULT);
+        p_non_idx.push(ITEM_NETWORK);
+        write_str_list(&mut p_non_idx, &[""]);
+        p_non_idx.push(ITEM_FINAL);
+        p_non_idx.push(0);
+        let rs_non_idx = RuleSet::from_srs_bytes(&wrap_srs(2, &p_non_idx)).unwrap();
+        assert!(!rs_non_idx.matches(&probe_query));
+
+        // 6. Source JSON with unknown fields, non-indexable domains, empty network/protocol,
+        //    empty rules, inverted unsupported rules, and non-coalescing with pure IP/domain rules.
+        let json = br#"{
+            "version": 2,
+            "rules": [
+                { "query_type": ["HTTPS"] },
+                { "wifi_ssid": ["Office"], "invert": true },
+                { "network": ["udp"], "query_type": [65] },
+                { "ip_cidr": ["1.2.3.0/24"], "wifi_ssid": ["Office"] },
+                { "domain": ["example.com"], "process_path": ["/usr/bin/curl"] },
+                { "domain": ["."] },
+                { "domain_suffix": ["", "a..b"] },
+                { "network": [""] },
+                { "protocol": [""] },
+                {},
+                { "invert": true },
+                {
+                    "type": "logical",
+                    "mode": "or",
+                    "invert": true,
+                    "rules": [{ "wifi_ssid": ["Home"] }]
+                }
+            ]
+        }"#;
+        let rs_json = RuleSet::from_source_json(json).unwrap();
+        assert!(!rs_json.has_dst_ip_cond());
+        assert!(!rs_json.matches(&probe_query));
+        assert!(!rs_json.matches_any_ip(&probe_query, &[IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]));
+    }
+
+    #[test]
+    fn rule_set_and_entry_track_has_process_cond_across_swaps() {
+        let domain_only = RuleSet::from_source_json(
+            br#"{"version":2,"rules":[{"domain_suffix":["example.com"]}]}"#,
+        )
+        .unwrap();
+        assert!(!domain_only.has_process_cond());
+
+        let proc_json =
+            RuleSet::from_source_json(br#"{"version":2,"rules":[{"process_name":["curl"]}]}"#)
+                .unwrap();
+        assert!(proc_json.has_process_cond());
+
+        let pkg_nested = RuleSet::from_source_json(
+            br#"{"version":2,"rules":[{"type":"logical","mode":"and","rules":[{"network":["tcp"]},{"package_name":["org.mozilla.firefox"]}]}]}"#,
+        )
+        .unwrap();
+        assert!(pkg_nested.has_process_cond());
+
+        // Binary `.srs` with ITEM_PROCESS_NAME
+        let mut payload = Vec::new();
+        write_uvarint(&mut payload, 1);
+        payload.push(RULE_TYPE_DEFAULT);
+        payload.push(ITEM_PROCESS_NAME);
+        write_str_list(&mut payload, &["firefox"]);
+        payload.push(ITEM_FINAL);
+        payload.push(0);
+        let proc_bin = RuleSet::from_srs_bytes(&wrap_srs(2, &payload)).unwrap();
+        assert!(proc_bin.has_process_cond());
+
+        let mgr = RuleSetManager::new();
+        mgr.insert("proc-dyn", Arc::new(domain_only));
+        let entry = mgr.entry("proc-dyn").unwrap();
+        assert!(!entry.has_process_cond());
+
+        mgr.insert("proc-dyn", Arc::new(proc_json));
+        assert!(entry.has_process_cond());
+
+        mgr.insert("proc-dyn", Arc::new(pkg_nested));
+        assert!(entry.has_process_cond());
+
+        mgr.insert("proc-dyn", Arc::new(RuleSet::default()));
+        assert!(!entry.has_process_cond());
+    }
+
+    #[test]
+    fn binary_srs_port_ranges_decode_strings_and_reject_tag_21() {
+        // ITEM_PORT_RANGE and ITEM_SOURCE_PORT_RANGE encode `[]string` per sing-box spec.
+        let mut payload = Vec::new();
+        write_uvarint(&mut payload, 1);
+        payload.push(RULE_TYPE_DEFAULT);
+        payload.push(ITEM_PORT_RANGE);
+        write_str_list(&mut payload, &["80:90", "8000:"]);
+        payload.push(ITEM_SOURCE_PORT_RANGE);
+        write_str_list(&mut payload, &[":1024"]);
+        payload.push(ITEM_FINAL);
+        payload.push(0);
+
+        let rs = RuleSet::from_srs_bytes(&wrap_srs(2, &payload)).unwrap();
+        assert!(rs.matches(&SrsQuery {
+            dst_port: 85,
+            src_port: 512,
+            ..SrsQuery::default()
+        }));
+        assert!(rs.matches(&SrsQuery {
+            dst_port: 65535,
+            src_port: 1024,
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            dst_port: 85,
+            src_port: 1025,
+            ..SrsQuery::default()
+        }));
+        assert!(!rs.matches(&SrsQuery {
+            dst_port: 443,
+            src_port: 512,
+            ..SrsQuery::default()
+        }));
+
+        // Tag 21 does not exist in binary SRS v1-3 (collides with v4 NetworkInterfaceAddress).
+        let mut bad_tag = Vec::new();
+        write_uvarint(&mut bad_tag, 1);
+        bad_tag.push(RULE_TYPE_DEFAULT);
+        bad_tag.push(21);
+        write_str_list(&mut bad_tag, &["tls"]);
+        bad_tag.push(ITEM_FINAL);
+        bad_tag.push(0);
+        assert!(RuleSet::from_srs_bytes(&wrap_srs(3, &bad_tag)).is_err());
+    }
+
+    #[test]
+    fn decode_chunked_body_guards_against_overflow_and_bad_terminator() {
+        assert!(decode_chunked_body(b"FFFFFFFFFFFFFFFF\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"FFFFFFFFFFFFFFFE\r\nabc\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_body(b"3\r\nabcXX0\r\n\r\n").is_err());
+        assert_eq!(
+            decode_chunked_body(b"5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+    }
+
+    #[test]
+    fn logical_rule_nesting_depth_is_bounded() {
+        let build_nested_srs = |depth: usize| -> Vec<u8> {
+            let mut payload = Vec::new();
+            write_uvarint(&mut payload, 1);
+            for _ in 0..depth {
+                payload.push(RULE_TYPE_LOGICAL);
+                payload.push(LOGICAL_MODE_AND);
+                write_uvarint(&mut payload, 1);
+            }
+            payload.push(RULE_TYPE_DEFAULT);
+            payload.push(ITEM_PORT);
+            write_uvarint(&mut payload, 1);
+            payload.extend_from_slice(&443u16.to_be_bytes());
+            payload.push(ITEM_FINAL);
+            payload.push(0);
+            for _ in 0..depth {
+                payload.push(0); // invert = false
+            }
+            wrap_srs(2, &payload)
+        };
+
+        let ok_rs = RuleSet::from_srs_bytes(&build_nested_srs(MAX_RULE_DEPTH)).unwrap();
+        assert!(ok_rs.matches(&SrsQuery {
+            dst_port: 443,
+            ..SrsQuery::default()
+        }));
+        assert!(RuleSet::from_srs_bytes(&build_nested_srs(MAX_RULE_DEPTH + 1)).is_err());
+
+        // Also enforce MAX_RULE_DEPTH on JSON source rule-sets.
+        let mut nested_json = String::from(r#"{"version":2,"rules":["#);
+        for _ in 0..=MAX_RULE_DEPTH {
+            nested_json.push_str(r#"{"type":"logical","mode":"and","rules":["#);
+        }
+        nested_json.push_str(r#"{"port":[443]}"#);
+        for _ in 0..=MAX_RULE_DEPTH {
+            nested_json.push_str("]}");
+        }
+        nested_json.push_str("]}");
+        assert!(RuleSet::from_source_json(nested_json.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn deflate_dynamic_huffman_accepts_hdist_32() {
+        let mut bits = 0u64;
+        let mut nbits = 0u32;
+        let mut stream = Vec::new();
+        let mut push_bits = |val: u32, count: u32| {
+            bits |= u64::from(val) << nbits;
+            nbits += count;
+            while nbits >= 8 {
+                stream.push((bits & 0xFF) as u8);
+                bits >>= 8;
+                nbits -= 8;
+            }
+        };
+
+        push_bits(1, 1); // BFINAL = 1
+        push_bits(2, 2); // BTYPE = 10 (dynamic Huffman)
+        push_bits(0, 5); // HLIT = 257
+        push_bits(31, 5); // HDIST = 32 (max RFC 1951 value)
+        push_bits(14, 4); // HCLEN = 18
+
+        // Code-length alphabet lengths in CODE_LEN_ORDER:
+        // assign length 2 to symbols {0, 1, 2, 18} -> canonical reversed codes:
+        // sym 0 => 0b00, sym 1 => 0b10, sym 2 => 0b01, sym 18 => 0b11.
+        let cl_order = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1];
+        for sym in cl_order {
+            let len = if matches!(sym, 0 | 1 | 2 | 18) { 2 } else { 0 };
+            push_bits(len, 3);
+        }
+
+        // Literal/length lengths (257 entries):
+        // 0..65 = 0 (repeat 65 via sym 18), 65 ('A') = 2, 66 ('B') = 2,
+        // 67..256 = 0 (138 + 51 via sym 18), 256 (EOB) = 1.
+        push_bits(0b11, 2); // sym 18
+        push_bits(65 - 11, 7);
+        push_bits(0b01, 2); // sym 2 ('A' len=2)
+        push_bits(0b01, 2); // sym 2 ('B' len=2)
+        push_bits(0b11, 2); // sym 18
+        push_bits(138 - 11, 7);
+        push_bits(0b11, 2); // sym 18
+        push_bits(51 - 11, 7);
+        push_bits(0b10, 2); // sym 1 (EOB len=1)
+
+        // Distance lengths (32 entries): dist 0 = 1, dist 1..32 = 0 (including unused 30 and 31).
+        push_bits(0b10, 2); // sym 1 (dist 0 len=1)
+        push_bits(0b11, 2); // sym 18
+        push_bits(31 - 11, 7);
+
+        // Encoded data: 'A' (code 10 -> rev 01), 'B' (code 11 -> rev 11), EOB (code 0 -> rev 0).
+        push_bits(0b01, 2);
+        push_bits(0b11, 2);
+        push_bits(0b0, 1);
+        if nbits > 0 {
+            stream.push((bits & 0xFF) as u8);
+        }
+
+        let inflated = inflate_deflate(&stream, 64).unwrap();
+        assert_eq!(inflated, b"AB");
     }
 }

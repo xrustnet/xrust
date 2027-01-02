@@ -36,11 +36,15 @@ const MAX_READ_BACKLOG: usize = 256 * 1024;
 
 /// Socket reads start this small and grow while they keep filling it.
 const MIN_READ: usize = 4 * 1024;
-const MAX_READ: usize = 64 * 1024;
+/// Fits four full 16 KiB TLS 1.3 records (65,556 B) in one read and matches
+/// `MAX_WRITE`'s 80 KiB pool bucket.
+const MAX_READ: usize = 80 * 1024;
 
-const TLS_BUF_POOL_LIMIT: usize = 3;
+const TLS_BUF_POOL_LIMIT: usize = 8;
+const TLS_BUF_SMALL_MAX: usize = 32 * 1024;
 const TLS_BUF_MAX_CAP: usize = 96 * 1024;
 const TLS_BUF_BUCKET: usize = 16 * 1024;
+const TAIL_BUF_POOL_LIMIT: usize = 8;
 
 #[inline]
 fn align_tls_cap(min_cap: usize) -> usize {
@@ -90,20 +94,41 @@ fn ring_aead_is_faster() -> bool {
 }
 
 thread_local! {
-    static TLS_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled TLS buffers sized `16..=32 KiB` (handshake / small plaintext spill).
+    static TLS_SMALL_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled TLS buffers sized `> 32..=96 KiB` (bulk RX/TX records).
+    static TLS_LARGE_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled 1 KiB tail coalescing buffers so active streams avoid heap alloc/free
+    /// and stack zero-fill while idle streams hold 0 B.
+    static TAIL_BUF_POOL: std::cell::RefCell<Vec<Box<[u8; MIN_TAIL_RECORD]>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pop_matching_buf(
+    pool: &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<u8>>>>,
+    min_cap: usize,
+    allow_smaller: bool,
+) -> Option<Vec<u8>> {
+    pool.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+            Some(pool.swap_remove(idx))
+        } else if allow_smaller {
+            pool.pop()
+        } else {
+            None
+        }
+    })
 }
 
 fn take_tls_buf(min_cap: usize) -> Vec<u8> {
     let target = align_tls_cap(min_cap);
-    let reused = TLS_BUF_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
-            Some(pool.swap_remove(idx))
-        } else {
-            pool.pop()
-        }
-    });
-    if let Some(mut buf) = reused {
+    let pool = if target <= TLS_BUF_SMALL_MAX {
+        &TLS_SMALL_POOL
+    } else {
+        &TLS_LARGE_POOL
+    };
+    if let Some(mut buf) = pop_matching_buf(pool, min_cap, true) {
         buf.clear();
         if buf.capacity() < min_cap {
             buf.reserve_exact(target);
@@ -114,13 +139,16 @@ fn take_tls_buf(min_cap: usize) -> Vec<u8> {
 }
 
 /// Room for what is left of a record once the caller's buffer is full: a
-/// pooled buffer if one is free, else just enough. That rest waits for the
-/// caller's next read, which on a new flow comes only after its target has been
-/// dialled; a full-size buffer per flow then adds up across a burst of
-/// handshakes, and the heap keeps that peak.
+/// pooled small buffer if one is free, else just enough. Pulling from
+/// `TLS_SMALL_POOL` for `size <= 32 KiB` prevents plaintext spill from
+/// stealing 80 KiB bulk TX/RX buffers.
 fn take_plaintext_buf(size: usize) -> Vec<u8> {
-    TLS_BUF_POOL
-        .with(|pool| pool.borrow_mut().pop())
+    let pool = if size <= TLS_BUF_SMALL_MAX {
+        &TLS_SMALL_POOL
+    } else {
+        &TLS_LARGE_POOL
+    };
+    pop_matching_buf(pool, size, false)
         .map(|mut buf| {
             buf.clear();
             buf
@@ -130,14 +158,128 @@ fn take_plaintext_buf(size: usize) -> Vec<u8> {
 
 fn release_tls_buf(buf: &mut Vec<u8>) {
     let mut old = std::mem::take(buf);
-    if old.capacity() >= 16 * 1024 && old.capacity() <= TLS_BUF_MAX_CAP {
-        old.clear();
-        let _ = TLS_BUF_POOL.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.len() < TLS_BUF_POOL_LIMIT {
-                pool.push(old);
+    let cap = old.capacity();
+    if !(16 * 1024..=TLS_BUF_MAX_CAP).contains(&cap) {
+        return;
+    }
+    old.clear();
+    let pool = if cap <= TLS_BUF_SMALL_MAX {
+        &TLS_SMALL_POOL
+    } else {
+        &TLS_LARGE_POOL
+    };
+    let _ = pool.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < TLS_BUF_POOL_LIMIT {
+            pool.push(old);
+        }
+    });
+}
+
+fn take_tail_buf() -> Box<[u8; MIN_TAIL_RECORD]> {
+    TAIL_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Box::new([0u8; MIN_TAIL_RECORD]))
+}
+
+fn release_tail_buf(buf: Box<[u8; MIN_TAIL_RECORD]>) {
+    let _ = TAIL_BUF_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < TAIL_BUF_POOL_LIMIT {
+            pool.push(buf);
+        }
+    });
+}
+
+/// Guard holding a pooled `MIN_TAIL_RECORD` buffer during `seal_chunks`,
+/// automatically returning it to `TAIL_BUF_POOL` on drop unless reused.
+struct TailBufGuard(Option<Box<[u8; MIN_TAIL_RECORD]>>);
+
+impl Drop for TailBufGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            release_tail_buf(buf);
+        }
+    }
+}
+
+/// Pooled tail coalescing buffer holding `< MIN_TAIL_RECORD` bytes of plaintext
+/// between consecutive bulk writes (0 B when idle, zero stack zeroing).
+#[derive(Default)]
+struct TailPlain {
+    buf: Option<Box<[u8; MIN_TAIL_RECORD]>>,
+    len: usize,
+}
+
+impl TailPlain {
+    const fn new() -> Self {
+        Self { buf: None, len: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn take_buf(&mut self) -> Option<(TailBufGuard, usize)> {
+        let len = self.len;
+        self.len = 0;
+        let buf = self.buf.take()?;
+        if len == 0 {
+            release_tail_buf(buf);
+            return None;
+        }
+        Some((TailBufGuard(Some(buf)), len))
+    }
+
+    fn store_from_chunks(
+        &mut self,
+        reusable: Option<Box<[u8; MIN_TAIL_RECORD]>>,
+        chunks: &[&[u8]],
+        mut start: usize,
+        len: usize,
+    ) {
+        debug_assert!(len <= MIN_TAIL_RECORD);
+        let mut buf = reusable
+            .or_else(|| self.buf.take())
+            .unwrap_or_else(take_tail_buf);
+        let mut dst_pos = 0;
+        let mut remaining = len;
+        for &chunk in chunks {
+            if remaining == 0 {
+                break;
             }
-        });
+            if start >= chunk.len() {
+                start -= chunk.len();
+                continue;
+            }
+            let take = (chunk.len() - start).min(remaining);
+            buf[dst_pos..dst_pos + take].copy_from_slice(&chunk[start..start + take]);
+            dst_pos += take;
+            start = 0;
+            remaining -= take;
+        }
+        debug_assert_eq!(remaining, 0);
+        self.buf = Some(buf);
+        self.len = len;
+    }
+
+    fn release(&mut self) {
+        self.len = 0;
+        if let Some(buf) = self.buf.take() {
+            release_tail_buf(buf);
+        }
+    }
+}
+
+impl Drop for TailPlain {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -245,10 +387,18 @@ impl Input {
         needed: usize,
         max_read: Option<usize>,
     ) -> Poll<io::Result<usize>> {
+        if self.start == self.filled && self.start != 0 {
+            self.bytes.clear();
+            (self.start, self.record, self.end, self.filled) = (0, 0, 0, 0);
+        }
         let cap = self.bytes.capacity();
-        if self.record + needed.max(1) > cap || self.filled == cap {
+        if self.record + needed.max(1) > cap
+            || self.filled == cap
+            || (self.filled == 0 && max_read.is_none() && cap < self.target)
+        {
             let size = (self.record - self.start + needed).max(self.target);
             if self.start == self.filled && self.bytes.is_empty() {
+                release_tls_buf(&mut self.bytes);
                 self.bytes = take_tls_buf(size);
                 self.record = 0;
                 self.filled = 0;
@@ -351,6 +501,8 @@ struct KtlsMetadata {
     kx_group: Option<rustls::crypto::kx::NamedGroup>,
     alpn: Option<Box<str>>,
     server_name: Option<Box<str>>,
+    #[cfg(target_os = "linux")]
+    fd: std::os::fd::RawFd,
 }
 
 enum TlsState<Side: SideData> {
@@ -369,10 +521,11 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     plaintext_offset: usize,
     outgoing: PooledBuf,
     write_offset: usize,
-    tail_plain: Vec<u8>,
+    tail_plain: TailPlain,
     direct_read: Arc<AtomicBool>,
     direct_write: Arc<AtomicBool>,
     splice_boundary: Option<Arc<AtomicBool>>,
+    pending_read_err: Option<io::Error>,
     secret_extraction_enabled: bool,
     closing: bool,
 }
@@ -473,59 +626,125 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> TlsStream<ServerSide, Io> {
 
     /// `accept_masked` with optional server-side ECH decryption.
     ///
-    /// When `ech` is `Some` and `preface` contains an encrypted ClientHello that
-    /// decrypts cleanly, the outer ClientHello TLS record prefix is replaced
-    /// with the reconstructed inner ClientHello record before continuing the
-    /// TLS handshake. On `NotEch`, `FallbackToOuter`, or parse failure, the
+    /// When `ech` is `Some`, reads the full ClientHello TLS record(s) from
+    /// `socket` if `preface` is not yet complete, attempts ECH decryption, and
+    /// replaces the outer ClientHello TLS record prefix with the reconstructed
+    /// inner ClientHello record(s). Fatal post-decryption ECH errors emit a TLS
+    /// `illegal_parameter` alert and abort the handshake per draft-ietf-tls-esni-18 §7.1.
+    /// On `NotEch` or `FallbackToOuter` (GREASE / unknown `config_id`), the
     /// handshake continues with the original outer `preface`.
     pub async fn accept_ech(
-        socket: Io,
+        mut socket: Io,
         config: Arc<ServerConfig>,
         mut preface: Vec<u8>,
         fragment: Option<&Fragment>,
         ech: Option<&crate::ech_server::EchServerConfig>,
     ) -> io::Result<Self> {
-        if let Some(ech_cfg) = ech
-            && let Ok(Some(inner_tls_record)) =
-                ech_cfg.process_client_hello_for_tls_record(&preface)
-        {
-            let outer_record_len = if preface.len() >= HEADER_SIZE && preface[0] == 0x16 {
-                let len = HEADER_SIZE + usize::from(u16::from_be_bytes([preface[3], preface[4]]));
-                len.min(preface.len())
-            } else {
-                preface.len()
-            };
-            let mut replaced = Vec::with_capacity(
-                inner_tls_record.len() + preface.len().saturating_sub(outer_record_len),
-            );
-            replaced.extend_from_slice(&inner_tls_record);
-            replaced.extend_from_slice(&preface[outer_record_len..]);
-            preface = replaced;
+        if let Some(ech_cfg) = ech {
+            const MAX_ECH_CLIENT_HELLO_BYTES: usize = 128 * 1024;
+            while preface.len() < MAX_ECH_CLIENT_HELLO_BYTES {
+                match crate::ech_server::outer_client_hello_record_len(&preface) {
+                    Ok(Some(_)) => break,
+                    Ok(None) => {
+                        preface.reserve(4096);
+                        let n =
+                            tokio::io::AsyncReadExt::read_buf(&mut socket, &mut preface).await?;
+                        if n == 0 {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            if !preface.is_empty() {
+                match ech_cfg.process_client_hello_for_tls_records(&preface) {
+                    Ok(Some((inner_tls_records, outer_record_len))) => {
+                        let outer_len = outer_record_len.min(preface.len());
+                        let mut replaced = Vec::with_capacity(
+                            inner_tls_records.len() + preface.len().saturating_sub(outer_len),
+                        );
+                        replaced.extend_from_slice(&inner_tls_records);
+                        replaced.extend_from_slice(&preface[outer_len..]);
+                        preface = replaced;
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        // draft-ietf-tls-esni-18 §7.1: post-decryption inner ClientHello
+                        // errors MUST terminate the handshake with a fatal TLS alert.
+                        const FATAL_ILLEGAL_PARAMETER_ALERT: [u8; 7] =
+                            [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 47];
+                        let _ = socket.write_all(&FATAL_ILLEGAL_PARAMETER_ALERT).await;
+                        let _ = socket.flush().await;
+                        return Err(io::Error::new(ErrorKind::InvalidData, err));
+                    }
+                }
+            }
         }
         Self::accept_masked(socket, config, preface, fragment).await
     }
 
     /// The first bytes from the client, still unread afterwards.
     pub async fn peek(&mut self) -> io::Result<&[u8]> {
-        while self.plaintext_offset == self.plaintext.len() {
+        self.peek_at_least(1).await
+    }
+
+    /// Ensures at least `min_bytes` of decrypted plaintext are buffered (or EOF
+    /// is reached), leaving all bytes unread for subsequent `AsyncRead` calls.
+    ///
+    /// Used by fallback classifiers when a client fragments its initial VLESS
+    /// header or HTTP request line across multiple small TLS records.
+    pub async fn peek_at_least(&mut self, min_bytes: usize) -> io::Result<&[u8]> {
+        let target = min_bytes.min(1024);
+        while self.plaintext.len() - self.plaintext_offset < target {
+            if let Some(err) = self.pending_read_err.take() {
+                if self.plaintext_offset < self.plaintext.len() {
+                    self.pending_read_err = Some(err);
+                    break;
+                }
+                return Err(err);
+            }
             if matches!(self.conn, TlsState::Ktls(_)) {
+                if self.input.closed {
+                    break;
+                }
+                if self.plaintext_offset == self.plaintext.len() {
+                    self.plaintext.clear();
+                    self.plaintext_offset = 0;
+                }
                 if self.plaintext.capacity() == 0 {
                     self.plaintext.0 = take_tls_buf(MIN_READ);
+                } else if self.plaintext.capacity() == self.plaintext.len() {
+                    let needed = (target - (self.plaintext.len() - self.plaintext_offset)).max(256);
+                    self.plaintext.reserve(needed);
                 }
-                self.plaintext.clear();
-                self.plaintext_offset = 0;
                 let got = std::future::poll_fn(|cx| {
-                    let spare = self.plaintext.spare_capacity_mut();
-                    let mut buf = ReadBuf::uninit(spare);
-                    ready!(Pin::new(&mut self.socket).poll_read(cx, &mut buf))?;
-                    Poll::Ready(Ok::<usize, io::Error>(buf.filled().len()))
+                    let mut tmp = [0u8; 1024];
+                    let cap = tmp.len().min(
+                        self.plaintext
+                            .capacity()
+                            .saturating_sub(self.plaintext.len())
+                            .max(1),
+                    );
+                    let mut buf = ReadBuf::new(&mut tmp[..cap]);
+                    ready!(self.poll_read_ktls(cx, &mut buf))?;
+                    let filled = buf.filled();
+                    let n = filled.len();
+                    if n > 0 {
+                        self.plaintext.extend_from_slice(filled);
+                    }
+                    Poll::Ready(Ok::<usize, io::Error>(n))
                 })
                 .await?;
-                // SAFETY: `poll_read` initialized `got` bytes at the start of `spare`.
-                unsafe {
-                    self.plaintext.set_len(got);
+                if got == 0 {
+                    break;
                 }
-                break;
+                continue;
+            }
+            if matches!(self.conn, TlsState::Failed) {
+                return Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    "kTLS activation failed after secret extraction",
+                ));
             }
             std::future::poll_fn(|cx| self.poll_flush_pending(cx)).await?;
             if !std::future::poll_fn(|cx| self.poll_record(cx)).await? {
@@ -621,6 +840,8 @@ impl<Side: SideData, Io> TlsStream<Side, Io> {
         };
         if conn.is_handshaking()
             || self.closing
+            || self.input.closed
+            || self.input.eof
             || self.direct_read.load(Ordering::Relaxed)
             || self.direct_write.load(Ordering::Relaxed)
             || self.input.pending() != 0
@@ -790,22 +1011,25 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
     /// Attempts to extract TLS traffic secrets from `rustls::Connection` and
     /// install bidirectional Linux kTLS (`TLS_TX` + `TLS_RX`) on `self.socket`.
     ///
-    /// Returns `true` when bidirectional kTLS is active. On non-Linux hosts,
-    /// unsupported kernels/ciphers, or when userspace buffers are non-empty,
-    /// returns `false` without consuming `rustls::Connection` so the stream
-    /// stays in userspace TLS.
+    /// Returns:
+    /// - `Ok(true)` when bidirectional kTLS is active.
+    /// - `Ok(false)` when preconditions are not met BEFORE consuming
+    ///   `rustls::Connection` (stream remains intact in userspace TLS).
+    /// - `Err(_)` when secret extraction already consumed `rustls::Connection`
+    ///   and kTLS installation failed (stream is now in `TlsState::Failed` and
+    ///   callers should abort the connection).
     ///
     /// **Safety**: Callers MUST NEVER invoke this on REALITY or Vision streams.
-    pub fn try_activate_ktls(&mut self) -> bool {
+    pub fn try_activate_ktls_checked(&mut self) -> io::Result<bool> {
         if !self.can_attempt_ktls() {
-            return false;
+            return Ok(false);
         }
         let meta = match &self.conn {
             TlsState::Userspace(conn) => {
                 let (Some(version), Some(cipher_suite)) =
                     (conn.protocol_version(), conn.negotiated_cipher_suite())
                 else {
-                    return false;
+                    return Ok(false);
                 };
                 KtlsMetadata {
                     version,
@@ -818,13 +1042,15 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
                         .and_then(|protocol| std::str::from_utf8(protocol.as_ref()).ok())
                         .map(Box::<str>::from),
                     server_name: conn.side().extract_server_name(),
+                    #[cfg(target_os = "linux")]
+                    fd: std::os::fd::AsRawFd::as_raw_fd(&self.socket),
                 }
             }
-            _ => return false,
+            _ => return Ok(false),
         };
 
         let TlsState::Userspace(conn) = std::mem::replace(&mut self.conn, TlsState::Failed) else {
-            return false;
+            return Ok(false);
         };
 
         let secrets = match (*conn).dangerous_extract_secrets() {
@@ -834,7 +1060,10 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
                     "transport/internet/tls",
                     &format!("kTLS secret extraction failed: {err}"),
                 );
-                return false;
+                return Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("kTLS secret extraction failed: {err}"),
+                ));
             }
         };
 
@@ -848,14 +1077,12 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
                 }
                 self.outgoing.release();
                 self.write_offset = 0;
-                if self.tail_plain.capacity() > 0 {
-                    self.tail_plain = Vec::new();
-                }
+                self.tail_plain.release();
                 self.conn = TlsState::Ktls(Box::new(meta));
                 if let Some(at_boundary) = &self.splice_boundary {
                     at_boundary.store(self.read_boundary(), Ordering::Relaxed);
                 }
-                true
+                Ok(true)
             }
             Ok(state) => {
                 crate::ktls::latch_cipher_unsupported(meta.version, meta.cipher_suite);
@@ -867,16 +1094,29 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
                         meta.cipher_suite.suite()
                     ),
                 );
-                false
+                Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("kTLS did not activate bidirectionally ({state:?})"),
+                ))
             }
             Err(err) => {
                 crate::log::warn(
                     "transport/internet/tls",
                     &format!("kTLS socket configuration failed: {err}"),
                 );
-                false
+                Err(io::Error::new(
+                    ErrorKind::BrokenPipe,
+                    format!("kTLS socket configuration failed: {err}"),
+                ))
             }
         }
+    }
+
+    /// Convenience wrapper around [`Self::try_activate_ktls_checked`].
+    ///
+    /// **Safety**: Callers MUST NEVER invoke this on REALITY or Vision streams.
+    pub fn try_activate_ktls(&mut self) -> bool {
+        self.try_activate_ktls_checked().unwrap_or(false)
     }
 }
 
@@ -897,10 +1137,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             plaintext_offset: 0,
             outgoing: PooledBuf(outgoing),
             write_offset: 0,
-            tail_plain: Vec::new(),
+            tail_plain: TailPlain::new(),
             direct_read: Arc::new(AtomicBool::new(false)),
             direct_write: Arc::new(AtomicBool::new(false)),
             splice_boundary: None,
+            pending_read_err: None,
             secret_extraction_enabled,
             closing: false,
         };
@@ -1028,8 +1269,10 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
                 return Poll::Ready(Ok(false));
             }
         };
-        self.plaintext.clear();
-        self.plaintext_offset = 0;
+        if self.plaintext_offset == self.plaintext.len() {
+            self.plaintext.clear();
+            self.plaintext_offset = 0;
+        }
         input.end = input.record + size;
         let end = input.end;
         let TlsState::Userspace(conn) = &mut self.conn else {
@@ -1062,7 +1305,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
         }
         drop(handler);
+        // Preserve the Input invariant (`start <= record <= filled`) even when
+        // `handler`'s drop discarded coalesced bytes before returning a TLS error.
+        self.input.record = self.input.record.max(self.input.start);
         if let Some(error) = tls_err {
+            self.input.record = end;
             if self.write_offset < self.outgoing.len()
                 && let Poll::Ready(Ok(written)) =
                     Pin::new(&mut self.socket).poll_write(cx, &self.outgoing[self.write_offset..])
@@ -1080,6 +1327,65 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             )));
         }
         Poll::Ready(Ok(true))
+    }
+
+    /// Reads from a Linux kTLS-offloaded socket, handling TLS control records
+    /// (`NewSessionTicket`, `close_notify`, fatal alerts, `KeyUpdate`) that
+    /// cause plain `read(2)` to fail with `EIO`/`EINVAL`.
+    fn poll_read_ktls(
+        &mut self,
+        cx: &mut Context<'_>,
+        dst: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.input.closed {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            match Pin::new(&mut self.socket).poll_read(cx, dst) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => return Poll::Ready(Ok(())),
+                Poll::Ready(Err(err)) => {
+                    #[cfg(target_os = "linux")]
+                    if crate::ktls::is_ktls_control_record_err(&err)
+                        && let TlsState::Ktls(meta) = &self.conn
+                    {
+                        let mut ctrl_buf = [0u8; 4096];
+                        match crate::ktls::recv_ktls_record_fd(meta.fd, &mut ctrl_buf) {
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
+                            Err(e) => return Poll::Ready(Err(e)),
+                            Ok((0, _)) => {
+                                self.input.closed = true;
+                                return Poll::Ready(Ok(()));
+                            }
+                            Ok((n, rec_type)) => {
+                                match crate::ktls::classify_ktls_record(rec_type, &ctrl_buf[..n]) {
+                                    crate::ktls::KtlsRecordAction::Data => {
+                                        let take = dst.remaining().min(n);
+                                        dst.put_slice(&ctrl_buf[..take]);
+                                        if take < n {
+                                            if self.plaintext.capacity() == 0 {
+                                                self.plaintext.0 = take_plaintext_buf(n - take);
+                                            }
+                                            self.plaintext.extend_from_slice(&ctrl_buf[take..n]);
+                                        }
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    crate::ktls::KtlsRecordAction::Ignore => continue,
+                                    crate::ktls::KtlsRecordAction::CloseNotify => {
+                                        self.input.closed = true;
+                                        return Poll::Ready(Ok(()));
+                                    }
+                                    crate::ktls::KtlsRecordAction::Error(ctrl_err) => {
+                                        return Poll::Ready(Err(ctrl_err));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Poll::Ready(Err(err));
+                }
+            }
+        }
     }
 
     /// Encrypts any held `tail_plain` followed by the first `size` bytes of
@@ -1118,24 +1424,15 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
         }
 
-        let mut tail_stack = [0u8; MIN_TAIL_RECORD];
-        let tail_overflow: Vec<u8>;
-        let tail_slice: &[u8] = if self.tail_plain.is_empty() {
-            &[]
-        } else if self.tail_plain.len() <= MIN_TAIL_RECORD {
-            let n = self.tail_plain.len();
-            tail_stack[..n].copy_from_slice(&self.tail_plain);
-            self.tail_plain.clear();
-            &tail_stack[..n]
-        } else {
-            tail_overflow = std::mem::take(&mut self.tail_plain);
-            &tail_overflow[..]
-        };
+        let mut held = self.tail_plain.take_buf();
+        let tail_len = held.as_ref().map_or(0, |(_, n)| *n);
 
         let mut all_chunks: [&[u8]; MAX_WRITE_SLICES + 1] = [&[]; MAX_WRITE_SLICES + 1];
         let mut count = 0;
-        if !tail_slice.is_empty() {
-            all_chunks[count] = tail_slice;
+        if let Some((ref guard, n)) = held
+            && let Some(ref buf) = guard.0
+        {
+            all_chunks[count] = &buf[..n];
             count += 1;
         }
         for &chunk in chunks {
@@ -1171,7 +1468,12 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         let rem = total - start;
         if rem > 0 {
             if allow_tail_hold && start > 0 && rem < MIN_TAIL_RECORD {
-                copy_chunk_range(active_chunks, start, rem, &mut self.tail_plain);
+                // `start >= WRITE_RECORD > MIN_TAIL_RECORD >= tail_len`, so the
+                // new tail lies strictly inside `chunks` and we can reuse `held`.
+                let chunks_start = start - tail_len;
+                let reusable = held.take().and_then(|(mut guard, _)| guard.0.take());
+                self.tail_plain
+                    .store_from_chunks(reusable, chunks, chunks_start, rem);
             } else {
                 let end = total;
                 let plaintext = match active_chunks {
@@ -1193,9 +1495,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if !self.tail_plain.is_empty() {
             self.seal_chunks(&[], 0, false)?;
         }
-        if self.tail_plain.capacity() > 0 {
-            self.tail_plain = Vec::new();
-        }
+        self.tail_plain.release();
         Ok(())
     }
 
@@ -1203,9 +1503,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if self.direct_write.load(Ordering::Relaxed) {
             // The wire now carries the inner stream; an outer record would corrupt it.
             // Release now-dead TLS write buffers back to the pool so Vision direct connections stay slim.
-            if self.tail_plain.capacity() > 0 {
-                self.tail_plain = Vec::new();
-            }
+            self.tail_plain.release();
             if self.outgoing.capacity() > 0 {
                 self.outgoing.release();
             }
@@ -1230,24 +1528,6 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
     }
 }
 
-fn copy_chunk_range(chunks: &[&[u8]], mut start: usize, mut remaining: usize, dst: &mut Vec<u8>) {
-    dst.reserve(remaining);
-    for &chunk in chunks {
-        if remaining == 0 {
-            break;
-        }
-        if start >= chunk.len() {
-            start -= chunk.len();
-            continue;
-        }
-        let take = (chunk.len() - start).min(remaining);
-        dst.extend_from_slice(&chunk[start..start + take]);
-        start = 0;
-        remaining -= take;
-    }
-    debug_assert_eq!(remaining, 0);
-}
-
 impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<Side, Io> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -1270,9 +1550,14 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
                 return Poll::Ready(Ok(()));
             }
         }
+        if dst.filled().len() == start
+            && let Some(err) = this.pending_read_err.take()
+        {
+            return Poll::Ready(Err(err));
+        }
         match &this.conn {
             TlsState::Ktls(_) => {
-                let res = Pin::new(&mut this.socket).poll_read(cx, dst);
+                let res = this.poll_read_ktls(cx, dst);
                 this.note_boundary();
                 return res;
             }
@@ -1333,8 +1618,11 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for T
         {
             match this.poll_record_into(cx, Some(dst)) {
                 Poll::Ready(Ok(true)) => {}
-                // Reported by the next call, after what was decrypted is taken.
-                Poll::Ready(Err(_) | Ok(false)) | Poll::Pending => break,
+                Poll::Ready(Ok(false)) | Poll::Pending => break,
+                Poll::Ready(Err(err)) => {
+                    this.pending_read_err = Some(err);
+                    break;
+                }
             }
         }
         this.note_boundary();
@@ -1432,16 +1720,14 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             ))),
             TlsState::Userspace(_) => {
                 if stream.direct_write.load(Ordering::Relaxed) {
-                    if stream.tail_plain.capacity() > 0 {
-                        stream.tail_plain = Vec::new();
-                    }
+                    stream.tail_plain.release();
                 } else {
                     stream.flush_tail_plain()?;
                 }
                 ready!(stream.poll_flush_pending(cx))?;
                 stream.outgoing.release();
                 stream.write_offset = 0;
-                Poll::Ready(Ok(()))
+                Pin::new(&mut stream.socket).poll_flush(cx)
             }
         }
     }
@@ -1449,8 +1735,15 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let stream = &mut *self;
         match &stream.conn {
-            TlsState::Ktls(_) => {
-                stream.closing = true;
+            TlsState::Ktls(meta) => {
+                if !stream.closing {
+                    #[cfg(target_os = "linux")]
+                    {
+                        let _ = crate::ktls::send_ktls_close_notify_fd(meta.fd);
+                    }
+                    let _ = meta;
+                    stream.closing = true;
+                }
                 return Pin::new(&mut stream.socket).poll_shutdown(cx);
             }
             TlsState::Failed => {
@@ -1462,9 +1755,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             TlsState::Userspace(_) => {}
         }
         if stream.direct_write.load(Ordering::Relaxed) {
-            if stream.tail_plain.capacity() > 0 {
-                stream.tail_plain = Vec::new();
-            }
+            stream.tail_plain.release();
         } else if !stream.closing {
             stream.flush_tail_plain()?;
             if let TlsState::Userspace(conn) = &mut stream.conn {
@@ -2104,12 +2395,14 @@ mod receive_tests {
         );
         server.plaintext.clear();
 
-        server.tail_plain = vec![4, 5, 6];
+        server
+            .tail_plain
+            .store_from_chunks(None, &[&[4, 5, 6]], 0, 3);
         assert!(
             !server.can_extract_ktls_preconditions(),
             "unsealed tail_plain MUST block kTLS activation"
         );
-        server.tail_plain.clear();
+        server.tail_plain.release();
 
         // 3. Attempting activation on non-Linux falls back cleanly to userspace TLS;
         //    on Linux with kernel kTLS support, activates bidirectionally and transfers data.
@@ -2352,5 +2645,173 @@ mod receive_tests {
             [WRITE_RECORD, WRITE_RECORD, WRITE_RECORD, WRITE_RECORD]
         );
         assert_eq!(lengths.len(), 5, "expected 4 full records + close_notify");
+    }
+
+    /// HIGH-4 regression: `TlsStream::poll_flush` in Userspace mode must flush
+    /// the wrapped `socket` (otherwise nested buffered transports deadlock).
+    #[tokio::test]
+    async fn userspace_poll_flush_forwards_to_inner_socket() {
+        struct FlushCounter<S> {
+            inner: S,
+            flushes: Arc<AtomicUsize>,
+        }
+        impl<S: AsyncRead + Unpin> AsyncRead for FlushCounter<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl<S: AsyncWrite + Unpin> AsyncWrite for FlushCounter<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                self.flushes.fetch_add(1, Ordering::Relaxed);
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_flushes = Arc::new(AtomicUsize::new(0));
+        let counted_server = FlushCounter {
+            inner: server_io,
+            flushes: Arc::clone(&server_flushes),
+        };
+        let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+        let certified =
+            rcgen::generate_simple_self_signed(vec!["example.test".to_owned()]).unwrap();
+        let certificate = certified.cert.der().clone();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            certified.signing_key.serialize_der(),
+        ));
+        let server_cfg = Arc::new(
+            ServerConfig::builder(provider.clone())
+                .with_no_client_auth()
+                .with_single_cert(
+                    Arc::new(Identity::from_cert_chain(vec![certificate.clone()]).unwrap()),
+                    key,
+                )
+                .unwrap(),
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(certificate).unwrap();
+        let client_cfg = Arc::new(
+            ClientConfig::builder(provider)
+                .with_root_certificates(roots)
+                .with_no_client_auth()
+                .unwrap(),
+        );
+        let name = ServerName::try_from("example.test").unwrap();
+        let (mut server, mut client) = tokio::try_join!(
+            TlsStream::accept(counted_server, server_cfg, Vec::new()),
+            TlsStream::connect(client_io, client_cfg, name),
+        )
+        .unwrap();
+
+        let before = server_flushes.load(Ordering::Relaxed);
+        server.write_all(b"ping").await.unwrap();
+        server.flush().await.unwrap();
+        let after = server_flushes.load(Ordering::Relaxed);
+        assert!(
+            after > before,
+            "TlsStream::poll_flush must forward to inner socket (before={before}, after={after})"
+        );
+
+        let mut got = [0u8; 4];
+        client.read_exact(&mut got).await.unwrap();
+        assert_eq!(&got, b"ping");
+    }
+
+    /// CRIT-3 regression: when a coalesced read encounters a valid record
+    /// followed by a corrupt/invalid TLS record in the same segment, the first
+    /// `poll_read` returns the valid plaintext and the next `poll_read` returns
+    /// the stored TLS error without violating `input.start <= input.record`.
+    #[tokio::test]
+    async fn coalesced_record_error_preserves_input_invariant_and_reports_error() {
+        let (mut server, mut client, _) = pair().await;
+        // Write one valid application record and flush it to the wire.
+        client.write_all(b"valid-app-data").await.unwrap();
+        client.flush().await.unwrap();
+        // Append a corrupt TLS 1.3 ciphertext record directly on the raw TCP socket
+        // right behind the valid record so both arrive in one read-ahead fill.
+        let mut corrupt_record = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+        corrupt_record.extend_from_slice(&[0xAB; 32]);
+        client.socket.write_all(&corrupt_record).await.unwrap();
+        client.socket.flush().await.unwrap();
+
+        // Give TCP loopback a moment to coalesce both records into the kernel RX buffer.
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+
+        let mut buf = [0u8; 1024];
+        let n = server.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"valid-app-data");
+        assert!(
+            server.input.start <= server.input.record,
+            "Input invariant violated: start={} > record={}",
+            server.input.start,
+            server.input.record
+        );
+
+        let err = server
+            .read(&mut buf)
+            .await
+            .expect_err("next read must surface the stored TLS error");
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+    }
+
+    /// HIGH-3 regression: `can_extract_ktls_preconditions` must return `false`
+    /// once `input.closed` (close_notify) or `input.eof` has been observed.
+    #[tokio::test]
+    async fn ktls_preconditions_reject_closed_or_eof_input() {
+        let (mut server, _client, _) = pair().await;
+        server.secret_extraction_enabled = true;
+        assert!(server.can_extract_ktls_preconditions());
+
+        server.input.closed = true;
+        assert!(!server.can_extract_ktls_preconditions());
+        server.input.closed = false;
+
+        server.input.eof = true;
+        assert!(!server.can_extract_ktls_preconditions());
+    }
+
+    /// HIGH-6 regression: `peek_at_least` accumulates plaintext across multiple
+    /// fragmented TLS records while keeping all bytes unread for `AsyncRead`.
+    #[tokio::test]
+    async fn peek_at_least_accumulates_fragmented_records() {
+        let (mut server, mut client, _) = pair().await;
+        let part1 = [0x00u8; 10];
+        let part2 = [0x42u8; 12];
+        let write_task = tokio::spawn(async move {
+            client.write_all(&part1).await.unwrap();
+            client.flush().await.unwrap();
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            client.write_all(&part2).await.unwrap();
+            client.flush().await.unwrap();
+            client
+        });
+
+        let peeked = server.peek_at_least(18).await.unwrap().to_vec();
+        assert_eq!(peeked.len(), 22);
+        assert_eq!(&peeked[..10], &part1);
+        assert_eq!(&peeked[10..], &part2);
+
+        let mut read_back = vec![0u8; 22];
+        server.read_exact(&mut read_back).await.unwrap();
+        assert_eq!(read_back, peeked);
+        let _ = write_task.await.unwrap();
     }
 }

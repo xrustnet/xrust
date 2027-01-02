@@ -115,7 +115,7 @@ impl Encoder {
                 return self.finish_tls_padding_into(data, split, out);
             }
             if self.tls_record_remaining > 0 && self.tls_record_is_app_data {
-                out.reserve(estimate_padded_cap(data.len()));
+                reserve_padded(out, estimate_padded_cap(data.len()));
                 for_each_reshaped(data, |buffer, _| {
                     self.pad(out, buffer, CONTINUE, true);
                 });
@@ -125,7 +125,7 @@ impl Encoder {
                 };
             }
         }
-        out.reserve(estimate_padded_cap(data.len()));
+        reserve_padded(out, estimate_padded_cap(data.len()));
         let long = self.is_tls;
         let mut stopped = false;
         for_each_reshaped(data, |buffer, is_last| {
@@ -241,7 +241,7 @@ impl Encoder {
         } else {
             estimate_padded_cap(prefix_len) + (data.len() - prefix_len)
         };
-        out.reserve(reserve);
+        reserve_padded(out, reserve);
         let mut first = true;
         for_each_reshaped(&data[..prefix_len], |buffer, is_last| {
             let command = match (is_last, self.direct_allowed) {
@@ -278,7 +278,7 @@ impl Encoder {
                     i64::from(u16::from_be_bytes([buffer[3], buffer[4]])) + 5;
                 self.tls12_or_above = true;
                 self.is_tls = true;
-                if buffer.len() >= 79 && self.remaining_server_hello >= 79 {
+                if buffer.len() >= 46 && self.remaining_server_hello >= 46 {
                     let offset = 44 + usize::from(buffer[43]);
                     if let Some(suite) = buffer.get(offset..offset + 2) {
                         self.cipher = u16::from_be_bytes([suite[0], suite[1]]);
@@ -316,7 +316,7 @@ impl Encoder {
         let pl = (padding as u16).to_be_bytes();
         let header = [command, cl[0], cl[1], pl[0], pl[1]];
         let user_len = if self.user.is_some() { 16 } else { 0 };
-        out.reserve(user_len + header.len() + content.len() + padding);
+        reserve_padded(out, user_len + header.len() + content.len() + padding);
         if let Some(user) = self.user.take() {
             out.extend_from_slice(user.as_bytes());
         }
@@ -371,11 +371,18 @@ fn complete_record_prefix(data: &[u8]) -> usize {
     pos
 }
 
+#[inline]
+fn reserve_padded(out: &mut Vec<u8>, additional: usize) {
+    if out.capacity() - out.len() < additional {
+        out.reserve_exact(additional);
+    }
+}
+
 fn estimate_padded_cap(data_len: usize) -> usize {
     if data_len < MAX_CONTENT {
         data_len + 21 + SEED[1] + SEED[2]
     } else {
-        data_len + 2 * BUFFER
+        data_len + data_len.div_ceil(BUFFER) * (2 * (5 + SEED[3])) + 21 + SEED[1] + SEED[2]
     }
 }
 
@@ -411,6 +418,8 @@ fn for_each_reshaped<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8], bool)) {
 /// (`XtlsUnpadding` + `VisionReader.ReadMultiBuffer`).
 pub struct Decoder {
     user: [u8; 16],
+    prefix_buf: [u8; 21],
+    prefix_len: usize,
     within_padding_buffers: bool,
     switch_to_direct_copy: bool,
     remaining_command: i32,
@@ -423,6 +432,8 @@ impl Decoder {
     pub fn new(user: Uuid) -> Self {
         Self {
             user: *user.as_bytes(),
+            prefix_buf: [0; 21],
+            prefix_len: 0,
             within_padding_buffers: true,
             switch_to_direct_copy: false,
             remaining_command: -1,
@@ -457,14 +468,56 @@ impl Decoder {
             && self.remaining_content == -1
             && self.remaining_padding == -1
         {
-            if input.len() >= 21 && input[..16] == self.user {
-                input = &input[16..];
-                self.remaining_command = 5;
+            if self.prefix_len == 0 && input.len() >= 21 {
+                if input[..16] == self.user {
+                    input = &input[16..];
+                    self.remaining_command = 5;
+                } else {
+                    out.extend_from_slice(input);
+                    return;
+                }
             } else {
-                out.extend_from_slice(input);
+                let need = 21 - self.prefix_len;
+                let take = need.min(input.len());
+                self.prefix_buf[self.prefix_len..self.prefix_len + take]
+                    .copy_from_slice(&input[..take]);
+                self.prefix_len += take;
+                input = &input[take..];
+
+                let check = self.prefix_len.min(16);
+                if self.prefix_buf[..check] != self.user[..check] {
+                    out.extend_from_slice(&self.prefix_buf[..self.prefix_len]);
+                    self.prefix_len = 0;
+                    out.extend_from_slice(input);
+                    return;
+                }
+                if self.prefix_len < 21 {
+                    return;
+                }
+                let header = [
+                    self.prefix_buf[16],
+                    self.prefix_buf[17],
+                    self.prefix_buf[18],
+                    self.prefix_buf[19],
+                    self.prefix_buf[20],
+                ];
+                self.prefix_len = 0;
+                self.remaining_command = 5;
+                self.decode_frames(&header, out);
+                if !input.is_empty() {
+                    if self.switch_to_direct_copy || !self.within_padding_buffers {
+                        out.extend_from_slice(input);
+                    } else {
+                        self.decode_frames(input, out);
+                    }
+                }
                 return;
             }
         }
+        self.decode_frames(input, out);
+    }
+
+    fn decode_frames(&mut self, mut input: &[u8], out: &mut Vec<u8>) {
         while !input.is_empty() {
             if self.remaining_command == 5 && input.len() >= 5 {
                 self.current_command = input[0];
@@ -682,7 +735,7 @@ mod tests {
             &mut padded,
             &mut encoder,
             Some(direct),
-            Some((Arc::new(origin.into_std()?), meter)),
+            Some((crate::splice::SharedTcp::new(origin.into_std()?), meter)),
             &progress,
         );
         tokio::time::timeout(std::time::Duration::from_secs(3), async {
@@ -881,5 +934,90 @@ mod tests {
         let mut parts = Vec::new();
         for_each_reshaped(&no_valid, |slice, _| parts.push(slice.len()));
         assert_eq!(parts, vec![BUFFER / 2, BUFFER - BUFFER / 2]);
+    }
+
+    #[test]
+    fn short_tls13_hello_retry_request_zero_session_id_allows_direct_copy() {
+        // RFC 8446 61-byte HelloRetryRequest with 0-byte legacy_session_id_echo.
+        let mut body = vec![2, 0, 0, 52, 3, 3];
+        // HRR magic random (32 bytes)
+        body.extend([
+            0xcf, 0x21, 0xad, 0x74, 0xe5, 0x9a, 0x61, 0x11, 0xbe, 0x1d, 0x8c, 0x02, 0x1e, 0x65,
+            0xb8, 0x91, 0xc2, 0xa2, 0x11, 0x16, 0x7a, 0xbb, 0x8c, 0x5e, 0x07, 0x9e, 0x09, 0xe2,
+            0xc8, 0xa8, 0x33, 0x9c,
+        ]);
+        body.push(0); // 0-byte session ID
+        body.extend(0x1301u16.to_be_bytes()); // TLS_AES_128_GCM_SHA256
+        body.push(0); // compression
+        body.extend([0, 12]); // extensions length: 6 (supported_versions) + 6 (key_share)
+        body.extend(SUPPORTED_TLS13);
+        body.extend([0x00, 0x33, 0x00, 0x02, 0x00, 0x1d]); // key_share x25519
+        let mut hrr = vec![0x16, 3, 3];
+        hrr.extend((body.len() as u16).to_be_bytes());
+        hrr.extend(body);
+        assert_eq!(hrr.len(), 61);
+
+        let user = Uuid::from_u128(11);
+        let mut encoder = Encoder::new(user, true);
+        let first = encoder.encode(&hrr);
+        assert!(!first.switch_to_direct);
+        let data = application_data(64);
+        let second = encoder.encode(&data);
+        assert!(
+            second.switch_to_direct,
+            "61-byte TLS 1.3 HRR must extract cipher suite and enable direct copy"
+        );
+        assert_eq!(decode(&second.bytes, None).0, vec![(DIRECT, data)]);
+    }
+
+    #[test]
+    fn decoder_handles_split_initial_21_byte_prefix_and_mismatch() {
+        let user = Uuid::from_u128(0x01020304_0506_0708_090a_0b0c0d0e0f10);
+        let mut frame = Vec::new();
+        frame.extend_from_slice(user.as_bytes());
+        // Frame 1: CONTINUE, content="hello ", padding=4
+        frame.push(CONTINUE);
+        frame.extend_from_slice(&(6u16).to_be_bytes());
+        frame.extend_from_slice(&(4u16).to_be_bytes());
+        frame.extend_from_slice(b"hello ");
+        frame.extend_from_slice(&[0u8; 4]);
+        // Frame 2: DIRECT, content="world", padding=3
+        frame.push(DIRECT);
+        frame.extend_from_slice(&(5u16).to_be_bytes());
+        frame.extend_from_slice(&(3u16).to_be_bytes());
+        frame.extend_from_slice(b"world");
+        frame.extend_from_slice(&[0u8; 3]);
+        // Trailing raw bytes after DIRECT
+        frame.extend_from_slice(b"!raw");
+
+        // Feed 1 byte at a time (splits the 21-byte prefix across 21 calls).
+        let mut decoder = Decoder::new(user);
+        let mut out = Vec::new();
+        for b in &frame {
+            decoder.decode_into(std::slice::from_ref(b), &mut out);
+        }
+        assert_eq!(out, b"hello world!raw");
+        assert!(decoder.is_direct_copy());
+        assert!(!decoder.within_padding_buffers());
+
+        // Split across 10 + 15 + rest (crossing the 21-byte boundary mid-chunk).
+        let mut decoder = Decoder::new(user);
+        let mut out = Vec::new();
+        decoder.decode_into(&frame[..10], &mut out);
+        assert!(out.is_empty());
+        decoder.decode_into(&frame[10..25], &mut out);
+        decoder.decode_into(&frame[25..], &mut out);
+        assert_eq!(out, b"hello world!raw");
+        assert!(decoder.is_direct_copy());
+
+        // Mismatched short split chunk passes through raw without swallowing bytes.
+        let mut decoder = Decoder::new(user);
+        let mut out = Vec::new();
+        decoder.decode_into(&user.as_bytes()[..4], &mut out);
+        assert!(out.is_empty());
+        decoder.decode_into(b"NOPE!", &mut out);
+        let mut expected = user.as_bytes()[..4].to_vec();
+        expected.extend_from_slice(b"NOPE!");
+        assert_eq!(out, expected);
     }
 }

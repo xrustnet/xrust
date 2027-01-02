@@ -2402,6 +2402,17 @@ pub enum VlessStream {
     Wrapped(Box<dyn Tunnel>),
 }
 
+impl VlessStream {
+    fn into_tunnel(self) -> Box<dyn Tunnel> {
+        match self {
+            Self::Plain(s) => Box::new(s),
+            Self::Tls(s) => Box::new(s),
+            Self::TlsBoxed(s) => Box::new(s),
+            Self::Wrapped(s) => s,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct VlessSettings {
@@ -3245,6 +3256,18 @@ impl VlessProxy {
     where
         S: Tunnel + 'static,
     {
+        self.handshake_with_fragment(socket, self.fragment.as_deref())
+            .await
+    }
+
+    async fn handshake_with_fragment<S>(
+        &self,
+        socket: S,
+        fragment: Option<&crate::finalmask::Fragment>,
+    ) -> Result<TlsStream<ClientSide, S>>
+    where
+        S: Tunnel + 'static,
+    {
         let VlessSecurity::Tls {
             config,
             name,
@@ -3258,10 +3281,9 @@ impl VlessProxy {
             Some(resolver) => resolver.resolve_config(config).await?,
             None => config.clone(),
         };
-        let mut stream =
-            TlsStream::connect_masked(socket, tls_config, name.clone(), self.fragment.as_deref())
-                .await
-                .map_err(anyhow::Error::from)?;
+        let mut stream = TlsStream::connect_masked(socket, tls_config, name.clone(), fragment)
+            .await
+            .map_err(anyhow::Error::from)?;
         self.check_mlkem(&stream)?;
         if self.sockopt.ktls
             && !self.vision
@@ -3274,26 +3296,78 @@ impl VlessProxy {
         Ok(stream)
     }
 
-    /// The TCP connection with its security layer, boxed for a transport.
-    async fn secured(&self, router: &Router) -> Result<Box<dyn Tunnel>> {
-        if let Some(proxy_tag) = self.dialer_proxy() {
-            let target = self.endpoint.target();
-            match &self.security {
-                VlessSecurity::Plain => crate::backend::dial_tag(router, proxy_tag, &target).await,
-                VlessSecurity::Tls { .. } => {
-                    let socket = crate::backend::dial_tag(router, proxy_tag, &target).await?;
-                    Ok(Box::new(self.handshake(socket).await?))
-                }
+    /// Applies `finalmask.tcp` (when a stream wrapper is needed) and the
+    /// configured TLS/REALITY layer to a freshly connected `TcpStream`,
+    /// preserving `VlessStream::Plain`/`VlessStream::Tls` when unmasked so
+    /// kTLS and Vision splice fast paths stay active.
+    async fn secure_tcp(
+        &self,
+        socket: TcpStream,
+        source: Option<SocketAddr>,
+    ) -> Result<VlessStream> {
+        let mask = self
+            .fragment
+            .as_ref()
+            .filter(|mask| mask.needs_stream_wrapper());
+        match (&self.security, mask) {
+            (VlessSecurity::Plain, Some(mask)) => Ok(VlessStream::Wrapped(Box::new(
+                mask.wrap_tcp_with_source(socket, false, source),
+            ))),
+            (VlessSecurity::Plain, None) => Ok(VlessStream::Plain(socket)),
+            (VlessSecurity::Tls { .. }, Some(mask)) => {
+                // MaskedTcpStream already applies `finalmask` fragmentation on
+                // writes; pass `None` to TLS handshake so it never double-fragments.
+                let wrapped: Box<dyn Tunnel> =
+                    Box::new(mask.wrap_tcp_with_source(socket, false, source));
+                Ok(VlessStream::TlsBoxed(
+                    self.handshake_with_fragment(wrapped, None).await?,
+                ))
             }
-        } else {
-            match &self.security {
-                VlessSecurity::Plain => Ok(Box::new(self.tcp(router).await?)),
-                VlessSecurity::Tls { .. } => {
-                    let socket = self.tcp(router).await?;
-                    Ok(Box::new(self.handshake(socket).await?))
-                }
+            (VlessSecurity::Tls { .. }, None) => {
+                Ok(VlessStream::Tls(self.handshake(socket).await?))
             }
         }
+    }
+
+    /// Applies `finalmask.tcp` and the configured TLS/REALITY layer to a boxed
+    /// carrier stream (such as a `dialerProxy` hop).
+    async fn secure_boxed(&self, socket: Box<dyn Tunnel>) -> Result<VlessStream> {
+        let mask = self
+            .fragment
+            .as_ref()
+            .filter(|mask| mask.needs_stream_wrapper());
+        match (&self.security, mask) {
+            (VlessSecurity::Plain, Some(mask)) => {
+                Ok(VlessStream::Wrapped(Box::new(mask.wrap(socket, false))))
+            }
+            (VlessSecurity::Plain, None) => Ok(VlessStream::Wrapped(socket)),
+            (VlessSecurity::Tls { .. }, Some(mask)) => {
+                let wrapped: Box<dyn Tunnel> = Box::new(mask.wrap(socket, false));
+                Ok(VlessStream::TlsBoxed(
+                    self.handshake_with_fragment(wrapped, None).await?,
+                ))
+            }
+            (VlessSecurity::Tls { .. }, None) => {
+                Ok(VlessStream::TlsBoxed(self.handshake(socket).await?))
+            }
+        }
+    }
+
+    /// The TCP connection with `finalmask.tcp` and its security layer, boxed for a transport.
+    async fn secured(
+        &self,
+        router: &Router,
+        source: Option<SocketAddr>,
+    ) -> Result<Box<dyn Tunnel>> {
+        let stream = if let Some(proxy_tag) = self.dialer_proxy() {
+            let target = self.endpoint.target();
+            let socket = crate::backend::dial_tag(router, proxy_tag, &target).await?;
+            self.secure_boxed(socket).await?
+        } else {
+            let socket = self.tcp(router).await?;
+            self.secure_tcp(socket, source).await?
+        };
+        Ok(stream.into_tunnel())
     }
 
     pub fn dialer_proxy(&self) -> Option<&str> {
@@ -3301,7 +3375,11 @@ impl VlessProxy {
     }
 
     /// Dials more connections after the router is out of reach.
-    async fn dialer(&self, router: &Router) -> Result<xhttp_link::Dial> {
+    async fn dialer(
+        &self,
+        router: &Router,
+        source: Option<SocketAddr>,
+    ) -> Result<xhttp_link::Dial> {
         let addresses = router
             .resolve_as(&self.endpoint.target(), self.sockopt.domain_strategy)
             .await?;
@@ -3311,12 +3389,7 @@ impl VlessProxy {
             Box::pin(async move {
                 let (proxy, addresses) = &*proxy;
                 let socket = proxy.sockopt.connect_tcp(addresses).await?;
-                match &proxy.security {
-                    VlessSecurity::Plain => Ok(Box::new(socket) as Box<dyn Tunnel>),
-                    VlessSecurity::Tls { .. } => {
-                        Ok(Box::new(proxy.handshake(socket).await?) as Box<dyn Tunnel>)
-                    }
-                }
+                Ok(proxy.secure_tcp(socket, source).await?.into_tunnel())
             })
         }))
     }
@@ -3365,20 +3438,31 @@ impl VlessProxy {
     }
 
     /// A connection to carry XHTTP requests, and the pool's count of it.
-    async fn xhttp_link(&self, router: &Router) -> Result<(Link, Option<transport::Lease>)> {
+    async fn xhttp_link(
+        &self,
+        router: &Router,
+        source: Option<SocketAddr>,
+    ) -> Result<(Link, Option<transport::Lease>)> {
         let Transport::Xhttp {
             config, pool, idle, ..
         } = &self.transport
         else {
             bail!("not an XHTTP transport");
         };
+        let has_proxy_protocol = self
+            .fragment
+            .as_deref()
+            .is_some_and(crate::finalmask::Fragment::has_proxy_protocol);
         Ok(match self.http_version() {
             Version::H1 => {
                 let has_idle = !idle.lock().unwrap().is_empty();
-                let dial = if has_idle && let Some(cached) = pool.cached_dial() {
+                let dial = if has_idle
+                    && !(has_proxy_protocol && source.is_some())
+                    && let Some(cached) = pool.cached_dial()
+                {
                     cached
                 } else {
-                    let dial = self.dialer(router).await?;
+                    let dial = self.dialer(router, source).await?;
                     pool.redial_with(dial.clone());
                     dial
                 };
@@ -3392,7 +3476,7 @@ impl VlessProxy {
                         Ok(if version == Version::H3 {
                             self.quic_link(router).await?
                         } else {
-                            let dial = self.dialer(router).await?;
+                            let dial = self.dialer(router, source).await?;
                             pool.redial_with(dial.clone());
                             Link::h2(dial, keep_alive).await?
                         })
@@ -3432,12 +3516,7 @@ impl VlessProxy {
         let Some(enc) = &self.encryption else {
             return Ok(stream);
         };
-        let boxed: Box<dyn Tunnel> = match stream {
-            VlessStream::Plain(s) => Box::new(s),
-            VlessStream::Tls(s) => Box::new(s),
-            VlessStream::TlsBoxed(s) => Box::new(s),
-            VlessStream::Wrapped(s) => s,
-        };
+        let boxed = stream.into_tunnel();
         let encrypted = enc.handshake(boxed).await?;
         Ok(VlessStream::Wrapped(Box::new(encrypted)))
     }
@@ -3452,61 +3531,11 @@ impl VlessProxy {
             Transport::Raw => {
                 if let Some(proxy_tag) = self.dialer_proxy() {
                     let target = self.endpoint.target();
-                    match &self.security {
-                        VlessSecurity::Plain => VlessStream::Wrapped(
-                            crate::backend::dial_tag(router, proxy_tag, &target).await?,
-                        ),
-                        VlessSecurity::Tls { .. } => {
-                            let socket =
-                                crate::backend::dial_tag(router, proxy_tag, &target).await?;
-                            VlessStream::TlsBoxed(self.handshake(socket).await?)
-                        }
-                    }
+                    let socket = crate::backend::dial_tag(router, proxy_tag, &target).await?;
+                    self.secure_boxed(socket).await?
                 } else {
-                    match &self.security {
-                        VlessSecurity::Plain => {
-                            let socket = self.tcp(router).await?;
-                            if let Some(mask) = &self.fragment {
-                                if mask.needs_stream_wrapper() {
-                                    VlessStream::Wrapped(Box::new(
-                                        mask.wrap_tcp_with_source(socket, false, source),
-                                    ))
-                                } else {
-                                    VlessStream::Plain(socket)
-                                }
-                            } else {
-                                VlessStream::Plain(socket)
-                            }
-                        }
-                        VlessSecurity::Tls {
-                            config,
-                            name,
-                            ech_resolver,
-                            ..
-                        } => {
-                            let socket = self.tcp(router).await?;
-                            if let Some(mask) = &self.fragment {
-                                if mask.needs_stream_wrapper() {
-                                    let tls_config = match ech_resolver {
-                                        Some(resolver) => resolver.resolve_config(config).await?,
-                                        None => config.clone(),
-                                    };
-                                    let wrapped: Box<dyn Tunnel> =
-                                        Box::new(mask.wrap_tcp_with_source(socket, false, source));
-                                    let stream =
-                                        TlsStream::connect(wrapped, tls_config, name.clone())
-                                            .await
-                                            .map_err(anyhow::Error::from)?;
-                                    self.check_mlkem(&stream)?;
-                                    VlessStream::TlsBoxed(stream)
-                                } else {
-                                    VlessStream::Tls(self.handshake(socket).await?)
-                                }
-                            } else {
-                                VlessStream::Tls(self.handshake(socket).await?)
-                            }
-                        }
-                    }
+                    let socket = self.tcp(router).await?;
+                    self.secure_tcp(socket, source).await?
                 }
             }
             Transport::WebSocket {
@@ -3514,13 +3543,13 @@ impl VlessProxy {
                 host,
                 headers,
             } => {
-                let io = self.secured(router).await?;
+                let io = self.secured(router, source).await?;
                 VlessStream::Wrapped(Box::new(
                     transport::websocket(io, path, host, headers, secure).await?,
                 ))
             }
             Transport::HttpUpgrade { settings, host } => {
-                let io = self.secured(router).await?;
+                let io = self.secured(router, source).await?;
                 let stream =
                     crate::httpupgrade::connect_boxed(io, settings, host, transport::BROWSER)
                         .await?;
@@ -3594,7 +3623,7 @@ impl VlessProxy {
                             match retry_existing {
                                 Some(alive) => alive,
                                 None => {
-                                    let io = self.secured(router).await?;
+                                    let io = self.secured(router, source).await?;
                                     let (sender, arrived) =
                                         transport::connect_grpc(io, *keepalive, *initial_window)
                                             .await?;
@@ -3630,7 +3659,7 @@ impl VlessProxy {
                 ))
             }
             Transport::Xhttp { config, .. } => {
-                let (link, lease) = self.xhttp_link(router).await?;
+                let (link, lease) = self.xhttp_link(router, source).await?;
                 let reality = matches!(self.security, VlessSecurity::Tls { reality: true, .. });
                 let target = self.xhttp_target()?;
                 let mut mode = xhttp_client::mode(&config.mode, reality);
@@ -3640,7 +3669,7 @@ impl VlessProxy {
                         if mode == xhttp_client::Mode::StreamOne {
                             mode = xhttp_client::Mode::StreamUp;
                         }
-                        let (link, lease) = download.xhttp_link(router).await?;
+                        let (link, lease) = download.xhttp_link(router, source).await?;
                         Some(xhttp_client::Down {
                             link,
                             lease,
@@ -6167,5 +6196,243 @@ mod send_through_tests {
             panic!("expected vless egress");
         };
         assert!(!default_proxy.tls_client().unwrap().enable_secret_extraction);
+    }
+
+    #[tokio::test]
+    async fn vless_non_raw_transports_apply_finalmask_proxy_protocol_v2() {
+        use rustls::ServerConfig as RustlsServerConfig;
+        use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+        fn assert_proxy_v2_header(pp: &[u8; 28]) {
+            const PROXY_V2_SIG: &[u8; 12] = b"\r\n\r\n\x00\r\nQUIT\n";
+            assert_eq!(&pp[..12], PROXY_V2_SIG, "missing PROXY v2 signature");
+            assert_eq!(pp[12], 0x21, "expected PROXY v2 PROXY command");
+            assert_eq!(pp[13], 0x11, "expected TCP over IPv4");
+            assert_eq!(u16::from_be_bytes([pp[14], pp[15]]), 12);
+            assert_eq!(&pp[16..20], &[198, 51, 100, 42]);
+            assert_eq!(u16::from_be_bytes([pp[24], pp[25]]), 43210);
+        }
+
+        let src: SocketAddr = "198.51.100.42:43210".parse().unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+
+        // 1. WebSocket + TLS + finalmask.tcp proxy-protocol v2 (+ stacked tlshello fragment).
+        {
+            let certified =
+                rcgen::generate_simple_self_signed(vec!["example.test".into()]).unwrap();
+            let cert_der = certified.cert.der().clone();
+            let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                certified.signing_key.serialize_der(),
+            ));
+            let provider = Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER);
+            let identity = Arc::new(Identity::from_cert_chain(vec![cert_der.clone()]).unwrap());
+            let mut server_tls = RustlsServerConfig::builder(provider)
+                .with_no_client_auth()
+                .with_single_cert(identity, key_der)
+                .unwrap();
+            server_tls.alpn_protocols = vec![b"http/1.1".as_slice().into()];
+            let server_tls = Arc::new(server_tls);
+            let pin: String = digest(&SHA256, cert_der.as_ref())
+                .as_ref()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut pp = [0u8; 28];
+                socket.read_exact(&mut pp).await.unwrap();
+                assert_proxy_v2_header(&pp);
+
+                let mut tls = TlsStream::accept_masked(socket, server_tls, Vec::new(), None)
+                    .await
+                    .unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") && req.len() < 4096 {
+                    req.push(tls.read_u8().await.unwrap());
+                }
+                let text = String::from_utf8(req).unwrap();
+                assert!(text.starts_with("GET /ws-pp HTTP/1.1\r\n"), "{text}");
+            });
+
+            let proxy = VlessProxy::compile(
+                json!({
+                    "address": "127.0.0.1",
+                    "port": port,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "encryption": "none"
+                }),
+                json!({
+                    "network": "ws",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "serverName": "example.test",
+                        "pinnedPeerCertSha256": pin,
+                        "alpn": ["http/1.1"]
+                    },
+                    "wsSettings": {"path": "/ws-pp"},
+                    "finalmask": {
+                        "tcp": [
+                            {"type": "fragment", "settings": {"packets": "tlshello", "length": "20-40"}},
+                            {"type": "proxy-protocol", "settings": {"version": 2}}
+                        ]
+                    }
+                }),
+                None,
+            )
+            .unwrap();
+
+            let conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                proxy.connect_transport(&router, Some(src)),
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            drop(conn);
+        }
+
+        // 2. HttpUpgrade, gRPC (h2c), XHTTP (h2c), and XHTTP (H1) with finalmask.tcp proxy-protocol v2.
+        let cases: [(&str, serde_json::Value, &[u8]); 4] = [
+            (
+                "httpupgrade",
+                json!({
+                    "network": "httpupgrade",
+                    "security": "none",
+                    "httpupgradeSettings": {"path": "/up-pp", "host": "example.test"},
+                    "finalmask": {"tcp": [{"type": "proxy-protocol", "settings": {"version": 2}}]}
+                }),
+                b"GET /up-pp HTTP/",
+            ),
+            (
+                "grpc",
+                json!({
+                    "network": "grpc",
+                    "security": "none",
+                    "grpcSettings": {"serviceName": "svc-pp"},
+                    "finalmask": {"tcp": [{"type": "proxy-protocol", "settings": {"version": 2}}]}
+                }),
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            ),
+            (
+                "xhttp-h2c",
+                json!({
+                    "network": "xhttp",
+                    "security": "none",
+                    "xhttpSettings": {"path": "/x-pp", "mode": "stream-one"},
+                    "finalmask": {"tcp": [{"type": "proxy-protocol", "settings": {"version": 2}}]}
+                }),
+                b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n",
+            ),
+            (
+                "xhttp-h1",
+                json!({
+                    "network": "xhttp",
+                    "security": "none",
+                    "tlsSettings": {"alpn": ["http/1.1"]},
+                    "xhttpSettings": {"path": "/x-pp", "mode": "stream-one"},
+                    "finalmask": {"tcp": [{"type": "proxy-protocol", "settings": {"version": 2}}]}
+                }),
+                b"POST /x-pp",
+            ),
+        ];
+
+        for (label, stream_cfg, expected_prefix) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let expected = expected_prefix.to_vec();
+            let server = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut pp = [0u8; 28];
+                socket.read_exact(&mut pp).await.unwrap();
+                assert_proxy_v2_header(&pp);
+                let mut prefix = vec![0u8; expected.len()];
+                socket.read_exact(&mut prefix).await.unwrap();
+                assert_eq!(
+                    prefix, expected,
+                    "{label}: transport bytes after PROXY v2 header mismatch"
+                );
+            });
+
+            let proxy = VlessProxy::compile(
+                json!({
+                    "address": "127.0.0.1",
+                    "port": port,
+                    "id": "00000000-0000-0000-0000-000000000001",
+                    "encryption": "none"
+                }),
+                stream_cfg,
+                None,
+            )
+            .unwrap();
+
+            let conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                proxy.connect_transport(&router, Some(src)),
+            )
+            .await
+            .unwrap();
+            server.await.unwrap();
+            drop(conn);
+        }
+    }
+
+    #[tokio::test]
+    async fn vless_websocket_applies_finalmask_noise_preamble() {
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut prefix = [0u8; 4 + 16];
+            socket.read_exact(&mut prefix).await.unwrap();
+            assert_eq!(&prefix[..4], &[0xde, 0xad, 0xbe, 0xef]);
+            assert_eq!(&prefix[4..], b"GET /ws-n HTTP/1");
+        });
+
+        let proxy = VlessProxy::compile(
+            json!({
+                "address": "127.0.0.1",
+                "port": port,
+                "id": "00000000-0000-0000-0000-000000000001",
+                "encryption": "none"
+            }),
+            json!({
+                "network": "ws",
+                "security": "none",
+                "wsSettings": {"path": "/ws-n"},
+                "finalmask": {
+                    "tcp": [{
+                        "type": "noise",
+                        "settings": {"noise": [{"type": "hex", "packet": "deadbeef"}]}
+                    }]
+                }
+            }),
+            None,
+        )
+        .unwrap();
+
+        let conn = tokio::time::timeout(
+            Duration::from_secs(5),
+            proxy.connect_transport(&router, None),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        drop(conn);
     }
 }

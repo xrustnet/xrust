@@ -1,10 +1,13 @@
 //! XHTTP outbound: stream-one, stream-up and packet-up, as Xray's `splithttp`
 //! dialer sends them.
 
+use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, ready};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -16,7 +19,7 @@ use http::uri::{Authority, PathAndQuery, Scheme, Uri};
 use http::{Method, Request};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::time::Instant;
-use tokio_util::sync::ReusableBoxFuture;
+use tokio_util::sync::{CancellationToken, ReusableBoxFuture};
 
 use crate::transport::Lease;
 use crate::xhttp_config::{Config, Place};
@@ -107,6 +110,23 @@ impl SeqBuf {
     }
 }
 
+/// Prebuilt repeat-`'X'` padding template for `!config.tokenish` configs,
+/// allowing zero-allocation zero-copy slicing per request across all padding
+/// placements (`Referer`, `Header`, `QueryInHeader`, `Cookie`, `Query`).
+enum PrebuiltPadding {
+    Header {
+        name: HeaderName,
+        buf: Bytes,
+        prefix_len: usize,
+    },
+    Cookie {
+        buf: Bytes,
+        prefix_len: usize,
+    },
+    Query(Bytes),
+    Dynamic,
+}
+
 /// Precomputed URI parts (`Scheme`, `Authority`, static `PathAndQuery`) and
 /// pre-parsed static headers for XHTTP requests, avoiding repeated URI/header
 /// parsing and allocations on every POST.
@@ -116,9 +136,7 @@ struct RequestTemplate {
     base_path: String,
     static_pq: PathAndQuery,
     base_url: String,
-    /// Prebuilt `"{base_url}?x_padding=" + "X".repeat(max_pad)` buffer and its
-    /// prefix length for default `!padding_obfs && !tokenish` Referer headers.
-    default_referer: Option<(Bytes, usize)>,
+    padding: PrebuiltPadding,
     static_headers: Vec<(HeaderName, HeaderValue)>,
     padding_header_name: Option<HeaderName>,
     session_header_name: Option<HeaderName>,
@@ -141,9 +159,18 @@ impl RequestTemplate {
             PathAndQuery::from_maybe_shared(pq.freeze())?
         };
         let base_url = format!("{}://{}{}", target.scheme, target.authority, config.path);
-        let default_referer = if !config.padding_obfs && !config.tokenish {
+        let padding_header_name = if config.padding_obfs
+            && !matches!(config.padding_place, Place::Query | Place::Cookie)
+        {
+            Some(HeaderName::from_bytes(config.padding_header.as_bytes())?)
+        } else {
+            None
+        };
+        let max_pad = config.padding.to.max(config.padding.from) as usize;
+        let padding = if config.tokenish {
+            PrebuiltPadding::Dynamic
+        } else if !config.padding_obfs {
             let prefix_len = base_url.len() + "?x_padding=".len();
-            let max_pad = config.padding.to.max(config.padding.from) as usize;
             let mut buf = BytesMut::with_capacity(prefix_len + max_pad);
             buf.extend_from_slice(base_url.as_bytes());
             buf.extend_from_slice(b"?x_padding=");
@@ -151,9 +178,65 @@ impl RequestTemplate {
             let frozen = buf.freeze();
             // Validate once up front so any invalid base_url bytes still error.
             HeaderValue::from_maybe_shared(frozen.clone())?;
-            Some((frozen, prefix_len))
+            PrebuiltPadding::Header {
+                name: REFERER,
+                buf: frozen,
+                prefix_len,
+            }
         } else {
-            None
+            match config.padding_place {
+                Place::Header => {
+                    let name = padding_header_name
+                        .clone()
+                        .expect("pre-parsed padding header");
+                    let mut buf = BytesMut::with_capacity(max_pad);
+                    buf.put_bytes(b'X', max_pad);
+                    let frozen = buf.freeze();
+                    HeaderValue::from_maybe_shared(frozen.clone())?;
+                    PrebuiltPadding::Header {
+                        name,
+                        buf: frozen,
+                        prefix_len: 0,
+                    }
+                }
+                Place::Query => {
+                    let mut buf = BytesMut::with_capacity(max_pad);
+                    buf.put_bytes(b'X', max_pad);
+                    PrebuiltPadding::Query(buf.freeze())
+                }
+                Place::Cookie => {
+                    let prefix_len = config.padding_key.len() + 1;
+                    let mut buf = BytesMut::with_capacity(prefix_len + max_pad);
+                    buf.extend_from_slice(config.padding_key.as_bytes());
+                    buf.put_u8(b'=');
+                    buf.put_bytes(b'X', max_pad);
+                    let frozen = buf.freeze();
+                    HeaderValue::from_maybe_shared(frozen.clone())?;
+                    PrebuiltPadding::Cookie {
+                        buf: frozen,
+                        prefix_len,
+                    }
+                }
+                _ => {
+                    let name = padding_header_name
+                        .clone()
+                        .expect("pre-parsed padding header");
+                    let prefix_len = base_url.len() + 2 + config.padding_key.len();
+                    let mut buf = BytesMut::with_capacity(prefix_len + max_pad);
+                    buf.extend_from_slice(base_url.as_bytes());
+                    buf.put_u8(b'?');
+                    buf.extend_from_slice(config.padding_key.as_bytes());
+                    buf.put_u8(b'=');
+                    buf.put_bytes(b'X', max_pad);
+                    let frozen = buf.freeze();
+                    HeaderValue::from_maybe_shared(frozen.clone())?;
+                    PrebuiltPadding::Header {
+                        name,
+                        buf: frozen,
+                        prefix_len,
+                    }
+                }
+            }
         };
         let mut static_headers = Vec::with_capacity(config.headers.len() + 1);
         // Xray only fills in the default User-Agent when `headers` has none.
@@ -170,13 +253,6 @@ impl RequestTemplate {
                 HeaderValue::from_str(value)?,
             ));
         }
-        let padding_header_name = if config.padding_obfs
-            && !matches!(config.padding_place, Place::Query | Place::Cookie)
-        {
-            Some(HeaderName::from_bytes(config.padding_header.as_bytes())?)
-        } else {
-            None
-        };
         let session_header_name = if config.session_place == Place::Header {
             Some(HeaderName::from_bytes(config.session_key.as_bytes())?)
         } else {
@@ -193,12 +269,33 @@ impl RequestTemplate {
             base_path,
             static_pq,
             base_url,
-            default_referer,
+            padding,
             static_headers,
             padding_header_name,
             session_header_name,
             seq_header_name,
         })
+    }
+
+    /// Precomputes the constant `HeaderValue` for the tunnel's session ID when
+    /// placed in a header or cookie so `packet-up` POSTs clone an `Arc`-backed
+    /// `HeaderValue` instead of re-allocating and re-validating per POST.
+    fn session_header_value(&self, config: &Config, session: &str) -> Result<Option<HeaderValue>> {
+        if session.is_empty() {
+            return Ok(None);
+        }
+        match config.session_place {
+            Place::Header => Ok(Some(HeaderValue::from_str(session)?)),
+            Place::Cookie => {
+                let mut cookie =
+                    BytesMut::with_capacity(config.session_key.len() + 1 + session.len());
+                cookie.extend_from_slice(config.session_key.as_bytes());
+                cookie.put_u8(b'=');
+                cookie.extend_from_slice(session.as_bytes());
+                Ok(Some(HeaderValue::from_maybe_shared(cookie.freeze())?))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn build_request(
@@ -209,77 +306,105 @@ impl RequestTemplate {
         seq: Option<u64>,
         extra: &[(HeaderName, HeaderValue)],
     ) -> Result<Request<()>> {
+        self.build_request_with_session(config, method, session, seq, extra, None)
+    }
+
+    fn build_request_with_session(
+        &self,
+        config: &Config,
+        method: &Method,
+        session: &str,
+        seq: Option<u64>,
+        extra: &[(HeaderName, HeaderValue)],
+        prebuilt_session: Option<&HeaderValue>,
+    ) -> Result<Request<()>> {
         let seq_buf = seq.map(SeqBuf::new);
         let seq_str = seq_buf.as_ref().map(SeqBuf::as_str);
         let session_opt = Some(session).filter(|id| !id.is_empty());
 
         let mut pad_header: Option<(HeaderName, HeaderValue)> = None;
-        let mut pad_query: Option<String> = None;
-        let mut cookies: Vec<HeaderValue> = Vec::new();
+        let mut pad_query: Option<Cow<'_, str>> = None;
+        let mut cookies: [Option<HeaderValue>; 3] = [None, None, None];
+        let mut cookie_count = 0usize;
         let pad_len = config.padding.random();
-        if !config.padding_obfs && !config.tokenish {
-            let value = if let Some((buf, prefix_len)) = &self.default_referer
-                && prefix_len + pad_len <= buf.len()
-            {
-                // SAFETY: `buf` is valid UTF-8 (`base_url` + "?x_padding=" + ASCII
-                // 'X' bytes) validated once in `RequestTemplate::new` via
-                // `HeaderValue::from_maybe_shared`. Every byte at index >=
-                // `prefix_len` is ASCII `b'X'`, so slicing at `prefix_len + pad_len`
-                // preserves both UTF-8 and HeaderValue validity.
-                unsafe {
-                    HeaderValue::from_maybe_shared_unchecked(buf.slice(..prefix_len + pad_len))
-                }
-            } else {
-                let mut referer =
-                    BytesMut::with_capacity(self.base_url.len() + "?x_padding=".len() + pad_len);
-                referer.extend_from_slice(self.base_url.as_bytes());
-                referer.extend_from_slice(b"?x_padding=");
-                referer.put_bytes(b'X', pad_len);
-                HeaderValue::from_maybe_shared(referer.freeze())?
-            };
-            pad_header = Some((REFERER, value));
-        } else {
-            let padding = config.padding_value(pad_len);
-            if !config.padding_obfs {
-                let mut referer = BytesMut::with_capacity(
-                    self.base_url.len() + "?x_padding=".len() + padding.len(),
-                );
-                referer.extend_from_slice(self.base_url.as_bytes());
-                referer.extend_from_slice(b"?x_padding=");
-                referer.extend_from_slice(padding.as_bytes());
-                pad_header = Some((REFERER, HeaderValue::from_maybe_shared(referer.freeze())?));
-            } else {
-                match config.padding_place {
-                    Place::Header => {
-                        let name = self
-                            .padding_header_name
-                            .clone()
-                            .expect("pre-parsed padding header");
-                        pad_header = Some((name, HeaderValue::from_str(&padding)?));
-                    }
-                    Place::Query => pad_query = Some(padding),
-                    Place::Cookie => {
-                        let mut cookie =
-                            BytesMut::with_capacity(config.padding_key.len() + 1 + padding.len());
-                        cookie.extend_from_slice(config.padding_key.as_bytes());
-                        cookie.put_u8(b'=');
-                        cookie.extend_from_slice(padding.as_bytes());
-                        cookies.push(HeaderValue::from_maybe_shared(cookie.freeze())?);
-                    }
-                    _ => {
-                        let name = self
-                            .padding_header_name
-                            .clone()
-                            .expect("pre-parsed padding header");
-                        let mut val = BytesMut::with_capacity(
-                            self.base_url.len() + 2 + config.padding_key.len() + padding.len(),
-                        );
-                        val.extend_from_slice(self.base_url.as_bytes());
-                        val.put_u8(b'?');
-                        val.extend_from_slice(config.padding_key.as_bytes());
-                        val.put_u8(b'=');
-                        val.extend_from_slice(padding.as_bytes());
-                        pad_header = Some((name, HeaderValue::from_maybe_shared(val.freeze())?));
+        match &self.padding {
+            PrebuiltPadding::Header {
+                name,
+                buf,
+                prefix_len,
+            } if *prefix_len + pad_len <= buf.len() => {
+                // SAFETY: `buf` was validated once in `RequestTemplate::new` via
+                // `HeaderValue::from_maybe_shared`, and every byte at index
+                // `>= prefix_len` is ASCII `b'X'`, so slicing at
+                // `prefix_len + pad_len` preserves UTF-8 and HeaderValue validity.
+                let value = unsafe {
+                    HeaderValue::from_maybe_shared_unchecked(buf.slice(..*prefix_len + pad_len))
+                };
+                pad_header = Some((name.clone(), value));
+            }
+            PrebuiltPadding::Cookie { buf, prefix_len } if *prefix_len + pad_len <= buf.len() => {
+                // SAFETY: `buf` was validated once in `RequestTemplate::new` via
+                // `HeaderValue::from_maybe_shared`, and every byte at index
+                // `>= prefix_len` is ASCII `b'X'`.
+                let value = unsafe {
+                    HeaderValue::from_maybe_shared_unchecked(buf.slice(..*prefix_len + pad_len))
+                };
+                cookies[cookie_count] = Some(value);
+                cookie_count += 1;
+            }
+            PrebuiltPadding::Query(buf) if pad_len <= buf.len() => {
+                // Every byte in `buf` is ASCII `b'X'`.
+                pad_query = Some(Cow::Borrowed(
+                    std::str::from_utf8(&buf[..pad_len]).expect("ASCII X padding"),
+                ));
+            }
+            _ => {
+                let padding = config.padding_value(pad_len);
+                if !config.padding_obfs {
+                    let mut referer = BytesMut::with_capacity(
+                        self.base_url.len() + "?x_padding=".len() + padding.len(),
+                    );
+                    referer.extend_from_slice(self.base_url.as_bytes());
+                    referer.extend_from_slice(b"?x_padding=");
+                    referer.extend_from_slice(padding.as_bytes());
+                    pad_header = Some((REFERER, HeaderValue::from_maybe_shared(referer.freeze())?));
+                } else {
+                    match config.padding_place {
+                        Place::Header => {
+                            let name = self
+                                .padding_header_name
+                                .clone()
+                                .expect("pre-parsed padding header");
+                            pad_header = Some((name, HeaderValue::from_str(&padding)?));
+                        }
+                        Place::Query => pad_query = Some(Cow::Owned(padding)),
+                        Place::Cookie => {
+                            let mut cookie = BytesMut::with_capacity(
+                                config.padding_key.len() + 1 + padding.len(),
+                            );
+                            cookie.extend_from_slice(config.padding_key.as_bytes());
+                            cookie.put_u8(b'=');
+                            cookie.extend_from_slice(padding.as_bytes());
+                            cookies[cookie_count] =
+                                Some(HeaderValue::from_maybe_shared(cookie.freeze())?);
+                            cookie_count += 1;
+                        }
+                        _ => {
+                            let name = self
+                                .padding_header_name
+                                .clone()
+                                .expect("pre-parsed padding header");
+                            let mut val = BytesMut::with_capacity(
+                                self.base_url.len() + 2 + config.padding_key.len() + padding.len(),
+                            );
+                            val.extend_from_slice(self.base_url.as_bytes());
+                            val.put_u8(b'?');
+                            val.extend_from_slice(config.padding_key.as_bytes());
+                            val.put_u8(b'=');
+                            val.extend_from_slice(padding.as_bytes());
+                            pad_header =
+                                Some((name, HeaderValue::from_maybe_shared(val.freeze())?));
+                        }
                     }
                 }
             }
@@ -295,6 +420,7 @@ impl RequestTemplate {
                 config.session_key.as_str(),
                 &self.session_header_name,
                 session_opt,
+                prebuilt_session,
             ),
             (
                 1usize,
@@ -302,22 +428,34 @@ impl RequestTemplate {
                 config.seq_key.as_str(),
                 &self.seq_header_name,
                 seq_str,
+                None,
             ),
         ];
-        for (idx, place, key, header_name, value) in metadata {
+        for (idx, place, key, header_name, value, prebuilt) in metadata {
             let Some(value) = value else { continue };
             match place {
                 Place::Query => query_parts[idx] = Some((key, value)),
                 Place::Header => {
                     let name = header_name.clone().expect("pre-parsed metadata header");
-                    meta_headers[idx] = Some((name, HeaderValue::from_str(value)?));
+                    let header_value = match prebuilt {
+                        Some(v) => v.clone(),
+                        None => HeaderValue::from_str(value)?,
+                    };
+                    meta_headers[idx] = Some((name, header_value));
                 }
                 Place::Cookie => {
-                    let mut cookie = BytesMut::with_capacity(key.len() + 1 + value.len());
-                    cookie.extend_from_slice(key.as_bytes());
-                    cookie.put_u8(b'=');
-                    cookie.extend_from_slice(value.as_bytes());
-                    cookies.push(HeaderValue::from_maybe_shared(cookie.freeze())?);
+                    let cookie_value = match prebuilt {
+                        Some(v) => v.clone(),
+                        None => {
+                            let mut cookie = BytesMut::with_capacity(key.len() + 1 + value.len());
+                            cookie.extend_from_slice(key.as_bytes());
+                            cookie.put_u8(b'=');
+                            cookie.extend_from_slice(value.as_bytes());
+                            HeaderValue::from_maybe_shared(cookie.freeze())?
+                        }
+                    };
+                    cookies[cookie_count] = Some(cookie_value);
+                    cookie_count += 1;
                 }
                 _ => path_parts[idx] = Some(value),
             }
@@ -369,7 +507,7 @@ impl RequestTemplate {
         *request.method_mut() = method.clone();
         *request.uri_mut() = uri;
         let headers_map = request.headers_mut();
-        headers_map.reserve(self.static_headers.len() + extra.len() + 3 + cookies.len());
+        headers_map.reserve(self.static_headers.len() + extra.len() + 3 + cookie_count);
         for (name, value) in &self.static_headers {
             headers_map.append(name.clone(), value.clone());
         }
@@ -382,7 +520,7 @@ impl RequestTemplate {
         for (name, value) in meta_headers.into_iter().flatten() {
             headers_map.append(name, value);
         }
-        for cookie in cookies {
+        for cookie in cookies.into_iter().take(cookie_count).flatten() {
             headers_map.append(COOKIE, cookie);
         }
         Ok(request)
@@ -493,6 +631,7 @@ pub(crate) struct H2Stream {
     /// In `stream-up`, the upload POST's response is drained for keepalive
     /// padding and checked for server refusals.
     up_response: Option<H2Download>,
+    up_poll_ticks: u32,
     pending: Bytes,
     outgoing: BytesMut,
     closed: bool,
@@ -514,6 +653,7 @@ impl H2Stream {
             upload,
             upload_slot,
             up_response,
+            up_poll_ticks: 0,
             pending: Bytes::new(),
             outgoing: BytesMut::new(),
             closed: false,
@@ -526,15 +666,16 @@ impl H2Stream {
         let Some(resp) = &mut self.up_response else {
             return Ok(());
         };
+        let mut consumed = 0usize;
         loop {
             match resp.poll_next_chunk(cx) {
                 Poll::Ready(Ok(Some(chunk))) => {
-                    if let Err(err) = resp.consumed(chunk.len()) {
-                        self.up_response = None;
-                        return Err(err);
-                    }
+                    consumed += chunk.len();
                 }
                 Poll::Ready(Ok(None)) => {
+                    if consumed != 0 {
+                        let _ = resp.consumed(consumed);
+                    }
                     self.up_response = None;
                     return Ok(());
                 }
@@ -542,15 +683,40 @@ impl H2Stream {
                     self.up_response = None;
                     return Err(err);
                 }
-                Poll::Pending => return Ok(()),
+                Poll::Pending => {
+                    if consumed != 0
+                        && let Err(err) = resp.consumed(consumed)
+                    {
+                        self.up_response = None;
+                        return Err(err);
+                    }
+                    return Ok(());
+                }
             }
         }
+    }
+
+    fn poll_reserve(&mut self, cx: &mut Context<'_>, requested: usize) -> Poll<io::Result<usize>> {
+        self.upload.reserve_capacity(requested);
+        let mut cap = self.upload.capacity();
+        while cap == 0 {
+            match self.upload.poll_capacity(cx) {
+                Poll::Ready(Some(Ok(n))) => cap = n,
+                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
+                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        Poll::Ready(Ok(cap))
     }
 
     fn finish(&mut self) {
         if !self.closed {
             self.closed = true;
             let _ = self.upload.send_data(Bytes::new(), true);
+        }
+        if self.outgoing.capacity() != 0 {
+            self.outgoing = BytesMut::new();
         }
     }
 }
@@ -564,17 +730,39 @@ impl AsyncRead for H2Stream {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if let Err(err) = self.poll_up_response(cx) {
-            return Poll::Ready(Err(err));
-        }
         if self.pending.is_empty() {
-            if let Some(ended) = &mut self.ended {
-                return Poll::Ready(std::mem::replace(ended, Ok(())));
+            if self.ended.is_some() {
+                if let Err(err) = self.poll_up_response(cx) {
+                    return Poll::Ready(Err(err));
+                }
+                if let Some(ended) = &mut self.ended {
+                    return Poll::Ready(std::mem::replace(ended, Ok(())));
+                }
             }
-            match ready!(self.download.poll_next_chunk(cx)) {
-                Ok(Some(chunk)) => self.pending = chunk,
-                Ok(None) => return Poll::Ready(Ok(())),
-                Err(err) => return Poll::Ready(Err(err)),
+            let tick = self.up_poll_ticks;
+            self.up_poll_ticks = tick.wrapping_add(1);
+            let mut polled_up = false;
+            if self.up_response.is_some() && (tick & 63) == 0 {
+                polled_up = true;
+                if let Err(err) = self.poll_up_response(cx) {
+                    return Poll::Ready(Err(err));
+                }
+            }
+            match self.download.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => self.pending = chunk,
+                Poll::Ready(Ok(None)) => {
+                    if !polled_up && let Err(err) = self.poll_up_response(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    if !polled_up && let Err(err) = self.poll_up_response(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
         let mut consumed = 0usize;
@@ -623,24 +811,7 @@ impl AsyncWrite for H2Stream {
             return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
         }
         let requested = buffer.len().min(CHUNK);
-        let mut cap = this.upload.capacity();
-        if cap < requested {
-            this.upload.reserve_capacity(requested);
-            cap = this.upload.capacity();
-        }
-        while cap == 0 {
-            match this.upload.poll_capacity(cx) {
-                Poll::Ready(Some(Ok(n))) => cap = n,
-                Poll::Ready(Some(Err(err))) => return Poll::Ready(Err(io::Error::other(err))),
-                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                Poll::Pending => {
-                    if this.outgoing.capacity() != 0 {
-                        this.outgoing = BytesMut::new();
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
+        let cap = ready!(this.poll_reserve(cx, requested))?;
         let length = cap.min(requested);
         ensure_outgoing_slab(&mut this.outgoing, length);
         this.outgoing.extend_from_slice(&buffer[..length]);
@@ -648,6 +819,46 @@ impl AsyncWrite for H2Stream {
             .send_data(this.outgoing.split().freeze(), false)
             .map_err(io::Error::other)?;
         Poll::Ready(Ok(length))
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let total = bufs
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if this.closed {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        let requested = total.min(CHUNK);
+        let cap = ready!(this.poll_reserve(cx, requested))?;
+        let length = cap.min(requested);
+        ensure_outgoing_slab(&mut this.outgoing, length);
+        let mut remaining = length;
+        for slice in bufs {
+            if remaining == 0 {
+                break;
+            }
+            let take = slice.len().min(remaining);
+            if take != 0 {
+                this.outgoing.extend_from_slice(&slice[..take]);
+                remaining -= take;
+            }
+        }
+        this.upload
+            .send_data(this.outgoing.split().freeze(), false)
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(length))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -668,20 +879,35 @@ impl Drop for H2Stream {
 
 enum H3SendState {
     Idle(H3SendStream),
-    Sending,
+    /// An in-flight `send_data` future for `usize` payload bytes whose
+    /// completion has not yet been reported by `poll_write`.
+    Sending(usize),
     Finishing,
     Closed,
 }
 
 async fn drive_h3_send(
-    mut send: H3SendStream,
+    send: H3SendStream,
     data: Option<Bytes>,
-) -> (H3SendStream, Result<(), h3::error::StreamError>) {
+) -> Result<H3SendStream, h3::error::StreamError> {
+    struct ResetOnDrop(Option<H3SendStream>);
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            // Reset the QUIC stream before `quinn::SendStream::drop` can emit
+            // a clean `FIN` mid-HTTP/3-DATA-frame (which would abort the entire
+            // HTTP/3 connection with `H3_FRAME_ERROR`).
+            if let Some(mut send) = self.0.take() {
+                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+        }
+    }
+    let mut guard = ResetOnDrop(Some(send));
     let res = match data {
-        Some(buf) => send.send_data(buf).await,
-        None => send.finish().await,
+        Some(buf) => guard.0.as_mut().unwrap().send_data(buf).await,
+        None => guard.0.as_mut().unwrap().finish().await,
     };
-    (send, res)
+    res?;
+    Ok(guard.0.take().unwrap())
 }
 
 /// Direct HTTP/3 `AsyncRead + AsyncWrite` wrapper for client XHTTP
@@ -691,10 +917,11 @@ pub(crate) struct H3Stream {
     /// In `stream-up`, the upload POST's response is drained for keepalive
     /// padding and checked for server refusals.
     up_response: Option<H3Download>,
+    up_poll_ticks: u32,
     pending: Bytes,
     outgoing: BytesMut,
     send_state: H3SendState,
-    send_fut: ReusableBoxFuture<'static, (H3SendStream, Result<(), h3::error::StreamError>)>,
+    send_fut: ReusableBoxFuture<'static, Result<H3SendStream, h3::error::StreamError>>,
     ended: Option<io::Result<()>>,
     #[expect(dead_code, reason = "held while the tunnel lives")]
     leases: (Option<Lease>, Option<Lease>),
@@ -710,6 +937,7 @@ impl H3Stream {
         Self {
             download,
             up_response,
+            up_poll_ticks: 0,
             pending: Bytes::new(),
             outgoing: BytesMut::new(),
             send_state: H3SendState::Idle(upload),
@@ -738,6 +966,65 @@ impl H3Stream {
             }
         }
     }
+
+    fn poll_in_flight_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        max_len: usize,
+    ) -> Option<Poll<io::Result<usize>>> {
+        match self.send_state {
+            H3SendState::Idle(_) => None,
+            H3SendState::Sending(pending_len) => Some(match self.send_fut.poll(cx) {
+                Poll::Ready(Ok(send)) => {
+                    self.send_state = H3SendState::Idle(send);
+                    if pending_len <= max_len {
+                        Poll::Ready(Ok(pending_len))
+                    } else {
+                        Poll::Ready(Err(io::Error::other(
+                            "HTTP/3 write buffer shrank while send was pending",
+                        )))
+                    }
+                }
+                Poll::Ready(Err(err)) => {
+                    self.send_state = H3SendState::Closed;
+                    self.outgoing = BytesMut::new();
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+                Poll::Pending => Poll::Pending,
+            }),
+            H3SendState::Finishing | H3SendState::Closed => {
+                Some(Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())))
+            }
+        }
+    }
+
+    fn start_h3_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: Bytes,
+        length: usize,
+    ) -> Poll<io::Result<usize>> {
+        let send = match std::mem::replace(&mut self.send_state, H3SendState::Closed) {
+            H3SendState::Idle(send) => send,
+            _ => unreachable!(),
+        };
+        self.send_fut.set(drive_h3_send(send, Some(data)));
+        match self.send_fut.poll(cx) {
+            Poll::Ready(Ok(send)) => {
+                self.send_state = H3SendState::Idle(send);
+                Poll::Ready(Ok(length))
+            }
+            Poll::Ready(Err(err)) => {
+                self.send_state = H3SendState::Closed;
+                self.outgoing = BytesMut::new();
+                Poll::Ready(Err(io::Error::other(err)))
+            }
+            Poll::Pending => {
+                self.send_state = H3SendState::Sending(length);
+                Poll::Pending
+            }
+        }
+    }
 }
 
 impl AsyncRead for H3Stream {
@@ -749,17 +1036,39 @@ impl AsyncRead for H3Stream {
         if buffer.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        if let Err(err) = self.poll_up_response(cx) {
-            return Poll::Ready(Err(err));
-        }
         if self.pending.is_empty() {
-            if let Some(ended) = &mut self.ended {
-                return Poll::Ready(std::mem::replace(ended, Ok(())));
+            if self.ended.is_some() {
+                if let Err(err) = self.poll_up_response(cx) {
+                    return Poll::Ready(Err(err));
+                }
+                if let Some(ended) = &mut self.ended {
+                    return Poll::Ready(std::mem::replace(ended, Ok(())));
+                }
             }
-            match ready!(self.download.poll_next_chunk(cx)) {
-                Ok(Some(chunk)) => self.pending = chunk,
-                Ok(None) => return Poll::Ready(Ok(())),
-                Err(err) => return Poll::Ready(Err(err)),
+            let tick = self.up_poll_ticks;
+            self.up_poll_ticks = tick.wrapping_add(1);
+            let mut polled_up = false;
+            if self.up_response.is_some() && (tick & 63) == 0 {
+                polled_up = true;
+                if let Err(err) = self.poll_up_response(cx) {
+                    return Poll::Ready(Err(err));
+                }
+            }
+            match self.download.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => self.pending = chunk,
+                Poll::Ready(Ok(None)) => {
+                    if !polled_up && let Err(err) = self.poll_up_response(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                Poll::Pending => {
+                    if !polled_up && let Err(err) = self.poll_up_response(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                    return Poll::Pending;
+                }
             }
         }
         loop {
@@ -792,75 +1101,75 @@ impl AsyncWrite for H3Stream {
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        match &this.send_state {
-            H3SendState::Sending => match this.send_fut.poll(cx) {
-                Poll::Ready((send, Ok(()))) => this.send_state = H3SendState::Idle(send),
-                Poll::Ready((_, Err(err))) => {
-                    this.send_state = H3SendState::Closed;
-                    return Poll::Ready(Err(io::Error::other(err)));
-                }
-                Poll::Pending => {
-                    if this.outgoing.capacity() != 0 {
-                        this.outgoing = BytesMut::new();
-                    }
-                    return Poll::Pending;
-                }
-            },
-            H3SendState::Finishing | H3SendState::Closed => {
-                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-            }
-            H3SendState::Idle(_) => {}
-        }
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if let Some(res) = this.poll_in_flight_write(cx, buffer.len()) {
+            return res;
         }
         let length = buffer.len().min(CHUNK);
         ensure_outgoing_slab(&mut this.outgoing, length);
         this.outgoing.extend_from_slice(&buffer[..length]);
         let data = this.outgoing.split().freeze();
-        let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
-            H3SendState::Idle(send) => send,
-            _ => unreachable!(),
-        };
-        this.send_fut.set(drive_h3_send(send, Some(data)));
-        match this.send_fut.poll(cx) {
-            Poll::Ready((send, Ok(()))) => {
-                this.send_state = H3SendState::Idle(send);
-                Poll::Ready(Ok(length))
+        this.start_h3_send(cx, data, length)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let total = bufs
+            .iter()
+            .fold(0usize, |acc, b| acc.saturating_add(b.len()));
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if let Some(res) = this.poll_in_flight_write(cx, total) {
+            return res;
+        }
+        let length = total.min(CHUNK);
+        ensure_outgoing_slab(&mut this.outgoing, length);
+        let mut remaining = length;
+        for slice in bufs {
+            if remaining == 0 {
+                break;
             }
-            Poll::Ready((_, Err(err))) => {
-                this.send_state = H3SendState::Closed;
-                Poll::Ready(Err(io::Error::other(err)))
-            }
-            Poll::Pending => {
-                this.send_state = H3SendState::Sending;
-                Poll::Ready(Ok(length))
+            let take = slice.len().min(remaining);
+            if take != 0 {
+                this.outgoing.extend_from_slice(&slice[..take]);
+                remaining -= take;
             }
         }
+        let data = this.outgoing.split().freeze();
+        this.start_h3_send(cx, data, length)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         match &this.send_state {
-            H3SendState::Sending => {
-                let (send, res) = ready!(this.send_fut.poll(cx));
-                match res {
-                    Ok(()) => {
-                        this.send_state = H3SendState::Idle(send);
-                        Poll::Ready(Ok(()))
-                    }
-                    Err(err) => {
-                        this.send_state = H3SendState::Closed;
-                        Poll::Ready(Err(io::Error::other(err)))
-                    }
+            H3SendState::Sending(_) => match ready!(this.send_fut.poll(cx)) {
+                Ok(send) => {
+                    this.send_state = H3SendState::Idle(send);
+                    Poll::Ready(Ok(()))
                 }
-            }
+                Err(err) => {
+                    this.send_state = H3SendState::Closed;
+                    this.outgoing = BytesMut::new();
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+            },
             H3SendState::Finishing => {
-                let (_send, res) = ready!(this.send_fut.poll(cx));
+                let res = ready!(this.send_fut.poll(cx));
                 this.send_state = H3SendState::Closed;
                 match res {
-                    Ok(()) => Poll::Ready(Ok(())),
+                    Ok(_) => Poll::Ready(Ok(())),
                     Err(err) => Poll::Ready(Err(io::Error::other(err))),
                 }
             }
@@ -870,18 +1179,18 @@ impl AsyncWrite for H3Stream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
+        if this.outgoing.capacity() != 0 {
+            this.outgoing = BytesMut::new();
+        }
         loop {
             match &this.send_state {
-                H3SendState::Sending => {
-                    let (send, res) = ready!(this.send_fut.poll(cx));
-                    match res {
-                        Ok(()) => this.send_state = H3SendState::Idle(send),
-                        Err(err) => {
-                            this.send_state = H3SendState::Closed;
-                            return Poll::Ready(Err(io::Error::other(err)));
-                        }
+                H3SendState::Sending(_) => match ready!(this.send_fut.poll(cx)) {
+                    Ok(send) => this.send_state = H3SendState::Idle(send),
+                    Err(err) => {
+                        this.send_state = H3SendState::Closed;
+                        return Poll::Ready(Err(io::Error::other(err)));
                     }
-                }
+                },
                 H3SendState::Idle(_) => {
                     let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
                         H3SendState::Idle(send) => send,
@@ -891,10 +1200,10 @@ impl AsyncWrite for H3Stream {
                     this.send_state = H3SendState::Finishing;
                 }
                 H3SendState::Finishing => {
-                    let (_send, res) = ready!(this.send_fut.poll(cx));
+                    let res = ready!(this.send_fut.poll(cx));
                     this.send_state = H3SendState::Closed;
                     return match res {
-                        Ok(()) => Poll::Ready(Ok(())),
+                        Ok(_) => Poll::Ready(Ok(())),
                         Err(err) => Poll::Ready(Err(io::Error::other(err))),
                     };
                 }
@@ -904,14 +1213,438 @@ impl AsyncWrite for H3Stream {
     }
 }
 
+enum DirectDownload {
+    H2(H2Download),
+    H3(H3Download),
+}
+
+impl DirectDownload {
+    fn poll_next_chunk(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Option<Bytes>>> {
+        match self {
+            Self::H2(download) => download.poll_next_chunk(cx),
+            Self::H3(download) => download.poll_next_chunk(cx),
+        }
+    }
+
+    fn consumed(&mut self, length: usize) -> io::Result<()> {
+        match self {
+            Self::H2(download) => download.consumed(length),
+            Self::H3(_) => Ok(()),
+        }
+    }
+}
+
+struct UploadErrorState {
+    error: Option<String>,
+    read_waker: Option<Waker>,
+}
+
+/// Shared error propagation slot between the background `packet-up` uploader
+/// task and `PacketUpStream`: lock-free on the read hot path (`failed` atomic),
+/// waking a parked reader immediately if the uploader fails.
+struct UploadErrorSlot {
+    failed: AtomicBool,
+    state: Mutex<UploadErrorState>,
+}
+
+impl UploadErrorSlot {
+    fn new() -> Self {
+        Self {
+            failed: AtomicBool::new(false),
+            state: Mutex::new(UploadErrorState {
+                error: None,
+                read_waker: None,
+            }),
+        }
+    }
+
+    fn set_error(&self, msg: String) {
+        let waker = {
+            let mut state = self.state.lock().unwrap();
+            if state.error.is_none() {
+                state.error = Some(msg);
+            }
+            self.failed.store(true, Ordering::Release);
+            state.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    fn take_error(&self) -> io::Error {
+        let state = self.state.lock().unwrap();
+        match &state.error {
+            Some(msg) => io::Error::other(msg.clone()),
+            None => io::ErrorKind::BrokenPipe.into(),
+        }
+    }
+
+    fn register_read_waker(&self, cx: &Context<'_>) -> Option<io::Error> {
+        let mut state = self.state.lock().unwrap();
+        if self.failed.load(Ordering::Acquire) {
+            return Some(match &state.error {
+                Some(msg) => io::Error::other(msg.clone()),
+                None => io::ErrorKind::BrokenPipe.into(),
+            });
+        }
+        match &mut state.read_waker {
+            Some(existing) if existing.will_wake(cx.waker()) => {}
+            slot => *slot = Some(cx.waker().clone()),
+        }
+        None
+    }
+}
+
+struct UploadPipeInner {
+    buf: VecDeque<u8>,
+    writer_closed: bool,
+    reader_closed: bool,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+}
+
+struct UploadPipeWriter {
+    inner: Arc<Mutex<UploadPipeInner>>,
+    upload_err: Arc<UploadErrorSlot>,
+}
+
+struct UploadPipeReader {
+    inner: Arc<Mutex<UploadPipeInner>>,
+}
+
+fn upload_pipe(upload_err: Arc<UploadErrorSlot>) -> (UploadPipeWriter, UploadPipeReader) {
+    let inner = Arc::new(Mutex::new(UploadPipeInner {
+        buf: VecDeque::new(),
+        writer_closed: false,
+        reader_closed: false,
+        read_waker: None,
+        write_waker: None,
+    }));
+    (
+        UploadPipeWriter {
+            inner: inner.clone(),
+            upload_err,
+        },
+        UploadPipeReader { inner },
+    )
+}
+
+impl UploadPipeWriter {
+    fn poll_write(&mut self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        if self.upload_err.failed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(self.upload_err.take_error()));
+        }
+        if data.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        let (written, waker) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.writer_closed {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if inner.reader_closed {
+                drop(inner);
+                return Poll::Ready(Err(if self.upload_err.failed.load(Ordering::Acquire) {
+                    self.upload_err.take_error()
+                } else {
+                    io::ErrorKind::BrokenPipe.into()
+                }));
+            }
+            let room = BRIDGE.saturating_sub(inner.buf.len());
+            if room == 0 {
+                match &mut inner.write_waker {
+                    Some(existing) if existing.will_wake(cx.waker()) => {}
+                    slot => *slot = Some(cx.waker().clone()),
+                }
+                return Poll::Pending;
+            }
+            if inner.buf.capacity() == 0 {
+                inner.buf.reserve_exact(BRIDGE);
+            }
+            let take = data.len().min(room);
+            inner.buf.extend(&data[..take]);
+            (take, inner.read_waker.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_write_vectored(
+        &mut self,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        if self.upload_err.failed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(self.upload_err.take_error()));
+        }
+        if bufs.iter().all(|b| b.is_empty()) {
+            return Poll::Ready(Ok(0));
+        }
+        let (written, waker) = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.writer_closed {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if inner.reader_closed {
+                drop(inner);
+                return Poll::Ready(Err(if self.upload_err.failed.load(Ordering::Acquire) {
+                    self.upload_err.take_error()
+                } else {
+                    io::ErrorKind::BrokenPipe.into()
+                }));
+            }
+            let room = BRIDGE.saturating_sub(inner.buf.len());
+            if room == 0 {
+                match &mut inner.write_waker {
+                    Some(existing) if existing.will_wake(cx.waker()) => {}
+                    slot => *slot = Some(cx.waker().clone()),
+                }
+                return Poll::Pending;
+            }
+            if inner.buf.capacity() == 0 {
+                inner.buf.reserve_exact(BRIDGE);
+            }
+            let mut written = 0usize;
+            for slice in bufs {
+                let take = slice.len().min(room - written);
+                if take != 0 {
+                    inner.buf.extend(&slice[..take]);
+                    written += take;
+                    if written == room {
+                        break;
+                    }
+                }
+            }
+            (written, inner.read_waker.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Poll::Ready(Ok(written))
+    }
+
+    fn poll_flush(&mut self) -> Poll<io::Result<()>> {
+        if self.upload_err.failed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(self.upload_err.take_error()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(&mut self) -> Poll<io::Result<()>> {
+        let waker = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.writer_closed = true;
+            inner.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        if self.upload_err.failed.load(Ordering::Acquire) {
+            return Poll::Ready(Err(self.upload_err.take_error()));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for UploadPipeWriter {
+    fn drop(&mut self) {
+        let waker = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.writer_closed = true;
+            inner.read_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl AsyncRead for UploadPipeReader {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let waker = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.buf.is_empty() {
+                if inner.writer_closed {
+                    return Poll::Ready(Ok(()));
+                }
+                match &mut inner.read_waker {
+                    Some(existing) if existing.will_wake(cx.waker()) => {}
+                    slot => *slot = Some(cx.waker().clone()),
+                }
+                return Poll::Pending;
+            }
+            let n = inner.buf.len().min(buf.remaining());
+            let (front, back) = inner.buf.as_slices();
+            let first = n.min(front.len());
+            buf.put_slice(&front[..first]);
+            let second = n - first;
+            if second != 0 {
+                buf.put_slice(&back[..second]);
+            }
+            inner.buf.drain(..n);
+            inner.write_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl Drop for UploadPipeReader {
+    fn drop(&mut self) {
+        let waker = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.reader_closed = true;
+            inner.buf = VecDeque::new();
+            inner.write_waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Direct-download `packet-up` stream for HTTP/2 and HTTP/3 downloads:
+/// reads directly from `H2Download`/`H3Download` with zero `duplex` copy or
+/// cross-task wakeup, while `AsyncWrite` feeds the background `Packets`
+/// uploader task through a bounded vectored upload pipe.
+pub(crate) struct PacketUpStream {
+    download: DirectDownload,
+    upload: UploadPipeWriter,
+    upload_err: Arc<UploadErrorSlot>,
+    cancel: CancellationToken,
+    pending: Bytes,
+    ended: Option<io::Result<()>>,
+    #[expect(dead_code, reason = "held while the tunnel lives")]
+    leases: (Option<Arc<Lease>>, Option<Lease>),
+}
+
+impl AsyncRead for PacketUpStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buffer.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.upload_err.failed.load(Ordering::Acquire) {
+            self.cancel.cancel();
+            return Poll::Ready(Err(self.upload_err.take_error()));
+        }
+        if self.pending.is_empty() {
+            if let Some(ended) = &mut self.ended {
+                return Poll::Ready(std::mem::replace(ended, Ok(())));
+            }
+            match self.download.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => self.pending = chunk,
+                Poll::Ready(Ok(None)) => {
+                    self.cancel.cancel();
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Err(err)) => {
+                    self.cancel.cancel();
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Pending => {
+                    if let Some(err) = self.upload_err.register_read_waker(cx) {
+                        return Poll::Ready(Err(err));
+                    }
+                    return Poll::Pending;
+                }
+            }
+        }
+        let mut consumed = 0usize;
+        loop {
+            let length = self.pending.len().min(buffer.remaining());
+            buffer.put_slice(&self.pending[..length]);
+            self.pending.advance(length);
+            consumed += length;
+            if buffer.remaining() == 0 {
+                break;
+            }
+            match self.download.poll_next_chunk(cx) {
+                Poll::Ready(Ok(Some(chunk))) => self.pending = chunk,
+                Poll::Ready(Ok(None)) => {
+                    self.cancel.cancel();
+                    self.ended = Some(Ok(()));
+                    break;
+                }
+                Poll::Ready(Err(err)) => {
+                    self.cancel.cancel();
+                    self.ended = Some(Err(err));
+                    break;
+                }
+                Poll::Pending => break,
+            }
+        }
+        if consumed != 0
+            && let Err(err) = self.download.consumed(consumed)
+            && self.ended.is_none()
+        {
+            self.cancel.cancel();
+            self.ended = Some(Err(err));
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for PacketUpStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.upload.poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        self.upload.poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.upload.poll_flush()
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.upload.poll_shutdown()
+    }
+}
+
+impl Drop for PacketUpStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
 /// Client XHTTP tunnel stream: direct zero-copy over HTTP/2 and HTTP/3 for
-/// `stream-one` and `stream-up`, or duplex-bridged for `packet-up` / HTTP/1.1 /
-/// mixed split transports.
+/// `stream-one`, `stream-up`, and `packet-up` downloads, or duplex-bridged for
+/// HTTP/1.1 / mixed split `stream-up` transports.
 pub struct ClientStream(ClientStreamInner);
 
 enum ClientStreamInner {
     Direct(Box<H2Stream>),
     DirectH3(Box<H3Stream>),
+    PacketUp(Box<PacketUpStream>),
     Bridged(DuplexStream),
 }
 
@@ -924,6 +1657,7 @@ impl AsyncRead for ClientStream {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
             ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
+            ClientStreamInner::PacketUp(stream) => Pin::new(&mut **stream).poll_read(cx, buf),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_read(cx, buf),
         }
     }
@@ -938,7 +1672,36 @@ impl AsyncWrite for ClientStream {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
             ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
+            ClientStreamInner::PacketUp(stream) => Pin::new(&mut **stream).poll_write(cx, buf),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.0 {
+            ClientStreamInner::Direct(stream) => {
+                Pin::new(&mut **stream).poll_write_vectored(cx, bufs)
+            }
+            ClientStreamInner::DirectH3(stream) => {
+                Pin::new(&mut **stream).poll_write_vectored(cx, bufs)
+            }
+            ClientStreamInner::PacketUp(stream) => {
+                Pin::new(&mut **stream).poll_write_vectored(cx, bufs)
+            }
+            ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match &self.0 {
+            ClientStreamInner::Direct(stream) => (**stream).is_write_vectored(),
+            ClientStreamInner::DirectH3(stream) => (**stream).is_write_vectored(),
+            ClientStreamInner::PacketUp(stream) => (**stream).is_write_vectored(),
+            ClientStreamInner::Bridged(stream) => stream.is_write_vectored(),
         }
     }
 
@@ -946,6 +1709,7 @@ impl AsyncWrite for ClientStream {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_flush(cx),
             ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_flush(cx),
+            ClientStreamInner::PacketUp(stream) => Pin::new(&mut **stream).poll_flush(cx),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_flush(cx),
         }
     }
@@ -954,6 +1718,7 @@ impl AsyncWrite for ClientStream {
         match &mut self.0 {
             ClientStreamInner::Direct(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
             ClientStreamInner::DirectH3(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
+            ClientStreamInner::PacketUp(stream) => Pin::new(&mut **stream).poll_shutdown(cx),
             ClientStreamInner::Bridged(stream) => Pin::new(stream).poll_shutdown(cx),
         }
     }
@@ -979,6 +1744,7 @@ pub async fn tunnel(
         separate.is_none() || mode != Mode::StreamOne,
         "stream-one has no separate download"
     );
+    let separate_down = separate.is_some();
     let (down_link, down_lease, down_target) = match separate {
         Some(down) => (down.link, down.lease, Some(down.target)),
         None => (link.clone(), None, None),
@@ -1016,8 +1782,32 @@ pub async fn tunnel(
         }
         Mode::StreamUp => {
             let session = target.session_id();
-            let down = down_target.request(&Method::GET, &session, None, &[])?;
-            let up = target.request(&method, &session, None, target.grpc_header())?;
+            let (down, up) = if separate_down {
+                (
+                    down_target.request(&Method::GET, &session, None, &[])?,
+                    target.request(&method, &session, None, target.grpc_header())?,
+                )
+            } else {
+                let template = RequestTemplate::new(target)?;
+                let session_header = template.session_header_value(target.config, &session)?;
+                let down = template.build_request_with_session(
+                    target.config,
+                    &Method::GET,
+                    &session,
+                    None,
+                    &[],
+                    session_header.as_ref(),
+                )?;
+                let up = template.build_request_with_session(
+                    target.config,
+                    &method,
+                    &session,
+                    None,
+                    target.grpc_header(),
+                    session_header.as_ref(),
+                )?;
+                (down, up)
+            };
             if let (Link::H2(up_conns), Link::H2(down_conns)) = (&link, &down_link) {
                 let (download, _down_send, _down_slot) =
                     xhttp_link::h2_open_direct(down_conns, down, true).await?;
@@ -1081,21 +1871,78 @@ pub async fn tunnel(
         Mode::PacketUp => {
             let session = target.session_id();
             let template = RequestTemplate::new(target)?;
-            let (local, remote) = tokio::io::duplex(BRIDGE);
-            let down = down_target.request(&Method::GET, &session, None, &[])?;
-            let (download, _) = down_link.open(down, false).await?;
+            let session_header = template.session_header_value(target.config, &session)?;
+            let down = if separate_down {
+                down_target.request(&Method::GET, &session, None, &[])?
+            } else {
+                template.build_request_with_session(
+                    target.config,
+                    &Method::GET,
+                    &session,
+                    None,
+                    &[],
+                    session_header.as_ref(),
+                )?
+            };
             let packets = Packets {
                 config: Arc::new(target.config.clone()),
                 template,
                 session,
+                session_header,
                 method,
                 link,
             };
+            let direct = match &down_link {
+                Link::H2(down_conns) => {
+                    let (download, _down_send, _down_slot) =
+                        xhttp_link::h2_open_direct(down_conns, down, true).await?;
+                    DirectDownload::H2(download)
+                }
+                Link::H3 {
+                    sender: down_sender,
+                    ..
+                } => {
+                    let (download, _) = xhttp_link::h3_open_direct(down_sender, down, true).await?;
+                    DirectDownload::H3(download)
+                }
+                Link::H1 { .. } => {
+                    let (local, remote) = tokio::io::duplex(BRIDGE);
+                    let (download, _) = down_link.open(down, false).await?;
+                    tokio::spawn(async move {
+                        let _down_lease = down_lease;
+                        report(packets.relay(download, remote, lease).await);
+                    });
+                    return Ok(ClientStream(ClientStreamInner::Bridged(local)));
+                }
+            };
+            let cancel = CancellationToken::new();
+            let upload_err = Arc::new(UploadErrorSlot::new());
+            let (upload_tx, mut upload_rx) = upload_pipe(upload_err.clone());
+            let lease = lease.map(Arc::new);
+            let up_lease = lease.clone();
+            let up_cancel = cancel.clone();
+            let up_err = upload_err.clone();
             tokio::spawn(async move {
-                let _down_lease = down_lease;
-                report(packets.relay(download, remote, lease).await);
+                let result = packets
+                    .transmit_direct(&mut upload_rx, up_lease, up_cancel)
+                    .await;
+                if let Err(error) = result {
+                    up_err.set_error(format!("{error:#}"));
+                    drop(upload_rx);
+                    report(Err(error));
+                }
             });
-            Ok(ClientStream(ClientStreamInner::Bridged(local)))
+            Ok(ClientStream(ClientStreamInner::PacketUp(Box::new(
+                PacketUpStream {
+                    download: direct,
+                    upload: upload_tx,
+                    upload_err,
+                    cancel,
+                    pending: Bytes::new(),
+                    ended: None,
+                    leases: (lease, down_lease),
+                },
+            ))))
         }
     }
 }
@@ -1111,13 +1958,43 @@ fn report(result: Result<()>) {
 }
 
 /// Fills `data` with up to `size` bytes for one upload, taking what arrives until
-/// `due`, as Xray's pipe does while it waits. False once the input has ended.
+/// `due` (or draining immediately-available bytes without creating a timer when
+/// `due` is `None`), as Xray's pipe does while it waits. False once the input has ended.
 async fn gather(
     input: &mut (impl tokio::io::AsyncRead + Unpin),
     data: &mut BytesMut,
     size: usize,
-    due: Instant,
+    due: Option<Instant>,
 ) -> std::io::Result<bool> {
+    let Some(due) = due else {
+        while data.len() < size {
+            data.reserve((size - data.len()).min(CHUNK));
+            let held = !data.is_empty();
+            let left = size - data.len();
+            let mut room = (&mut *data).limit(left);
+            let read = if !held {
+                input.read_buf(&mut room).await?
+            } else {
+                match std::future::poll_fn(|cx| {
+                    let fut = input.read_buf(&mut room);
+                    tokio::pin!(fut);
+                    match fut.poll(cx) {
+                        Poll::Ready(res) => Poll::Ready(Some(res)),
+                        Poll::Pending => Poll::Ready(None),
+                    }
+                })
+                .await
+                {
+                    Some(res) => res?,
+                    None => break,
+                }
+            };
+            if read == 0 {
+                break;
+            }
+        }
+        return Ok(!data.is_empty());
+    };
     let timer = tokio::time::sleep_until(due);
     tokio::pin!(timer);
     while data.len() < size {
@@ -1146,6 +2023,7 @@ struct Packets {
     config: Arc<Config>,
     template: RequestTemplate,
     session: String,
+    session_header: Option<HeaderValue>,
     method: Method,
     link: Link,
 }
@@ -1156,6 +2034,109 @@ const IN_FLIGHT: usize = 24;
 const IN_FLIGHT_BYTES: usize = 8 << 20;
 
 impl Packets {
+    async fn transmit(
+        &mut self,
+        input: &mut (impl AsyncRead + Unpin),
+        lease: Option<&Lease>,
+    ) -> Result<()> {
+        let config = self.config.clone();
+        // Where uploads go, once the tunnel's own connection is spent. The
+        // download stays where it started, and so does that lease.
+        let mut moved: Option<Lease> = None;
+        // One size for the whole tunnel, drawn from the range, as in Xray.
+        let size = config.post_size.random().clamp(1, 1 << 20);
+        let mut data = BytesMut::new();
+        let mut last_post_len = 0usize;
+        let mut answers = FuturesUnordered::new();
+        let mut sent: Option<Instant> = None;
+        for seq in 0.. {
+            // Xray waits only when scMinPostsIntervalMs.from > 0.
+            let interval = if config.post_interval.from == 0 {
+                Duration::ZERO
+            } else {
+                Duration::from_millis(config.post_interval.random() as u64)
+            };
+            let due = if interval.is_zero() {
+                None
+            } else {
+                sent.map(|sent| sent + interval)
+            };
+            let target_reserve = last_post_len.clamp(CHUNK.min(size), size);
+            if data.capacity() < target_reserve {
+                data.reserve(target_reserve.saturating_sub(data.len()));
+            }
+            let gathered = {
+                let gather_fut = gather(input, &mut data, size, due);
+                tokio::pin!(gather_fut);
+                loop {
+                    tokio::select! {
+                        biased;
+                        Some(result) = answers.next(), if !answers.is_empty() => {
+                            result?;
+                        }
+                        result = &mut gather_fut => break result?,
+                    }
+                }
+            };
+            if !gathered {
+                break;
+            }
+            last_post_len = data.len();
+            if config.post_interval.from != 0 {
+                sent = Some(Instant::now());
+            }
+            if let Some(current) = moved.as_ref().or(lease)
+                && current.spent()
+                && matches!(self.link, Link::H2(..))
+            {
+                match current.renew().await {
+                    Some(Ok((link, next))) => {
+                        self.link = link;
+                        moved = Some(next);
+                    }
+                    // The old connection may still take it.
+                    Some(Err(error)) => crate::log::debug(
+                        "transport/internet/splithttp",
+                        &format!("upload stays on the old connection: {error:#}"),
+                    ),
+                    None => {}
+                }
+            }
+            let answer = self.post(seq, data.split().freeze()).await?;
+            answers.push(drain(answer));
+            if let Some(current) = moved.as_ref().or(lease) {
+                current.requested();
+            }
+            let limit = match self.link {
+                Link::H1 { .. } => H1_IN_FLIGHT,
+                // A slow uplink would otherwise hold every outstanding post in memory.
+                _ => IN_FLIGHT.min((IN_FLIGHT_BYTES / size).max(2)),
+            };
+            while answers.len() >= limit {
+                if let Some(result) = answers.next().await {
+                    result?;
+                }
+            }
+        }
+        while let Some(result) = answers.next().await {
+            result?;
+        }
+        Ok(())
+    }
+
+    async fn transmit_direct(
+        mut self,
+        input: &mut UploadPipeReader,
+        lease: Option<Arc<Lease>>,
+        cancel: CancellationToken,
+    ) -> Result<()> {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => Ok(()),
+            result = self.transmit(input, lease.as_deref()) => result,
+        }
+    }
+
     async fn relay(
         mut self,
         download: Answer,
@@ -1172,79 +2153,7 @@ impl Packets {
             output.shutdown().await?;
             Ok::<(), anyhow::Error>(())
         };
-        let transmit = async {
-            let config = self.config.clone();
-            // Where uploads go, once the tunnel's own connection is spent. The
-            // download stays where it started, and so does that lease.
-            let mut moved: Option<Lease> = None;
-            // One size for the whole tunnel, drawn from the range, as in Xray.
-            let size = config.post_size.random().clamp(1, 1 << 20);
-            let mut data = BytesMut::new();
-            let mut answers = FuturesUnordered::new();
-            let mut sent: Option<Instant> = None;
-            for seq in 0.. {
-                // Xray waits only when scMinPostsIntervalMs.from > 0.
-                let interval = if config.post_interval.from == 0 {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(config.post_interval.random() as u64)
-                };
-                let due = sent.map_or_else(Instant::now, |sent| sent + interval);
-                let gathered = {
-                    let gather_fut = gather(&mut input, &mut data, size, due);
-                    tokio::pin!(gather_fut);
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(result) = answers.next(), if !answers.is_empty() => {
-                                result?;
-                            }
-                            result = &mut gather_fut => break result?,
-                        }
-                    }
-                };
-                if !gathered {
-                    break;
-                }
-                sent = Some(Instant::now());
-                if let Some(current) = moved.as_ref().or(lease.as_ref())
-                    && current.spent()
-                    && matches!(self.link, Link::H2(..))
-                {
-                    match current.renew().await {
-                        Some(Ok((link, next))) => {
-                            self.link = link;
-                            moved = Some(next);
-                        }
-                        // The old connection may still take it.
-                        Some(Err(error)) => crate::log::debug(
-                            "transport/internet/splithttp",
-                            &format!("upload stays on the old connection: {error:#}"),
-                        ),
-                        None => {}
-                    }
-                }
-                let answer = self.post(seq, data.split().freeze()).await?;
-                answers.push(drain(answer));
-                if let Some(current) = moved.as_ref().or(lease.as_ref()) {
-                    current.requested();
-                }
-                let limit = match self.link {
-                    Link::H1 { .. } => H1_IN_FLIGHT,
-                    // A slow uplink would otherwise hold every outstanding post in memory.
-                    _ => IN_FLIGHT.min((IN_FLIGHT_BYTES / size).max(2)),
-                };
-                while answers.len() >= limit {
-                    if let Some(result) = answers.next().await {
-                        result?;
-                    }
-                }
-            }
-            while let Some(result) = answers.next().await {
-                result?;
-            }
-            Ok::<(), anyhow::Error>(())
-        };
+        let transmit = self.transmit(&mut input, lease.as_ref());
         tokio::pin!(receive, transmit);
         tokio::select! {
             result = &mut receive => result,
@@ -1261,41 +2170,75 @@ impl Packets {
         let mut headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
         let in_body = matches!(config.data_place, Place::Auto | Place::Body);
         if !in_body {
-            let text = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&data);
-            let mut rest = text.as_str();
+            let mut rest = Bytes::from(
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(&data)
+                    .into_bytes(),
+            );
+            let est_chunks = rest.len().div_ceil(2048).max(1);
+            headers.reserve(est_chunks);
+            let key_bytes = config.data_key.as_bytes();
+            let mut name_stack = [0u8; 128];
+            let stack_prefix = if config.data_place == Place::Header
+                && key_bytes.len() + 1 + 20 <= name_stack.len()
+            {
+                name_stack[..key_bytes.len()].copy_from_slice(key_bytes);
+                name_stack[key_bytes.len()] = b'-';
+                Some(key_bytes.len() + 1)
+            } else {
+                None
+            };
+            let mut cookie_slab = if config.data_place == Place::Cookie {
+                BytesMut::with_capacity(rest.len() + est_chunks * (key_bytes.len() + 12))
+            } else {
+                BytesMut::new()
+            };
             for index in 0u64.. {
                 if rest.is_empty() {
                     break;
                 }
-                let (chunk, tail) = rest.split_at(config.chunk_size().min(rest.len()));
-                rest = tail;
+                let take = config.chunk_size().min(rest.len());
+                let chunk = rest.split_to(take);
                 match config.data_place {
-                    Place::Header => headers.push((
-                        HeaderName::from_bytes(format!("{}-{index}", config.data_key).as_bytes())?,
-                        HeaderValue::from_str(chunk)?,
-                    )),
+                    Place::Header => {
+                        let idx = SeqBuf::new(index);
+                        let idx_bytes = idx.as_str().as_bytes();
+                        let name = if let Some(prefix_len) = stack_prefix {
+                            let end = prefix_len + idx_bytes.len();
+                            name_stack[prefix_len..end].copy_from_slice(idx_bytes);
+                            HeaderName::from_bytes(&name_stack[..end])?
+                        } else {
+                            HeaderName::from_bytes(
+                                format!("{}-{}", config.data_key, idx.as_str()).as_bytes(),
+                            )?
+                        };
+                        headers.push((name, HeaderValue::from_maybe_shared(chunk)?));
+                    }
                     Place::Cookie => {
                         let idx = SeqBuf::new(index);
-                        let mut val = BytesMut::with_capacity(
-                            config.data_key.len() + 2 + idx.as_str().len() + chunk.len(),
-                        );
-                        val.extend_from_slice(config.data_key.as_bytes());
-                        val.put_u8(b'_');
-                        val.extend_from_slice(idx.as_str().as_bytes());
-                        val.put_u8(b'=');
-                        val.extend_from_slice(chunk.as_bytes());
-                        headers.push((COOKIE, HeaderValue::from_maybe_shared(val.freeze())?));
+                        let needed = key_bytes.len() + 2 + idx.as_str().len() + chunk.len();
+                        cookie_slab.reserve(needed);
+                        cookie_slab.extend_from_slice(key_bytes);
+                        cookie_slab.put_u8(b'_');
+                        cookie_slab.extend_from_slice(idx.as_str().as_bytes());
+                        cookie_slab.put_u8(b'=');
+                        cookie_slab.extend_from_slice(&chunk);
+                        headers.push((
+                            COOKIE,
+                            HeaderValue::from_maybe_shared(cookie_slab.split().freeze())?,
+                        ));
                     }
                     _ => bail!("unsupported uplink data placement"),
                 }
             }
         }
-        let request = self.template.build_request(
+        let request = self.template.build_request_with_session(
             config,
             &self.method,
             &self.session,
             Some(seq),
             &headers,
+            self.session_header.as_ref(),
         )?;
         let body = if in_body { data } else { Bytes::new() };
         self.link.post(request, body).await
@@ -1316,12 +2259,39 @@ mod tests {
         });
         let mut data = BytesMut::new();
         let due = Instant::now() + Duration::from_millis(30);
-        assert!(gather(&mut reader, &mut data, 8000, due).await.unwrap());
+        assert!(
+            gather(&mut reader, &mut data, 8000, Some(due))
+                .await
+                .unwrap()
+        );
         assert_eq!((data.len(), Instant::now() >= due), (8000, true));
         data.clear();
         let due = Instant::now() + Duration::from_millis(30);
-        assert!(gather(&mut reader, &mut data, 8000, due).await.unwrap());
+        assert!(
+            gather(&mut reader, &mut data, 8000, Some(due))
+                .await
+                .unwrap()
+        );
         assert_eq!(data.len(), 2000);
+    }
+
+    #[tokio::test]
+    async fn gather_zero_interval_drains_ready_bytes_without_blocking() {
+        let upload_err = Arc::new(UploadErrorSlot::new());
+        let (mut tx, mut rx) = upload_pipe(upload_err);
+        let written = std::future::poll_fn(|cx| {
+            let bufs = [io::IoSlice::new(b"hello "), io::IoSlice::new(b"world")];
+            tx.poll_write_vectored(cx, &bufs)
+        })
+        .await
+        .unwrap();
+        assert_eq!(written, 11);
+        let mut data = BytesMut::new();
+        assert!(gather(&mut rx, &mut data, 8000, None).await.unwrap());
+        assert_eq!(&data[..], b"hello world");
+        drop(tx);
+        data.clear();
+        assert!(!gather(&mut rx, &mut data, 8000, None).await.unwrap());
     }
 
     #[test]
@@ -1402,9 +2372,333 @@ mod tests {
     }
 
     #[test]
+    fn prebuilt_padding_covers_obfs_placements() {
+        for settings in [
+            serde_json::json!({
+                "path": "/p",
+                "mode": "packet-up",
+                "xPaddingBytes": "64-128",
+                "xPaddingObfsMode": true,
+                "xPaddingPlacement": "header",
+                "xPaddingHeader": "X-Pad",
+                "sessionIDPlacement": "header",
+                "seqPlacement": "header"
+            }),
+            serde_json::json!({
+                "path": "/p",
+                "mode": "packet-up",
+                "xPaddingBytes": "64-128",
+                "xPaddingObfsMode": true,
+                "xPaddingPlacement": "cookie",
+                "xPaddingKey": "pad_c",
+                "sessionIDPlacement": "cookie",
+                "seqPlacement": "cookie"
+            }),
+            serde_json::json!({
+                "path": "/p",
+                "mode": "packet-up",
+                "xPaddingBytes": "64-128",
+                "xPaddingObfsMode": true,
+                "xPaddingPlacement": "query",
+                "xPaddingKey": "pad_q"
+            }),
+            serde_json::json!({
+                "path": "/p",
+                "mode": "packet-up",
+                "xPaddingBytes": "64-128",
+                "xPaddingObfsMode": true,
+                "xPaddingPlacement": "queryInHeader",
+                "xPaddingHeader": "X-Pad-Q",
+                "xPaddingKey": "pad_qh"
+            }),
+        ] {
+            let config = Config::parse(settings).unwrap();
+            let target = Target {
+                config: &config,
+                scheme: "https",
+                authority: "a.test",
+                agent: "t",
+            };
+            let template = RequestTemplate::new(&target).unwrap();
+            let session_header = template.session_header_value(&config, "sid").unwrap();
+            let req = template
+                .build_request_with_session(
+                    &config,
+                    &Method::POST,
+                    "sid",
+                    Some(9),
+                    &[],
+                    session_header.as_ref(),
+                )
+                .unwrap();
+            assert!(config.padding_valid(req.uri(), req.headers()));
+            assert_eq!(
+                config.metadata(req.uri(), req.headers()),
+                ("sid".into(), "9".into())
+            );
+        }
+    }
+
+    #[test]
     fn h3_stream_and_client_stream_are_send_and_unpin() {
         fn assert_stream<T: AsyncRead + AsyncWrite + Send + Unpin + 'static>() {}
+        assert_stream::<H2Stream>();
         assert_stream::<H3Stream>();
+        assert_stream::<PacketUpStream>();
         assert_stream::<ClientStream>();
+    }
+
+    async fn h3_loopback_connections(
+        client_stream_window: u32,
+        server_stream_window: u32,
+    ) -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+    ) {
+        use quinn::crypto::rustls::QuicServerConfig;
+        use quinn::rustls as tls;
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = tls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = tls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cert_der);
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(digest.as_ref());
+
+        let mut tls_server = tls::ServerConfig::builder_with_provider(crate::quic::provider())
+            .with_protocol_versions(&[&tls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        tls_server.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(tls_server).unwrap(),
+        ));
+        let mut server_transport = quinn::TransportConfig::default();
+        server_transport.stream_receive_window(quinn::VarInt::from_u32(server_stream_window));
+        server_transport.receive_window(quinn::VarInt::from_u32(
+            server_stream_window.max(65_536) * 4,
+        ));
+        server_cfg.transport_config(Arc::new(server_transport));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let client_crypto = crate::quic::client_crypto(vec![pin], || Ok(vec![]), b"h3").unwrap();
+        let mut client_cfg = quinn::ClientConfig::new(client_crypto);
+        let mut client_transport = quinn::TransportConfig::default();
+        client_transport.stream_receive_window(quinn::VarInt::from_u32(client_stream_window));
+        client_transport.receive_window(quinn::VarInt::from_u32(
+            client_stream_window.max(65_536) * 4,
+        ));
+        client_cfg.transport_config(Arc::new(client_transport));
+
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let (client_conn, server_conn) = tokio::join!(
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+        );
+        (client_ep, server_ep, client_conn, server_conn)
+    }
+
+    #[tokio::test]
+    async fn h3_stream_write_all_without_flush_does_not_deadlock_under_small_window() {
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_loopback_connections(65_536, 4096).await;
+
+        let payload = vec![0xABu8; 32 * 1024];
+        let expected_len = payload.len();
+
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+            let resolver = h3_server.accept().await.unwrap().unwrap();
+            let (_req, stream) = resolver.resolve_request().await.unwrap();
+            let (mut send, mut recv) = stream.split();
+            send.send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+
+            let mut received = 0usize;
+            while received < expected_len {
+                let chunk = recv.recv_data().await.unwrap().expect("unexpected EOF");
+                received += chunk.remaining();
+            }
+            send.send_data(Bytes::from_static(b"pong")).await.unwrap();
+            send.finish().await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(200), h3_server.accept()).await;
+        });
+
+        let (mut driver, sender) = h3::client::builder()
+            .send_grease(false)
+            .build(h3_quinn::Connection::new(client_conn))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        let req = Request::post("https://localhost/").body(()).unwrap();
+        let (download, upload) = xhttp_link::h3_open_direct(&sender, req, false)
+            .await
+            .unwrap();
+        let mut stream = H3Stream::new(download, upload.unwrap(), None, (None, None));
+
+        // Non-flushing caller: `write_all` exceeds the 4 KiB QUIC stream receive
+        // window, then immediately enters `read_exact` without calling `flush`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&payload).await.unwrap();
+            let mut resp = [0u8; 4];
+            stream.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"pong");
+            stream.shutdown().await.unwrap();
+        })
+        .await
+        .expect("H3Stream write_all + read_exact without flush deadlocked");
+
+        server_task.await.unwrap();
+        driver_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h3_stream_drop_while_sending_resets_stream_without_killing_connection() {
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_loopback_connections(65_536, 4096).await;
+
+        let (resp1_sent_tx, resp1_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client_done_tx, client_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+
+            // Stream 1: hold without reading so the 4 KiB receive window stays
+            // full until the client drops `H3Stream` mid-DATA-frame, then drain
+            // stream 1 so `h3` parses the stream termination (RESET vs FIN).
+            let resolver1 = h3_server.accept().await.unwrap().unwrap();
+            let (_req1, mut stream1) = resolver1.resolve_request().await.unwrap();
+            stream1
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            let _ = resp1_sent_tx.send(());
+
+            let _ = dropped_rx.await;
+            let mut stream1_reset = false;
+            loop {
+                match stream1.recv_data().await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(_) => {
+                        stream1_reset = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                stream1_reset,
+                "expected dropped mid-frame H3Stream to reset QUIC stream"
+            );
+
+            // Stream 2: normal request/response on the SAME HTTP/3 connection.
+            let resolver2 = h3_server.accept().await.unwrap().unwrap();
+            let (_req2, stream2) = resolver2.resolve_request().await.unwrap();
+            let (mut send2, mut recv2) = stream2.split();
+            send2
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while let Some(mut chunk) = recv2.recv_data().await.unwrap() {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                got.extend_from_slice(&bytes);
+                if got.len() >= 5 {
+                    break;
+                }
+            }
+            assert_eq!(&got[..5], b"alive");
+            send2.send_data(Bytes::from_static(b"ok")).await.unwrap();
+            send2.finish().await.unwrap();
+            let _ = client_done_rx.await;
+        });
+
+        let (mut driver, sender) = h3::client::builder()
+            .send_grease(false)
+            .build(h3_quinn::Connection::new(client_conn.clone()))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        // Open Stream 1 and push a 32 KiB write that blocks mid-DATA-frame on the 4 KiB window.
+        let req1 = Request::post("https://localhost/s1").body(()).unwrap();
+        let (dl1, up1) = xhttp_link::h3_open_direct(&sender, req1, false)
+            .await
+            .unwrap();
+        let mut s1 = H3Stream::new(dl1, up1.unwrap(), None, (None, None));
+        let big = vec![0xCDu8; 32 * 1024];
+        let mut pending_hit = false;
+        for _ in 0..8 {
+            let poll =
+                std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s1).poll_write(cx, &big)))
+                    .await;
+            if poll.is_pending() {
+                pending_hit = true;
+                break;
+            }
+        }
+        assert!(pending_hit, "expected H3Stream poll_write to hit Pending");
+        assert!(matches!(s1.send_state, H3SendState::Sending(_)));
+
+        // Wait until the server has sent its 200 OK headers so dropping s1
+        // resets Stream 1 during DATA reception rather than racing send_response().
+        resp1_sent_rx.await.unwrap();
+        // Drop Stream 1 while `Sending`: must reset the stream rather than emitting
+        // a clean QUIC FIN mid-DATA-frame (which would cause connection-fatal H3_FRAME_ERROR).
+        drop(s1);
+        let _ = dropped_tx.send(());
+
+        // Stream 2 on the exact same HTTP/3 connection must still work cleanly.
+        let req2 = Request::post("https://localhost/s2").body(()).unwrap();
+        let (dl2, up2) = xhttp_link::h3_open_direct(&sender, req2, false)
+            .await
+            .unwrap();
+        let mut s2 = H3Stream::new(dl2, up2.unwrap(), None, (None, None));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            s2.write_all(b"alive").await.unwrap();
+            let mut resp = [0u8; 2];
+            s2.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"ok");
+            s2.shutdown().await.unwrap();
+        })
+        .await
+        .expect("sibling HTTP/3 stream failed after mid-frame drop");
+
+        assert!(client_conn.close_reason().is_none());
+        let _ = client_done_tx.send(());
+        server_task.await.unwrap();
+        driver_task.abort();
     }
 }

@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use regex::RegexSet;
@@ -53,50 +54,132 @@ pub struct ProcNetEntry {
     pub inode: u64,
 }
 
-/// Looks up the owning local process for a socket on the current platform.
-///
-/// Returns `None` if the socket cannot be matched or on unsupported platforms.
+/// Linux TCP socket state values (`include/net/tcp_states.h`).
+const TCP_STATE_TIME_WAIT: u8 = 0x06;
+const TCP_STATE_LISTEN: u8 = 0x0A;
+
+/// Netlink `inet_diag_req_v2.idiag_states` bitmask for exact socket lookups.
+/// Excludes `TCP_TIME_WAIT` and `TCP_LISTEN` for TCP so orphan/listening sockets
+/// cannot shadow live client flows.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn diag_states_mask(proto: SocketProtocol) -> u32 {
+    match proto {
+        SocketProtocol::Tcp => !((1u32 << TCP_STATE_TIME_WAIT) | (1u32 << TCP_STATE_LISTEN)),
+        SocketProtocol::Udp => !0u32,
+    }
+}
+
+/// Strips the trailing `" (deleted)"` suffix Linux appends to `/proc/<pid>/exe`
+/// symlinks after an in-place binary upgrade.
+#[cfg(any(target_os = "linux", test))]
+#[inline]
+fn normalize_proc_exe_path(raw: &str) -> Option<String> {
+    let trimmed = raw.strip_suffix(" (deleted)").unwrap_or(raw);
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Maximum number of `(proto, local, remote)` socket tuples probed for one routed flow.
+pub const MAX_LOOKUP_CANDIDATES: usize = 4;
+
+/// Builds the ordered list of `(proto, local, remote)` socket tuples to query
+/// for a routed flow across TUN, TPROXY, Linux `REDIRECT`, SOCKS5/HTTP TCP,
+/// unconnected UDP, and SOCKS5 `UDP ASSOCIATE` (whose `Flow` carries the TCP
+/// control socket).
+pub fn build_lookup_candidates(
+    proto: SocketProtocol,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    target: Option<SocketAddr>,
+) -> (
+    [Option<(SocketProtocol, SocketAddr, Option<SocketAddr>)>; MAX_LOOKUP_CANDIDATES],
+    usize,
+) {
+    let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+    let listener = SocketAddr::new(listener.ip().to_canonical(), listener.port());
+    let target = target
+        .filter(|t| t.port() != 0)
+        .map(|t| SocketAddr::new(t.ip().to_canonical(), t.port()));
+
+    let mut out = [None; MAX_LOOKUP_CANDIDATES];
+    let mut len = 0usize;
+    let mut push = |cand: (SocketProtocol, SocketAddr, Option<SocketAddr>)| {
+        if len < MAX_LOOKUP_CANDIDATES && !out[..len].contains(&Some(cand)) {
+            out[len] = Some(cand);
+            len += 1;
+        }
+    };
+
+    if listener.port() == 0 {
+        // TUN / TPROXY without listener port: prefer exact 4-tuple using `target`
+        // so Linux NETLINK_SOCK_DIAG O(1) lookup succeeds directly.
+        if let Some(target_addr) = target {
+            push((proto, peer, Some(target_addr)));
+            if proto == SocketProtocol::Udp {
+                // Fallback for unconnected UDP sockets.
+                push((SocketProtocol::Udp, peer, None));
+            }
+        } else {
+            push((proto, peer, None));
+        }
+    } else {
+        // 1. Direct proxy listener (SOCKS5 TCP, HTTP proxy TCP, etc.).
+        push((proto, peer, Some(listener)));
+        // 2. Linux REDIRECT / dokodemo-door with followRedirect: the local app's
+        // kernel socket has remote == SO_ORIGINAL_DST while flow.listener is the NAT listener.
+        if let Some(target_addr) = target
+            && target_addr != listener
+        {
+            push((proto, peer, Some(target_addr)));
+        }
+        if proto == SocketProtocol::Udp {
+            // 3. Unconnected UDP socket fallback.
+            push((SocketProtocol::Udp, peer, None));
+            // 4. SOCKS5 UDP ASSOCIATE passes the TCP control channel's Flow.
+            push((SocketProtocol::Tcp, peer, Some(listener)));
+        }
+    }
+    (out, len)
+}
+
 #[cfg(target_os = "linux")]
-pub fn lookup_process(
+fn lookup_proc_net_socket(
     proto: SocketProtocol,
     local: SocketAddr,
     remote: Option<SocketAddr>,
-) -> Option<ProcessInfo> {
-    let local = SocketAddr::new(local.ip().to_canonical(), local.port());
-    let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
+) -> Option<ProcNetEntry> {
+    let (path, ipv6) = match (proto, local.is_ipv6()) {
+        (SocketProtocol::Tcp, false) => ("/proc/net/tcp", false),
+        (SocketProtocol::Tcp, true) => ("/proc/net/tcp6", true),
+        (SocketProtocol::Udp, false) => ("/proc/net/udp", false),
+        (SocketProtocol::Udp, true) => ("/proc/net/udp6", true),
+    };
 
-    // Fast path: Linux NETLINK_SOCK_DIAG O(1) kernel socket lookup when 4-tuple is known.
-    let entry = netlink_lookup_socket(proto, local, remote).or_else(|| {
-        let (path, ipv6) = match (proto, local.is_ipv6()) {
-            (SocketProtocol::Tcp, false) => ("/proc/net/tcp", false),
-            (SocketProtocol::Tcp, true) => ("/proc/net/tcp6", true),
-            (SocketProtocol::Udp, false) => ("/proc/net/udp", false),
-            (SocketProtocol::Udp, true) => ("/proc/net/udp6", true),
-        };
+    find_proc_net_entry_from_file(path, proto, ipv6, local, remote)
+        // Dual-stack IPv4 connections may appear in tcp6/udp6 as ::ffff:a.b.c.d.
+        .or_else(|| {
+            if !ipv6 {
+                let fallback_path = match proto {
+                    SocketProtocol::Tcp => "/proc/net/tcp6",
+                    SocketProtocol::Udp => "/proc/net/udp6",
+                };
+                find_proc_net_entry_from_file(fallback_path, proto, true, local, remote)
+            } else {
+                None
+            }
+        })
+}
 
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|content| find_proc_net_entry(&content, ipv6, local, remote))
-            // Dual-stack IPv4 connections may appear in tcp6/udp6 as ::ffff:a.b.c.d.
-            .or_else(|| {
-                if !ipv6 {
-                    let fallback_path = match proto {
-                        SocketProtocol::Tcp => "/proc/net/tcp6",
-                        SocketProtocol::Udp => "/proc/net/udp6",
-                    };
-                    std::fs::read_to_string(fallback_path)
-                        .ok()
-                        .and_then(|content| find_proc_net_entry(&content, true, local, remote))
-                } else {
-                    None
-                }
-            })
-    })?;
+#[cfg(target_os = "linux")]
+fn resolve_proc_net_entry_arc(entry: ProcNetEntry) -> Option<Arc<ProcessInfo>> {
+    // Reject orphan / TIME_WAIT kernel sockets that carry inode == 0 so they
+    // are never falsely attributed to root (`uid: Some(0)`).
+    if entry.inode == 0 {
+        return None;
+    }
 
-    if entry.inode != 0
-        && let Some(cached) = lookup_cached_inode(entry.inode, entry.uid)
-    {
-        return Some((*cached).clone());
+    if let Some(cached) = lookup_cached_inode(entry.inode, entry.uid) {
+        return Some(cached);
     }
 
     let mut info = ProcessInfo {
@@ -105,9 +188,7 @@ pub fn lookup_process(
     };
 
     let mut extra_inodes = Vec::new();
-    if entry.inode != 0
-        && let Some((pid, discovered)) = find_pid_by_socket_inode(entry.inode, Some(entry.uid))
-    {
+    if let Some((pid, discovered)) = find_pid_by_socket_inode(entry.inode, Some(entry.uid)) {
         extra_inodes = discovered;
         let (proc_name, proc_path) = lookup_cached_pid(pid, entry.uid);
         info.process_name = proc_name;
@@ -124,15 +205,137 @@ pub fn lookup_process(
 
     info.package_name = lookup_cached_package(entry.uid);
 
-    if entry.inode != 0 {
-        store_cached_inodes(
-            entry.inode,
-            &extra_inodes,
-            std::sync::Arc::new(info.clone()),
-        );
-    }
+    let info = Arc::new(info);
+    store_cached_inodes(entry.inode, &extra_inodes, Arc::clone(&info));
 
     Some(info)
+}
+
+/// Looks up the owning local process for a socket on the current platform,
+/// returning a shared `Arc<ProcessInfo>` to avoid cloning strings on inode cache hits.
+///
+/// Returns `None` if the socket cannot be matched or on unsupported platforms.
+#[cfg(target_os = "linux")]
+pub fn lookup_process_arc(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    let local = SocketAddr::new(local.ip().to_canonical(), local.port());
+    let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
+
+    // Fast path: Linux NETLINK_SOCK_DIAG O(1) kernel socket lookup when 4-tuple is known.
+    let entry = netlink_lookup_socket(proto, local, remote)
+        .filter(|e| e.inode != 0)
+        .or_else(|| lookup_proc_net_socket(proto, local, remote))?;
+
+    resolve_proc_net_entry_arc(entry)
+}
+
+/// Looks up the owning local process for a routed flow using the full inbound
+/// candidate cascade in a single blocking pass.
+#[cfg(target_os = "linux")]
+pub fn lookup_process_for_flow_arc(
+    proto: SocketProtocol,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    target: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    let (candidates, count) = build_lookup_candidates(proto, peer, listener, target);
+    // Phase 1: try O(1) NETLINK_SOCK_DIAG for every exact 4-tuple candidate first.
+    for cand in candidates[..count].iter().flatten() {
+        let (c_proto, c_local, c_remote) = *cand;
+        if c_remote.is_some()
+            && let Some(entry) = netlink_lookup_socket(c_proto, c_local, c_remote)
+            && entry.inode != 0
+        {
+            return resolve_proc_net_entry_arc(entry);
+        }
+    }
+    // Phase 2: fall back to `/proc/net/{tcp,tcp6,udp,udp6}` in candidate order.
+    for cand in candidates[..count].iter().flatten() {
+        let (c_proto, c_local, c_remote) = *cand;
+        if let Some(entry) = lookup_proc_net_socket(c_proto, c_local, c_remote)
+            && entry.inode != 0
+        {
+            return resolve_proc_net_entry_arc(entry);
+        }
+    }
+    None
+}
+
+/// Looks up the owning local process for a routed flow on non-Linux platforms.
+#[cfg(not(target_os = "linux"))]
+pub fn lookup_process_for_flow_arc(
+    _proto: SocketProtocol,
+    _peer: SocketAddr,
+    _listener: SocketAddr,
+    _target: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    None
+}
+
+/// Async helper that runs [`lookup_process_for_flow_arc`] in a single blocking task.
+pub async fn lookup_process_for_flow_async_arc(
+    proto: SocketProtocol,
+    peer: SocketAddr,
+    listener: SocketAddr,
+    target: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || {
+            lookup_process_for_flow_arc(proto, peer, listener, target)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        lookup_process_for_flow_arc(proto, peer, listener, target)
+    }
+}
+
+/// Looks up the owning local process for a socket on the current platform,
+/// returning a shared `Arc<ProcessInfo>`.
+#[cfg(not(target_os = "linux"))]
+pub fn lookup_process_arc(
+    _proto: SocketProtocol,
+    _local: SocketAddr,
+    _remote: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    None
+}
+
+/// Looks up the owning local process for a socket on the current platform.
+///
+/// Returns `None` if the socket cannot be matched or on unsupported platforms.
+pub fn lookup_process(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcessInfo> {
+    lookup_process_arc(proto, local, remote).map(|p| (*p).clone())
+}
+
+/// Async helper that runs [`lookup_process_arc`] off Tokio's async worker threads.
+pub async fn lookup_process_async_arc(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || lookup_process_arc(proto, local, remote))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        lookup_process_arc(proto, local, remote)
+    }
 }
 
 /// Async helper that runs [`lookup_process`] off Tokio's async worker threads.
@@ -141,17 +344,9 @@ pub async fn lookup_process_async(
     local: SocketAddr,
     remote: Option<SocketAddr>,
 ) -> Option<ProcessInfo> {
-    #[cfg(target_os = "linux")]
-    {
-        tokio::task::spawn_blocking(move || lookup_process(proto, local, remote))
-            .await
-            .ok()
-            .flatten()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        lookup_process(proto, local, remote)
-    }
+    lookup_process_async_arc(proto, local, remote)
+        .await
+        .map(|p| (*p).clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -292,7 +487,7 @@ mod netlink_diag {
                     },
                     idiag_ext: 0,
                     pad: 0,
-                    idiag_states: !0u32,
+                    idiag_states: super::diag_states_mask(proto),
                     id: InetDiagSockId {
                         idiag_sport: src_port.to_be(),
                         idiag_dport: dst_port.to_be(),
@@ -381,6 +576,9 @@ mod netlink_diag {
                     let diag = unsafe {
                         std::ptr::read_unaligned(buf.as_ptr().add(hdr_len).cast::<InetDiagMsg>())
                     };
+                    if diag.idiag_inode == 0 {
+                        return Ok(None);
+                    }
                     return Ok(Some((diag.idiag_uid, u64::from(diag.idiag_inode))));
                 }
                 return Err(());
@@ -718,15 +916,6 @@ fn lookup_cached_package(uid: u32) -> Option<String> {
     result
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn lookup_process(
-    _proto: SocketProtocol,
-    _local: SocketAddr,
-    _remote: Option<SocketAddr>,
-) -> Option<ProcessInfo> {
-    None
-}
-
 #[cfg(any(target_os = "linux", test))]
 #[inline]
 fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
@@ -966,12 +1155,13 @@ fn find_pid_by_socket_inode(inode: u64, uid: Option<u32>) -> Option<(u32, Vec<u6
     let mut discovered = Vec::new();
 
     // Fast path: probe recently matched PIDs from `pid_cache` before scanning `/proc`.
-    let probed_pids = recent_cached_pids(uid);
+    let mut probed_pids = recent_cached_pids(uid);
     for &pid in &probed_pids {
         if scan_pid_fds(proc_fd.fd(), pid, uid, inode, &mut discovered) {
             return Some((pid, discovered));
         }
     }
+    probed_pids.sort_unstable();
 
     let proc_dir = OwnedDir::from_owned_fd(proc_fd)?;
     loop {
@@ -991,7 +1181,7 @@ fn find_pid_by_socket_inode(inode: u64, uid: Option<u32>) -> Option<(u32, Vec<u6
         let Some(pid) = parse_ascii_u32(name_bytes) else {
             continue;
         };
-        if probed_pids.contains(&pid) {
+        if probed_pids.binary_search(&pid).is_ok() {
             continue;
         }
         if let Some(expected_uid) = uid
@@ -1017,7 +1207,7 @@ fn read_proc_comm(pid: u32) -> Option<String> {
 #[cfg(target_os = "linux")]
 fn read_proc_exe(pid: u32) -> Option<String> {
     let link = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    link.to_str().map(str::to_owned)
+    normalize_proc_exe_path(link.to_str()?)
 }
 
 #[cfg(target_os = "linux")]
@@ -1028,6 +1218,32 @@ fn read_proc_cmdline_argv0(pid: u32) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
+#[inline]
+fn parse_proc_net_rest(
+    local_tok: &str,
+    mut cols: std::str::SplitWhitespace<'_>,
+    ipv6: bool,
+) -> Option<(ProcNetEntry, u8)> {
+    let remote_tok = cols.next()?;
+    let state_tok = cols.next()?;
+    let uid_tok = cols.nth(3)?;
+    let inode_tok = cols.nth(1)?;
+    let local_addr = parse_proc_net_addr(local_tok, ipv6)?;
+    let remote_addr = parse_proc_net_addr(remote_tok, ipv6)?;
+    let state = u8::from_str_radix(state_tok, 16).ok()?;
+    let uid = uid_tok.parse::<u32>().ok()?;
+    let inode = inode_tok.parse::<u64>().ok()?;
+    Some((
+        ProcNetEntry {
+            local_addr,
+            remote_addr,
+            uid,
+            inode,
+        },
+        state,
+    ))
+}
+
 /// Parses a single data line from `/proc/net/{tcp,tcp6,udp,udp6}`.
 pub fn parse_proc_net_line(line: &str, ipv6: bool) -> Option<ProcNetEntry> {
     let mut cols = line.split_whitespace();
@@ -1036,19 +1252,7 @@ pub fn parse_proc_net_line(line: &str, ipv6: bool) -> Option<ProcNetEntry> {
         return None;
     }
     let local_tok = cols.next()?;
-    let remote_tok = cols.next()?;
-    let uid_tok = cols.nth(4)?;
-    let inode_tok = cols.nth(1)?;
-    let local_addr = parse_proc_net_addr(local_tok, ipv6)?;
-    let remote_addr = parse_proc_net_addr(remote_tok, ipv6)?;
-    let uid = uid_tok.parse::<u32>().ok()?;
-    let inode = inode_tok.parse::<u64>().ok()?;
-    Some(ProcNetEntry {
-        local_addr,
-        remote_addr,
-        uid,
-        inode,
-    })
+    parse_proc_net_rest(local_tok, cols, ipv6).map(|(entry, _)| entry)
 }
 
 fn parse_proc_net_addr(token: &str, ipv6: bool) -> Option<SocketAddr> {
@@ -1089,13 +1293,140 @@ fn format_hex_port(port: u16) -> [u8; 5] {
     ]
 }
 
-/// Finds the best matching entry in `/proc/net/{tcp,tcp6,udp,udp6}` content.
+enum ProcNetLineMatch {
+    None,
+    Fallback(ProcNetEntry),
+    Exact(ProcNetEntry),
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn match_proc_net_line(
+    line: &str,
+    proto: SocketProtocol,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+    port_suffix: &[u8; 5],
+    expected_local_len: usize,
+    has_fallback: bool,
+) -> ProcNetLineMatch {
+    // Pre-filter by local `:XXXX` hex port before parsing IPs/uid/inode.
+    let mut cols = line.split_whitespace();
+    let Some(slot) = cols.next() else {
+        return ProcNetLineMatch::None;
+    };
+    if !slot.ends_with(':') {
+        return ProcNetLineMatch::None;
+    }
+    let Some(local_tok) = cols.next() else {
+        return ProcNetLineMatch::None;
+    };
+    if local_tok.len() != expected_local_len
+        || !local_tok.as_bytes()[expected_local_len - 5..].eq_ignore_ascii_case(port_suffix)
+    {
+        return ProcNetLineMatch::None;
+    }
+    let Some((entry, state)) = parse_proc_net_rest(local_tok, cols, ipv6) else {
+        return ProcNetLineMatch::None;
+    };
+    // Skip orphan / TIME_WAIT sockets with inode 0, listening sockets (`0A`),
+    // and TCP TIME_WAIT (`06`) sockets.
+    if entry.inode == 0
+        || state == TCP_STATE_LISTEN
+        || (proto == SocketProtocol::Tcp && state == TCP_STATE_TIME_WAIT)
+    {
+        return ProcNetLineMatch::None;
+    }
+    let remote_unspecified =
+        entry.remote_addr.port() == 0 && entry.remote_addr.ip().is_unspecified();
+    if entry.local_addr == local {
+        if let Some(rem) = remote {
+            if entry.remote_addr == rem {
+                return ProcNetLineMatch::Exact(entry);
+            }
+            if proto == SocketProtocol::Udp && remote_unspecified {
+                return ProcNetLineMatch::Fallback(entry);
+            }
+        } else {
+            return ProcNetLineMatch::Exact(entry);
+        }
+    } else if proto == SocketProtocol::Udp
+        && !has_fallback
+        && entry.local_addr.port() == local.port()
+        && entry.local_addr.ip().is_unspecified()
+        && remote_unspecified
+    {
+        return ProcNetLineMatch::Fallback(entry);
+    }
+    ProcNetLineMatch::None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_proc_net_entry_from_reader<R: std::io::BufRead>(
+    mut reader: R,
+    proto: SocketProtocol,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcNetEntry> {
+    let local = SocketAddr::new(local.ip().to_canonical(), local.port());
+    let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
+    let port_suffix = format_hex_port(local.port());
+    let expected_local_len = if ipv6 { 37 } else { 13 }; // 32 + 5 or 8 + 5
+    let mut fallback: Option<ProcNetEntry> = None;
+    let mut line = String::with_capacity(256);
+
+    // Skip the header line.
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        match match_proc_net_line(
+            &line,
+            proto,
+            ipv6,
+            local,
+            remote,
+            &port_suffix,
+            expected_local_len,
+            fallback.is_some(),
+        ) {
+            ProcNetLineMatch::Exact(entry) => return Some(entry),
+            ProcNetLineMatch::Fallback(entry) => fallback = Some(entry),
+            ProcNetLineMatch::None => {}
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "linux")]
+fn find_proc_net_entry_from_file(
+    path: &str,
+    proto: SocketProtocol,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcNetEntry> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(16 * 1024, file);
+    find_proc_net_entry_from_reader(reader, proto, ipv6, local, remote)
+}
+
+/// Finds the best matching entry in `/proc/net/{tcp,tcp6,udp,udp6}` content for `proto`.
 ///
-/// Prefers an exact `(local, remote)` match; for unconnected UDP sockets (or
-/// when `remote` is `None`), falls back to matching `local` (or `0.0.0.0:<port>`
-/// / `[::]:<port>`).
-pub fn find_proc_net_entry(
+/// For TCP, matches only active non-listening/non-TIME_WAIT sockets with exact
+/// local address (and remote address when provided). For UDP, prefers an exact
+/// `(local, remote)` match and falls back to unconnected UDP sockets bound to
+/// `local` or `0.0.0.0:<port>` / `[::]:<port>`.
+pub fn find_proc_net_entry_for_proto(
     content: &str,
+    proto: SocketProtocol,
     ipv6: bool,
     local: SocketAddr,
     remote: Option<SocketAddr>,
@@ -1107,41 +1438,36 @@ pub fn find_proc_net_entry(
     let mut fallback: Option<ProcNetEntry> = None;
 
     for line in content.lines().skip(1) {
-        // Pre-filter by local `:XXXX` hex port before parsing IPs/uid/inode.
-        let mut cols = line.split_whitespace();
-        let Some(_slot) = cols.next() else {
-            continue;
-        };
-        let Some(local_tok) = cols.next() else {
-            continue;
-        };
-        if local_tok.len() != expected_local_len
-            || !local_tok.as_bytes()[expected_local_len - 5..].eq_ignore_ascii_case(&port_suffix)
-        {
-            continue;
-        }
-        let Some(entry) = parse_proc_net_line(line, ipv6) else {
-            continue;
-        };
-        if entry.local_addr == local {
-            if let Some(rem) = remote {
-                if entry.remote_addr == rem {
-                    return Some(entry);
-                }
-                if entry.remote_addr.port() == 0 && entry.remote_addr.ip().is_unspecified() {
-                    fallback = Some(entry);
-                }
-            } else {
-                return Some(entry);
-            }
-        } else if entry.local_addr.port() == local.port()
-            && entry.local_addr.ip().is_unspecified()
-            && fallback.is_none()
-        {
-            fallback = Some(entry);
+        match match_proc_net_line(
+            line,
+            proto,
+            ipv6,
+            local,
+            remote,
+            &port_suffix,
+            expected_local_len,
+            fallback.is_some(),
+        ) {
+            ProcNetLineMatch::Exact(entry) => return Some(entry),
+            ProcNetLineMatch::Fallback(entry) => fallback = Some(entry),
+            ProcNetLineMatch::None => {}
         }
     }
     fallback
+}
+
+/// Finds the best matching entry in `/proc/net/{tcp,tcp6,udp,udp6}` content.
+///
+/// Prefers an exact `(local, remote)` match; for unconnected UDP sockets (or
+/// when `remote` is `None`), falls back to matching `local` (or `0.0.0.0:<port>`
+/// / `[::]:<port>`).
+pub fn find_proc_net_entry(
+    content: &str,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcNetEntry> {
+    find_proc_net_entry_for_proto(content, SocketProtocol::Udp, ipv6, local, remote)
 }
 
 /// Parses Android `/data/system/packages.list` into a `uid -> package_name` map.
@@ -1243,6 +1569,7 @@ impl ProcessMatcher {
                 if self.matches_process_str(path) {
                     matched = true;
                 } else if let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
+                    && info.process_name.as_deref() != Some(base)
                     && self.matches_process_str(base)
                 {
                     matched = true;
@@ -1485,6 +1812,192 @@ org.telegram.messenger 10145 0 /data/user/0/org.telegram.messenger default none 
         // Non-matching port returns None.
         assert!(
             find_proc_net_entry(&content, false, "10.0.0.2:9999".parse().unwrap(), None).is_none()
+        );
+
+        // Streaming reader matches in-memory parser identically.
+        let streamed_exact = find_proc_net_entry_from_reader(
+            std::io::Cursor::new(content.as_bytes()),
+            SocketProtocol::Udp,
+            false,
+            "10.0.0.2:8080".parse().unwrap(),
+            Some("8.8.8.8:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(streamed_exact, exact);
+
+        let streamed_fb = find_proc_net_entry_from_reader(
+            std::io::Cursor::new(content.as_bytes()),
+            SocketProtocol::Udp,
+            false,
+            "10.0.0.9:8080".parse().unwrap(),
+            Some("1.1.1.1:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(streamed_fb, fb);
+
+        assert!(
+            find_proc_net_entry_from_reader(
+                std::io::Cursor::new(b""),
+                SocketProtocol::Udp,
+                false,
+                "10.0.0.2:8080".parse().unwrap(),
+                None
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn deleted_proc_exe_suffix_is_stripped() {
+        let cleaned = normalize_proc_exe_path("/usr/bin/firefox (deleted)").unwrap();
+        assert_eq!(cleaned, "/usr/bin/firefox");
+        assert_eq!(
+            Path::new(&cleaned).file_name().and_then(|n| n.to_str()),
+            Some("firefox")
+        );
+        assert_eq!(
+            normalize_proc_exe_path("/usr/bin/curl").as_deref(),
+            Some("/usr/bin/curl")
+        );
+        assert_eq!(normalize_proc_exe_path(" (deleted)"), None);
+
+        let matcher = ProcessMatcher::compile(vec!["firefox".into()], vec![], vec![]).unwrap();
+        assert!(matcher.matches(&ProcessInfo {
+            process_name: None,
+            process_path: Some(cleaned),
+            uid: Some(1000),
+            package_name: None,
+        }));
+    }
+
+    #[test]
+    fn proc_net_rejects_zero_inode_and_tcp_listen_or_time_wait_wildcards() {
+        let local_hex = format!("{:08X}", u32::from_ne_bytes([10, 0, 0, 2]));
+        let any_hex = format!("{:08X}", u32::from_ne_bytes([0, 0, 0, 0]));
+        let remote_hex = format!("{:08X}", u32::from_ne_bytes([8, 8, 8, 8]));
+        let content = format!(
+            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+               0: {any_hex}:1F90 {any_hex}:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 11111\n\
+               1: {local_hex}:1F90 {remote_hex}:01BB 06 00000000:00000000 00:00000000 00000000     0        0 0\n\
+               2: {local_hex}:1F91 {remote_hex}:01BB 01 00000000:00000000 00:00000000 00000000     0        0 0\n\
+               3: {any_hex}:1F92 {any_hex}:0000 07 00000000:00000000 00:00000000 00000000  1005        0 44444\n"
+        );
+        // TCP LISTEN (0A) and TCP TIME_WAIT (06) with inode 0 must not match.
+        assert!(
+            find_proc_net_entry_for_proto(
+                &content,
+                SocketProtocol::Tcp,
+                false,
+                "10.0.0.2:8080".parse().unwrap(),
+                Some("8.8.8.8:443".parse().unwrap()),
+            )
+            .is_none()
+        );
+        // Established TCP entry with inode == 0 must be rejected (never attributed to uid 0).
+        assert!(
+            find_proc_net_entry_for_proto(
+                &content,
+                SocketProtocol::Tcp,
+                false,
+                "10.0.0.2:8081".parse().unwrap(),
+                Some("8.8.8.8:443".parse().unwrap()),
+            )
+            .is_none()
+        );
+        // TCP must not use wildcard 0.0.0.0:<port> fallback even for state 07.
+        assert!(
+            find_proc_net_entry_for_proto(
+                &content,
+                SocketProtocol::Tcp,
+                false,
+                "10.0.0.2:8082".parse().unwrap(),
+                Some("8.8.8.8:443".parse().unwrap()),
+            )
+            .is_none()
+        );
+        // UDP unconnected wildcard socket (state 07, remote 0.0.0.0:0, non-zero inode) matches.
+        let udp_hit = find_proc_net_entry_for_proto(
+            &content,
+            SocketProtocol::Udp,
+            false,
+            "10.0.0.2:8082".parse().unwrap(),
+            Some("8.8.8.8:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(udp_hit.uid, 1005);
+        assert_eq!(udp_hit.inode, 44444);
+
+        // Netlink diag_states_mask excludes TCP_TIME_WAIT (1<<6) and TCP_LISTEN (1<<10).
+        let tcp_mask = diag_states_mask(SocketProtocol::Tcp);
+        assert_eq!(tcp_mask & (1u32 << TCP_STATE_TIME_WAIT), 0);
+        assert_eq!(tcp_mask & (1u32 << TCP_STATE_LISTEN), 0);
+        assert_ne!(tcp_mask & (1u32 << 1), 0); // TCP_ESTABLISHED included
+        assert_eq!(diag_states_mask(SocketProtocol::Udp), !0u32);
+    }
+
+    #[test]
+    fn build_lookup_candidates_covers_tun_redirect_socks_and_udp_associate() {
+        let peer: SocketAddr = "198.18.0.1:50000".parse().unwrap();
+        let tun_listener: SocketAddr = "198.18.0.1:0".parse().unwrap();
+        let target: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        // TUN TCP uses exact target 4-tuple for O(1) NETLINK_SOCK_DIAG.
+        let (cands, n) =
+            build_lookup_candidates(SocketProtocol::Tcp, peer, tun_listener, Some(target));
+        assert_eq!(n, 1);
+        assert_eq!(cands[0], Some((SocketProtocol::Tcp, peer, Some(target))));
+
+        // TUN UDP tries exact target first, then unconnected UDP (remote = None).
+        let (cands, n) =
+            build_lookup_candidates(SocketProtocol::Udp, peer, tun_listener, Some(target));
+        assert_eq!(n, 2);
+        assert_eq!(cands[0], Some((SocketProtocol::Udp, peer, Some(target))));
+        assert_eq!(cands[1], Some((SocketProtocol::Udp, peer, None)));
+
+        // Linux REDIRECT / dokodemo TCP tries listener first, then SO_ORIGINAL_DST target.
+        let proxy_listener: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let client_peer: SocketAddr = "127.0.0.1:51234".parse().unwrap();
+        let (cands, n) = build_lookup_candidates(
+            SocketProtocol::Tcp,
+            client_peer,
+            proxy_listener,
+            Some(target),
+        );
+        assert_eq!(n, 2);
+        assert_eq!(
+            cands[0],
+            Some((SocketProtocol::Tcp, client_peer, Some(proxy_listener)))
+        );
+        assert_eq!(
+            cands[1],
+            Some((SocketProtocol::Tcp, client_peer, Some(target)))
+        );
+
+        // SOCKS5 UDP ASSOCIATE falls back to unconnected UDP and TCP control channel.
+        let socks_listener: SocketAddr = "127.0.0.1:1080".parse().unwrap();
+        let (cands, n) = build_lookup_candidates(
+            SocketProtocol::Udp,
+            client_peer,
+            socks_listener,
+            Some("8.8.8.8:53".parse().unwrap()),
+        );
+        assert_eq!(n, 4);
+        assert_eq!(
+            cands[0],
+            Some((SocketProtocol::Udp, client_peer, Some(socks_listener)))
+        );
+        assert_eq!(
+            cands[1],
+            Some((
+                SocketProtocol::Udp,
+                client_peer,
+                Some("8.8.8.8:53".parse().unwrap())
+            ))
+        );
+        assert_eq!(cands[2], Some((SocketProtocol::Udp, client_peer, None)));
+        assert_eq!(
+            cands[3],
+            Some((SocketProtocol::Tcp, client_peer, Some(socks_listener)))
         );
     }
 

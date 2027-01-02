@@ -18,11 +18,12 @@ use tokio::sync::mpsc;
 use tokio::time::timeout;
 
 use crate::hysteria::{
-    Defragmenter, FRAME_TCP_REQUEST, FragmentEncoder, MAX_ADDRESS, MAX_PADDING, RawDatagram,
-    STATUS_AUTH_OK, encode_whole, padding, put_padding, put_varint, read_varint_slice,
+    DEFRAG_SWEEP_INTERVAL, Defragmenter, FRAME_TCP_REQUEST, FragmentEncoder, MAX_ADDRESS,
+    MAX_PADDING, RawDatagram, STATUS_AUTH_OK, StackAddrBuf, encode_whole, format_u16_dec, padding,
+    put_padding, put_varint, read_varint_slice, try_read_datagram,
 };
 use crate::quic::{self, Congestion, Params};
-use crate::routing::{Router, Target};
+use crate::routing::{Host, Router, Target};
 use crate::udpmask::UdpMask;
 
 const MAX_MESSAGE: u64 = 2048;
@@ -197,15 +198,34 @@ impl Outbound {
     pub async fn tcp(&self, router: &Router, target: &Target) -> Result<Stream> {
         let connection = self.connection(router).await?;
         let (mut send, receive) = connection.quic.open_bi().await?;
-        let address = target.authority();
-        let request = quic::with_tx_slab(16 + address.len() + 512, |buf| {
-            put_varint(buf, FRAME_TCP_REQUEST);
-            put_varint(buf, address.len() as u64);
-            buf.put_slice(address.as_bytes());
-            put_padding(buf, 64, 512);
-            buf.split().freeze()
-        });
-        send.write_all(&request).await?;
+        let request = match &target.host {
+            Host::Ip(ip) => {
+                let addr = StackAddrBuf::format_socket(*ip, target.port);
+                let addr_bytes = addr.as_bytes();
+                quic::with_tx_slab(16 + addr_bytes.len() + 512, |buf| {
+                    put_varint(buf, FRAME_TCP_REQUEST);
+                    put_varint(buf, addr_bytes.len() as u64);
+                    buf.put_slice(addr_bytes);
+                    put_padding(buf, 64, 512);
+                    buf.split().freeze()
+                })
+            }
+            Host::Name(name) => {
+                let mut port_buf = [0u8; 5];
+                let port_len = format_u16_dec(target.port, &mut port_buf);
+                let addr_len = name.len() + 1 + port_len;
+                quic::with_tx_slab(16 + addr_len + 512, |buf| {
+                    put_varint(buf, FRAME_TCP_REQUEST);
+                    put_varint(buf, addr_len as u64);
+                    buf.put_slice(name.as_bytes());
+                    buf.put_u8(b':');
+                    buf.put_slice(&port_buf[..port_len]);
+                    put_padding(buf, 64, 512);
+                    buf.split().freeze()
+                })
+            }
+        };
+        send.write_chunk(request).await?;
         Ok(Stream {
             send,
             receive,
@@ -228,10 +248,12 @@ impl Outbound {
                 fragments: Defragmenter::default(),
             },
         );
+        let max_datagram_size = connection.quic.max_datagram_size().unwrap_or(0);
         let session = Session {
             connection,
             id,
             next_packet: 0,
+            max_datagram_size,
             last_target: None,
         };
         Ok((session, replies))
@@ -363,55 +385,175 @@ async fn dial(settings: &Settings, router: &Router, generation: u64) -> Result<A
     Ok(connection)
 }
 
+trait DatagramSource {
+    async fn read_datagram(&mut self) -> std::result::Result<Bytes, ()>;
+    fn try_read_datagram(&mut self) -> Option<std::result::Result<Bytes, ()>>;
+}
+
+impl DatagramSource for quinn::Connection {
+    async fn read_datagram(&mut self) -> std::result::Result<Bytes, ()> {
+        quinn::Connection::read_datagram(self).await.map_err(drop)
+    }
+
+    fn try_read_datagram(&mut self) -> Option<std::result::Result<Bytes, ()>> {
+        try_read_datagram(self).map(|res| res.map_err(drop))
+    }
+}
+
 /// Hands the datagrams of one connection to their sessions.
 async fn receive_datagrams(quic: quinn::Connection, owner: std::sync::Weak<Connection>) {
+    drive_datagram_receiver(quic, || owner.upgrade(), |conn| &conn.sessions).await;
+}
+
+async fn drive_datagram_receiver<D, S>(
+    mut source: D,
+    upgrade: impl Fn() -> Option<S>,
+    sessions_of: impl Fn(&S) -> &Mutex<quic::FastIntMap<u32, Inbox>>,
+) where
+    D: DatagramSource,
+{
+    const DGRAM_BURST: usize = 32;
     // The session of the last whole datagram: the next ones mostly go there
-    // too, without the sessions lock. A weak sender, so that a session that
-    // ends still sees its queue close.
+    // too, without the sessions lock. A weak sender is retained across awaits
+    // so that a session that ends still sees its queue close immediately.
     let mut last: Option<(u32, mpsc::WeakSender<Reply>)> = None;
-    while let Ok(data) = quic.read_datagram().await {
-        let Some(RawDatagram {
-            session,
-            packet,
-            fragment,
-            count,
-            address,
-            data,
-        }) = RawDatagram::parse(data)
-        else {
-            continue;
-        };
-        drop(address);
-        if count <= 1
-            && let Some((id, packets)) = &last
-            && *id == session
-        {
-            if let Some(packets) = packets.upgrade() {
-                // A full queue drops, as a socket buffer would.
-                let _ = packets.try_send(data);
+    let mut sweep = tokio::time::interval(DEFRAG_SWEEP_INTERVAL);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    sweep.tick().await;
+    'outer: loop {
+        let first = tokio::select! {
+            res = source.read_datagram() => match res {
+                Ok(first) => first,
+                Err(()) => break,
+            },
+            _ = sweep.tick() => {
+                let Some(connection) = upgrade() else {
+                    break;
+                };
+                let now = tokio::time::Instant::now();
+                let mut sessions = sessions_of(&connection).lock().unwrap();
+                for inbox in sessions.values_mut() {
+                    inbox.fragments.expire_if_active(now);
+                }
                 continue;
             }
-            last = None;
-        }
-        let Some(connection) = owner.upgrade() else {
-            break;
         };
-        let mut sessions = connection.sessions.lock().unwrap();
-        let Some(inbox) = sessions.get_mut(&session) else {
-            continue;
-        };
-        if count <= 1 {
-            last = Some((session, inbox.packets.downgrade()));
+        // Within a synchronous burst (no `.await`), hold the upgraded strong
+        // sender so consecutive packets to the same session skip `upgrade()`.
+        let mut active_sender: Option<(u32, mpsc::Sender<Reply>)> = None;
+        let mut burst_now: Option<tokio::time::Instant> = None;
+        let mut pending = Some(first);
+        let mut processed = 0usize;
+        while let Some(raw_bytes) = pending.take() {
+            if let Some(raw) = RawDatagram::parse(raw_bytes) {
+                let session = raw.session;
+                let packet = raw.packet;
+                let fragment = raw.fragment;
+                let count = raw.count;
+                if count > 0 && fragment < count {
+                    let data = raw.into_payload();
+
+                    if count == 1 {
+                        if let Some((id, packets)) = &active_sender
+                            && *id == session
+                        {
+                            if !packets.is_closed() {
+                                let _ = packets.try_send(data);
+                                processed += 1;
+                                if processed >= DGRAM_BURST {
+                                    break;
+                                }
+                                match source.try_read_datagram() {
+                                    Some(Ok(more)) => {
+                                        pending = Some(more);
+                                        continue;
+                                    }
+                                    Some(Err(())) => break 'outer,
+                                    None => break,
+                                }
+                            }
+                            active_sender = None;
+                            if last.as_ref().is_some_and(|(id, _)| *id == session) {
+                                last = None;
+                            }
+                        } else if let Some((id, weak_packets)) = &last
+                            && *id == session
+                        {
+                            if let Some(packets) = weak_packets.upgrade() {
+                                let _ = packets.try_send(data);
+                                active_sender = Some((session, packets));
+                                processed += 1;
+                                if processed >= DGRAM_BURST {
+                                    break;
+                                }
+                                match source.try_read_datagram() {
+                                    Some(Ok(more)) => {
+                                        pending = Some(more);
+                                        continue;
+                                    }
+                                    Some(Err(())) => break 'outer,
+                                    None => break,
+                                }
+                            }
+                            last = None;
+                        }
+                    }
+
+                    let Some(connection) = upgrade() else {
+                        break 'outer;
+                    };
+                    let delivery = {
+                        let mut sessions = sessions_of(&connection).lock().unwrap();
+                        if let Some(inbox) = sessions.get_mut(&session) {
+                            if count == 1 {
+                                if inbox.fragments.has_partial() {
+                                    let now =
+                                        *burst_now.get_or_insert_with(tokio::time::Instant::now);
+                                    inbox.fragments.expire(now);
+                                }
+                                let tx = inbox.packets.clone();
+                                last = Some((session, tx.downgrade()));
+                                Some((tx, None, Some(data)))
+                            } else {
+                                let now = *burst_now.get_or_insert_with(tokio::time::Instant::now);
+                                inbox
+                                    .fragments
+                                    .push_part_detached_at(packet, fragment, count, data, now)
+                                    .map(|completed| (inbox.packets.clone(), Some(completed), None))
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((tx, completed, whole)) = delivery {
+                        let payload = if let Some(completed) = completed {
+                            completed.assemble()
+                        } else {
+                            whole.unwrap()
+                        };
+                        let _ = tx.try_send(payload);
+                        if count == 1 {
+                            active_sender = Some((session, tx));
+                        }
+                    }
+                }
+            }
+            processed += 1;
+            if processed >= DGRAM_BURST {
+                break;
+            }
+            match source.try_read_datagram() {
+                Some(Ok(more)) => pending = Some(more),
+                Some(Err(())) => break 'outer,
+                None => break,
+            }
         }
-        if let Some(data) = inbox.fragments.push_part(packet, fragment, count, data) {
-            // A full queue drops, as a socket buffer would. The datagram slice
-            // or defragmented buffer passes through zero-copy as `Bytes`.
-            let _ = inbox.packets.try_send(data);
-        }
+        // Explicitly drop strong sender before awaiting the next datagram.
+        drop(active_sender);
     }
     // The senders go with the connection, which ends the sessions.
-    if let Some(connection) = owner.upgrade() {
-        connection.sessions.lock().unwrap().clear();
+    if let Some(connection) = upgrade() {
+        sessions_of(&connection).lock().unwrap().clear();
     }
 }
 
@@ -419,35 +561,88 @@ pub struct Session {
     connection: Arc<Connection>,
     id: u32,
     next_packet: u16,
-    /// Cached formatted authority of the last destination: a UDP session mostly
-    /// sends packets to the same target.
+    /// Cached `connection.quic.max_datagram_size()`, refreshed only on `TooLarge`.
+    max_datagram_size: usize,
+    /// Cached formatted authority of the last domain destination; `Host::Ip`
+    /// is formatted onto the stack via [`StackAddrBuf`] with zero allocations.
     last_target: Option<(Target, String)>,
 }
 
 impl Session {
-    pub async fn send(&mut self, target: &Target, data: &[u8]) -> Result<()> {
-        let Some(limit) = self.connection.quic.max_datagram_size() else {
-            bail!("the Hysteria server takes no datagrams");
-        };
-        if self
-            .last_target
-            .as_ref()
-            .is_none_or(|(cached, _)| cached != target)
-        {
-            let authority = target.authority();
-            ensure!(authority.len() <= MAX_ADDRESS, "destination name too long");
-            self.last_target = Some((target.clone(), authority));
+    async fn send_with_limit(
+        quic: &quinn::Connection,
+        id: u32,
+        next_packet: &mut u16,
+        address: &[u8],
+        data: &[u8],
+        limit: usize,
+    ) -> std::result::Result<(), quinn::SendDatagramError> {
+        if let Some(whole) = encode_whole(id, address, data, limit) {
+            return quic.send_datagram_wait(whole).await;
         }
-        let address = self.last_target.as_ref().unwrap().1.as_str();
-        if let Some(whole) = encode_whole(self.id, address, data, limit) {
-            self.connection.quic.send_datagram_wait(whole).await?;
-            return Ok(());
-        }
-        self.next_packet = self.next_packet.wrapping_add(1).max(1);
-        for part in FragmentEncoder::new(self.id, self.next_packet, address, data, limit) {
-            self.connection.quic.send_datagram_wait(part).await?;
+        *next_packet = next_packet.wrapping_add(1).max(1);
+        for part in FragmentEncoder::new(id, *next_packet, address, data, limit) {
+            quic.send_datagram_wait(part).await?;
         }
         Ok(())
+    }
+
+    pub async fn send(&mut self, target: &Target, data: &[u8]) -> Result<()> {
+        if self.max_datagram_size == 0 {
+            let Some(limit) = self.connection.quic.max_datagram_size() else {
+                bail!("the Hysteria server takes no datagrams");
+            };
+            self.max_datagram_size = limit;
+        }
+        let stack_addr;
+        let address: &[u8] = match &target.host {
+            Host::Ip(ip) => {
+                stack_addr = StackAddrBuf::format_socket(*ip, target.port);
+                stack_addr.as_bytes()
+            }
+            Host::Name(_) => {
+                if self
+                    .last_target
+                    .as_ref()
+                    .is_none_or(|(cached, _)| cached != target)
+                {
+                    let authority = target.authority();
+                    ensure!(authority.len() <= MAX_ADDRESS, "destination name too long");
+                    self.last_target = Some((target.clone(), authority));
+                }
+                self.last_target.as_ref().unwrap().1.as_bytes()
+            }
+        };
+        let limit = self.max_datagram_size;
+        match Self::send_with_limit(
+            &self.connection.quic,
+            self.id,
+            &mut self.next_packet,
+            address,
+            data,
+            limit,
+        )
+        .await
+        {
+            Ok(()) => Ok(()),
+            Err(quinn::SendDatagramError::TooLarge) => {
+                let Some(refreshed) = self.connection.quic.max_datagram_size() else {
+                    bail!("the Hysteria server takes no datagrams");
+                };
+                self.max_datagram_size = refreshed;
+                Self::send_with_limit(
+                    &self.connection.quic,
+                    self.id,
+                    &mut self.next_packet,
+                    address,
+                    data,
+                    refreshed,
+                )
+                .await?;
+                Ok(())
+            }
+            Err(err) => Err(err.into()),
+        }
     }
 }
 
@@ -741,5 +936,159 @@ mod tests {
         services.abort_all();
         echo_task.abort();
         Ok(())
+    }
+
+    impl DatagramSource for mpsc::Receiver<Bytes> {
+        async fn read_datagram(&mut self) -> std::result::Result<Bytes, ()> {
+            self.recv().await.ok_or(())
+        }
+
+        fn try_read_datagram(&mut self) -> Option<std::result::Result<Bytes, ()>> {
+            match self.try_recv() {
+                Ok(bytes) => Some(Ok(bytes)),
+                Err(mpsc::error::TryRecvError::Empty) => None,
+                Err(mpsc::error::TryRecvError::Disconnected) => Some(Err(())),
+            }
+        }
+    }
+
+    fn encode_test_datagram(
+        session: u32,
+        packet: u16,
+        fragment: u8,
+        count: u8,
+        data: &'static [u8],
+    ) -> Bytes {
+        crate::hysteria::Datagram {
+            session,
+            packet,
+            fragment,
+            count,
+            address: "192.0.2.1:53".into(),
+            data: Bytes::from_static(data),
+        }
+        .encode()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_datagrams_sweeps_expired_partials_during_fast_path_whole_traffic() {
+        let sessions = Arc::new(Mutex::new(quic::FastIntMap::<u32, Inbox>::default()));
+        let (tx, mut replies) = mpsc::channel(64);
+        sessions.lock().unwrap().insert(
+            1,
+            Inbox {
+                packets: tx,
+                fragments: Defragmenter::default(),
+            },
+        );
+        let (wire_tx, wire_rx) = mpsc::channel::<Bytes>(64);
+        let weak_sessions = Arc::downgrade(&sessions);
+        let driver = tokio::spawn(drive_datagram_receiver(
+            wire_rx,
+            move || weak_sessions.upgrade(),
+            |s: &Arc<Mutex<quic::FastIntMap<u32, Inbox>>>| s.as_ref(),
+        ));
+
+        // 1. Start a partial packet on session 1, then send a whole datagram to prime `last`.
+        wire_tx
+            .send(encode_test_datagram(1, 10, 0, 2, b"part0"))
+            .await
+            .unwrap();
+        wire_tx
+            .send(encode_test_datagram(1, 0, 0, 1, b"whole0"))
+            .await
+            .unwrap();
+        assert_eq!(replies.recv().await.unwrap().as_ref(), b"whole0");
+        assert!(sessions.lock().unwrap()[&1].fragments.has_partial());
+
+        // 2. Malformed datagrams (count == 0, fragment >= count) are dropped.
+        for (fragment, count) in [(0, 0), (1, 0), (1, 1), (2, 2)] {
+            wire_tx
+                .send(encode_test_datagram(1, 0, fragment, count, b"bad"))
+                .await
+                .unwrap();
+        }
+
+        // 3. Stream bursts of whole datagrams that hit both the `last` and `active_sender`
+        // fast paths across DEFRAG_TTL.
+        let steps = (crate::hysteria::DEFRAG_TTL.as_secs() / DEFRAG_SWEEP_INTERVAL.as_secs()) + 2;
+        for _ in 0..steps {
+            tokio::time::advance(DEFRAG_SWEEP_INTERVAL).await;
+            tokio::task::yield_now().await;
+            wire_tx
+                .send(encode_test_datagram(1, 0, 0, 1, b"fast1"))
+                .await
+                .unwrap();
+            wire_tx
+                .send(encode_test_datagram(1, 0, 0, 1, b"fast2"))
+                .await
+                .unwrap();
+            assert_eq!(replies.recv().await.unwrap().as_ref(), b"fast1");
+            assert_eq!(replies.recv().await.unwrap().as_ref(), b"fast2");
+        }
+
+        // The periodic sweep tick must have expired the partial despite whole datagrams
+        // hitting the lock-free `last` fast path.
+        assert!(
+            !sessions.lock().unwrap()[&1].fragments.has_partial(),
+            "stale partial must be swept even when whole datagrams hit the fast path"
+        );
+
+        // 4. Arriving late fragment 1 must NOT reassemble with the expired fragment 0.
+        wire_tx
+            .send(encode_test_datagram(1, 10, 1, 2, b"part1"))
+            .await
+            .unwrap();
+        wire_tx
+            .send(encode_test_datagram(1, 0, 0, 1, b"after"))
+            .await
+            .unwrap();
+        assert_eq!(replies.recv().await.unwrap().as_ref(), b"after");
+
+        drop(wire_tx);
+        driver.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn receive_datagrams_sweeps_expired_partials_when_idle() {
+        let sessions = Arc::new(Mutex::new(quic::FastIntMap::<u32, Inbox>::default()));
+        let (tx, mut replies) = mpsc::channel(64);
+        sessions.lock().unwrap().insert(
+            1,
+            Inbox {
+                packets: tx,
+                fragments: Defragmenter::default(),
+            },
+        );
+        let (wire_tx, wire_rx) = mpsc::channel::<Bytes>(64);
+        let weak_sessions = Arc::downgrade(&sessions);
+        let driver = tokio::spawn(drive_datagram_receiver(
+            wire_rx,
+            move || weak_sessions.upgrade(),
+            |s: &Arc<Mutex<quic::FastIntMap<u32, Inbox>>>| s.as_ref(),
+        ));
+
+        wire_tx
+            .send(encode_test_datagram(1, 20, 0, 2, b"idle0"))
+            .await
+            .unwrap();
+        wire_tx
+            .send(encode_test_datagram(1, 0, 0, 1, b"sync"))
+            .await
+            .unwrap();
+        assert_eq!(replies.recv().await.unwrap().as_ref(), b"sync");
+        assert!(sessions.lock().unwrap()[&1].fragments.has_partial());
+
+        // No further datagrams arrive; advancing past DEFRAG_TTL + sweep interval clears it.
+        tokio::time::advance(crate::hysteria::DEFRAG_TTL + DEFRAG_SWEEP_INTERVAL).await;
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        assert!(
+            !sessions.lock().unwrap()[&1].fragments.has_partial(),
+            "stale partial must be swept during idle periods"
+        );
+
+        drop(wire_tx);
+        driver.await.unwrap();
     }
 }

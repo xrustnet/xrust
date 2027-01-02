@@ -25,11 +25,20 @@ pub trait Account {
     fn secret(&self) -> Option<u64> {
         None
     }
+
+    /// Whether this account uses the XTLS Vision flow (`xtls-rprx-vision`).
+    fn is_vision(&self) -> bool {
+        false
+    }
 }
 
 impl Account for User {
     fn email(&self) -> &str {
         &self.email
+    }
+
+    fn is_vision(&self) -> bool {
+        self.vision
     }
 }
 
@@ -128,6 +137,7 @@ pub struct UserMap<K, V> {
     by_secret: Index<K>,
     hasher: std::hash::RandomState,
     generation: u64,
+    vision_count: usize,
 }
 
 impl<K, V> Default for UserMap<K, V> {
@@ -138,6 +148,7 @@ impl<K, V> Default for UserMap<K, V> {
             by_secret: HashMap::new(),
             hasher: std::hash::RandomState::new(),
             generation: 0,
+            vision_count: 0,
         }
     }
 }
@@ -146,6 +157,12 @@ impl<K, V> UserMap<K, V> {
     #[allow(dead_code)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// O(1) check for whether any user in this map has Vision enabled.
+    #[inline]
+    pub fn has_vision(&self) -> bool {
+        self.vision_count > 0
     }
 }
 
@@ -194,9 +211,12 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
         if let Some(secret) = value.secret() {
             index_add(&mut self.by_secret, secret, key);
         }
+        if value.is_vision() {
+            self.vision_count += 1;
+        }
     }
 
-    fn unindex(&mut self, key: &K, email: &str, secret: Option<u64>) {
+    fn unindex(&mut self, key: &K, email: &str, secret: Option<u64>, was_vision: bool) {
         if !email.is_empty() {
             let hash = self.email_hash(email);
             index_remove(&mut self.by_email, hash, key);
@@ -204,13 +224,16 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
         if let Some(secret) = secret {
             index_remove(&mut self.by_secret, secret, key);
         }
+        if was_vision {
+            self.vision_count = self.vision_count.saturating_sub(1);
+        }
     }
 
     /// Adds or replaces the account at `key`, returning the replaced one.
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         let old = self.map.remove(&key);
         if let Some(old) = &old {
-            self.unindex(&key, old.email(), old.secret());
+            self.unindex(&key, old.email(), old.secret(), old.is_vision());
         }
         self.index(&key, &value);
         self.map.insert(key, value);
@@ -220,22 +243,43 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
 
     pub fn remove(&mut self, key: &K) -> Option<V> {
         let old = self.map.remove(key)?;
-        self.unindex(key, old.email(), old.secret());
+        self.unindex(key, old.email(), old.secret(), old.is_vision());
         self.generation = self.generation.wrapping_add(1);
         Some(old)
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         let mut dropped = Vec::new();
+        let mut vision_delta: isize = 0;
         self.map.retain(|key, value| {
+            let was_vision = value.is_vision();
             let kept = keep(key, value);
             if !kept {
-                dropped.push((key.clone(), value.email().to_owned(), value.secret()));
+                dropped.push((
+                    key.clone(),
+                    value.email().to_owned(),
+                    value.secret(),
+                    was_vision,
+                ));
+            } else {
+                let now_vision = value.is_vision();
+                if !was_vision && now_vision {
+                    vision_delta += 1;
+                } else if was_vision && !now_vision {
+                    vision_delta -= 1;
+                }
             }
             kept
         });
-        for (key, email, secret) in dropped {
-            self.unindex(&key, &email, secret);
+        for (key, email, secret, was_vision) in dropped {
+            self.unindex(&key, &email, secret, was_vision);
+        }
+        if vision_delta > 0 {
+            self.vision_count = self.vision_count.saturating_add(vision_delta as usize);
+        } else if vision_delta < 0 {
+            self.vision_count = self
+                .vision_count
+                .saturating_sub(vision_delta.unsigned_abs());
         }
         self.generation = self.generation.wrapping_add(1);
     }
@@ -244,13 +288,14 @@ impl<K: Clone + Eq + std::hash::Hash, V: Account> UserMap<K, V> {
         self.map.clear();
         self.by_email.clear();
         self.by_secret.clear();
+        self.vision_count = 0;
         self.generation = self.generation.wrapping_add(1);
     }
 
     /// Changes the account at `key` in place, keeping the index.
     pub fn update<R>(&mut self, key: &K, change: impl FnOnce(&mut V) -> R) -> Option<R> {
         let mut value = self.map.remove(key)?;
-        self.unindex(key, value.email(), value.secret());
+        self.unindex(key, value.email(), value.secret(), value.is_vision());
         let result = change(&mut value);
         self.index(key, &value);
         self.map.insert(key.clone(), value);
@@ -309,6 +354,23 @@ pub fn user_key(id: Uuid) -> Uuid {
     let mut bytes = id.into_bytes();
     bytes[6] = 0;
     bytes[7] = 0;
+    Uuid::from_bytes(bytes)
+}
+
+/// Deterministic 16-byte tombstone key for email-identified accounts
+/// (Shadowsocks, Hysteria) stored in `State::removed_users` without adding
+/// extra fields to `State`. ASCII-lowercased so case-insensitive email
+/// matching stays consistent between gRPC `RemoveUser` and config reload.
+pub(crate) fn removed_email_key(email: &str) -> Uuid {
+    let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
+    ctx.update(b"xrust-email-tombstone:");
+    if email.bytes().any(|b| b.is_ascii_uppercase()) {
+        ctx.update(email.to_ascii_lowercase().as_bytes());
+    } else {
+        ctx.update(email.as_bytes());
+    }
+    let digest = ctx.finish();
+    let bytes: [u8; 16] = digest.as_ref()[..16].try_into().expect("16 bytes");
     Uuid::from_bytes(bytes)
 }
 
@@ -1664,6 +1726,14 @@ impl Meter {
             .is_some_and(crate::api_clash::ClashConnectionHandle::is_cancelled)
     }
 
+    #[inline]
+    pub fn clash_cancel_token(&self) -> Option<&tokio_util::sync::CancellationToken> {
+        self.0
+            .clash
+            .as_ref()
+            .map(crate::api_clash::ClashConnectionHandle::cancel_token)
+    }
+
     pub fn policy(&self) -> &Arc<RuntimePolicy> {
         &self.0.stats.policy
     }
@@ -1780,6 +1850,8 @@ pub struct Metered<T> {
     read_sleeping: bool,
     write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     write_sleeping: bool,
+    clash_read_cancel: Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    clash_write_cancel: Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
     pending_read: usize,
     pending_write: usize,
 }
@@ -1799,6 +1871,8 @@ impl<T> Metered<T> {
             read_sleeping: false,
             write_sleep: None,
             write_sleeping: false,
+            clash_read_cancel: None,
+            clash_write_cancel: None,
             pending_read: 0,
             pending_write: 0,
         }
@@ -1834,15 +1908,23 @@ impl<T> Metered<T> {
         &self.meter
     }
 
+    #[inline]
+    pub fn clash_cancel_token(&self) -> Option<&tokio_util::sync::CancellationToken> {
+        self.meter.clash_cancel_token()
+    }
+
     pub fn into_parts(mut self) -> (T, Meter) {
         self.flush_pending();
-        // Drop armed timers before suppressing `Drop` via `ManuallyDrop`.
+        // Drop armed timers and cancellation waiters before suppressing `Drop` via `ManuallyDrop`.
         self.read_sleep = None;
         self.write_sleep = None;
+        self.clash_read_cancel = None;
+        self.clash_write_cancel = None;
         let this = std::mem::ManuallyDrop::new(self);
         // SAFETY: `this` is wrapped in `ManuallyDrop`, so `Drop::drop` will not run
-        // and no field will be double-dropped. `read_sleep` and `write_sleep` are
-        // already `None` and `pending_read`/`pending_write` have been flushed.
+        // and no field will be double-dropped. `read_sleep`, `write_sleep`,
+        // `clash_read_cancel`, and `clash_write_cancel` are already `None` and
+        // `pending_read`/`pending_write` have been flushed.
         let inner = unsafe { std::ptr::read(&this.inner) };
         let meter = unsafe { std::ptr::read(&this.meter) };
         (inner, meter)
@@ -1873,6 +1955,25 @@ fn arm_sleep(slot: &mut Option<Pin<Box<tokio::time::Sleep>>>, wait: Duration) {
     }
 }
 
+/// Polls Clash API cancellation if a tracker is attached to `meter`, registering
+/// `cx.waker()` so idle reads/writes wake immediately on `DELETE /connections`.
+/// Zero-overhead no-op when no Clash connection handle is attached.
+#[inline]
+fn poll_clash_cancel(
+    meter: &Meter,
+    slot: &mut Option<Pin<Box<tokio_util::sync::WaitForCancellationFutureOwned>>>,
+    cx: &mut Context<'_>,
+) -> bool {
+    let Some(token) = meter.clash_cancel_token() else {
+        return false;
+    };
+    if token.is_cancelled() {
+        return true;
+    }
+    let fut = slot.get_or_insert_with(|| Box::pin(token.clone().cancelled_owned()));
+    fut.as_mut().poll(cx).is_ready()
+}
+
 impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -1880,7 +1981,7 @@ impl<T: AsyncRead + Unpin> AsyncRead for Metered<T> {
         buffer: &mut ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        if this.meter.is_clash_cancelled() {
+        if poll_clash_cancel(&this.meter, &mut this.clash_read_cancel, cx) {
             this.flush_pending_read();
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
@@ -1965,7 +2066,7 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        if this.meter.is_clash_cancelled() {
+        if poll_clash_cancel(&this.meter, &mut this.clash_write_cancel, cx) {
             this.flush_pending_write();
             return Poll::Ready(Err(std::io::Error::new(
                 std::io::ErrorKind::ConnectionAborted,
@@ -2009,15 +2110,101 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Metered<T> {
         result
     }
 
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let this = self.get_mut();
+        if poll_clash_cancel(&this.meter, &mut this.clash_write_cancel, cx) {
+            this.flush_pending_write();
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
+        if this.write_sleeping {
+            if let Some(sleep) = this.write_sleep.as_mut()
+                && sleep.as_mut().poll(cx).is_pending()
+            {
+                this.flush_pending_write();
+                return Poll::Pending;
+            }
+            this.write_sleeping = false;
+        }
+
+        let bucket = this.meter.bucket();
+        let result = if let Some(limit) = bucket.and_then(|b| b.max_chunk(true)) {
+            let mut clamped = [std::io::IoSlice::new(&[]); 16];
+            let mut count = 0usize;
+            let mut remaining = limit;
+            for slice in bufs {
+                if remaining == 0 || count == clamped.len() {
+                    break;
+                }
+                let bytes = &**slice;
+                if bytes.is_empty() {
+                    continue;
+                }
+                let take = bytes.len().min(remaining);
+                clamped[count] = std::io::IoSlice::new(&bytes[..take]);
+                count += 1;
+                remaining -= take;
+            }
+            if count == 0 {
+                return Poll::Ready(Ok(0));
+            }
+            Pin::new(&mut this.inner).poll_write_vectored(cx, &clamped[..count])
+        } else {
+            Pin::new(&mut this.inner).poll_write_vectored(cx, bufs)
+        };
+
+        match result {
+            Poll::Ready(Ok(size)) if size > 0 => {
+                this.pending_write = this.pending_write.saturating_add(size);
+                if let Some(bucket) = bucket {
+                    let wait = bucket.reserve(size, true);
+                    if !wait.is_zero() {
+                        arm_sleep(&mut this.write_sleep, wait);
+                        this.write_sleeping = true;
+                    }
+                }
+                if this.pending_write >= METER_FLUSH_THRESHOLD {
+                    this.flush_pending_write();
+                }
+            }
+            Poll::Ready(Ok(_)) | Poll::Ready(Err(_)) | Poll::Pending => {
+                this.flush_pending_write();
+            }
+        }
+        result
+    }
+
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         this.flush_pending();
+        if poll_clash_cancel(&this.meter, &mut this.clash_write_cancel, cx) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
         Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         this.flush_pending();
+        if poll_clash_cancel(&this.meter, &mut this.clash_write_cancel, cx) {
+            return Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "connection closed by Clash API",
+            )));
+        }
         Pin::new(&mut this.inner).poll_shutdown(cx)
     }
 }
@@ -3122,5 +3309,244 @@ mod tests {
                 .read_traffic("user", "batch-r@test", "downlink", false),
             Some(1024)
         );
+    }
+
+    #[test]
+    fn user_map_tracks_has_vision_in_o1_across_all_mutations() {
+        let k1 = Uuid::from_u128(1);
+        let k2 = Uuid::from_u128(2);
+        let k3 = Uuid::from_u128(3);
+        let plain = |email: &str| User::new(email.to_string(), "").unwrap();
+        let vis = |email: &str| User::new(email.to_string(), VISION).unwrap();
+
+        let mut map: UserMap<Uuid, User> = [(k1, plain("a@test")), (k2, vis("b@test"))]
+            .into_iter()
+            .collect();
+        assert!(map.has_vision());
+
+        // Replacing Vision user with non-Vision user clears has_vision.
+        map.insert(k2, plain("b@test"));
+        assert!(!map.has_vision());
+
+        // Inserting a Vision user sets has_vision.
+        map.insert(k3, vis("c@test"));
+        assert!(map.has_vision());
+
+        // Updating in place from Vision -> non-Vision clears has_vision.
+        map.update(&k3, |u| u.vision = false);
+        assert!(!map.has_vision());
+
+        // Updating in place from non-Vision -> Vision sets has_vision.
+        map.update(&k1, |u| u.vision = true);
+        assert!(map.has_vision());
+
+        // retain dropping the Vision user clears has_vision.
+        map.retain(|k, _| *k != k1);
+        assert!(!map.has_vision());
+
+        // retain mutating a kept user to Vision updates has_vision.
+        map.retain(|k, u| {
+            if *k == k2 {
+                u.vision = true;
+            }
+            true
+        });
+        assert!(map.has_vision());
+
+        // remove clears has_vision.
+        map.remove(&k2);
+        assert!(!map.has_vision());
+
+        // clear resets vision_count cleanly.
+        map.insert(k1, vis("a@test"));
+        assert!(map.has_vision());
+        map.clear();
+        assert!(!map.has_vision());
+    }
+
+    #[tokio::test]
+    async fn metered_forwards_vectored_writes_and_respects_shaper_clamp() {
+        use std::io::IoSlice;
+        use tokio::io::AsyncWriteExt;
+
+        struct VectoredRecorder {
+            writes: Vec<Vec<u8>>,
+        }
+
+        impl AsyncWrite for VectoredRecorder {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.writes.push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_write_vectored(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                bufs: &[IoSlice<'_>],
+            ) -> Poll<std::io::Result<usize>> {
+                let mut combined = Vec::new();
+                for b in bufs {
+                    combined.extend_from_slice(b);
+                }
+                let n = combined.len();
+                self.writes.push(combined);
+                Poll::Ready(Ok(n))
+            }
+
+            fn is_write_vectored(&self) -> bool {
+                true
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // Unshaped fast path: all IoSlices forwarded in a single vectored call.
+        let stats = Arc::new(Traffic::default());
+        let meter = session(&stats, "vec@test", "198.51.100.1");
+        let mut metered = Metered::new(VectoredRecorder { writes: Vec::new() }, meter);
+        assert!(metered.is_write_vectored());
+        let slices = [
+            IoSlice::new(b"\x00\x00"),
+            IoSlice::new(b"hello "),
+            IoSlice::new(b"world"),
+        ];
+        let n = metered.write_vectored(&slices).await.unwrap();
+        assert_eq!(n, 13);
+        metered.flush().await.unwrap();
+        assert_eq!(
+            metered.inner().writes,
+            vec![b"\x00\x00hello world".to_vec()]
+        );
+        assert_eq!(
+            stats
+                .counters
+                .read_traffic("user", "vec@test", "uplink", false),
+            Some(13)
+        );
+
+        // Shaped path: vectored write clamps total length across slices to max_chunk (1 KiB min).
+        let shaped_stats = Arc::new(Traffic::default());
+        let mut policy = LevelPolicy::default();
+        policy.speed_limit = crate::shaper::SpeedLimit {
+            uplink_bps: 10_000,
+            downlink_bps: 0,
+            burst_bytes: 1024,
+        };
+        shaped_stats.shaper.apply_policy(&policy, &HashMap::new());
+        let meter2 = session(&shaped_stats, "vec2@test", "198.51.100.2");
+        let max_chunk = meter2.shape_chunk_limit(true).expect("shaped max_chunk");
+        assert_eq!(max_chunk, 1024);
+        let mut metered2 = Metered::new(VectoredRecorder { writes: Vec::new() }, meter2);
+        let s1 = vec![b'a'; 700];
+        let s2 = vec![b'b'; 2000];
+        let slices2 = [IoSlice::new(b""), IoSlice::new(&s1), IoSlice::new(&s2)];
+        let n2 = metered2.write_vectored(&slices2).await.unwrap();
+        assert_eq!(
+            n2, 1024,
+            "expected vectored write clamped across slices to 1024"
+        );
+        metered2.flush().await.unwrap();
+        assert_eq!(metered2.inner().writes[0].len(), 1024);
+        assert_eq!(&metered2.inner().writes[0][..700], &s1[..]);
+        assert_eq!(&metered2.inner().writes[0][700..], &s2[..324]);
+    }
+
+    #[test]
+    fn removed_email_key_is_deterministic_case_insensitive_and_distinct() {
+        let a1 = removed_email_key("Alice@Example.com");
+        let a2 = removed_email_key("alice@example.com");
+        let b = removed_email_key("bob@example.com");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b);
+        assert!(!a1.is_nil());
+    }
+
+    #[tokio::test]
+    async fn metered_wakes_idle_read_and_write_immediately_on_clash_cancel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let stats = Arc::new(Traffic::default());
+        let clash = Arc::new(crate::api_clash::ClashApiState::new(None));
+        let source: std::net::SocketAddr = "198.51.100.20:55555".parse().unwrap();
+
+        // 1. Idle read parked with no incoming data wakes immediately on DELETE /connections.
+        let (_writer, reader) = tokio::io::duplex(64);
+        let handle_r = clash.track_connection_handle(
+            "tcp",
+            "vless-in",
+            source,
+            None,
+            443,
+            "idle-read.test",
+            vec![Arc::from("direct")],
+            "MATCH",
+            "",
+        );
+        let conn_id_r = handle_r.id().to_string();
+        let meter_r = session(&stats, "idle-r@test", "198.51.100.20").with_clash_tracker(handle_r);
+        let mut metered_r = Metered::new(reader, meter_r);
+        assert!(metered_r.clash_cancel_token().is_some());
+
+        let read_task = tokio::spawn(async move {
+            let mut buf = [0u8; 32];
+            metered_r.read(&mut buf).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!read_task.is_finished(), "read should be parked waiting");
+
+        assert!(clash.close_connection(&conn_id_r));
+        let err = tokio::time::timeout(Duration::from_millis(500), read_task)
+            .await
+            .expect("idle read must wake immediately upon Clash cancel")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
+
+        // 2. Idle write stalled on a full buffer wakes immediately on DELETE /connections.
+        let (writer, _reader) = tokio::io::duplex(16);
+        let handle_w = clash.track_connection_handle(
+            "tcp",
+            "vless-in",
+            source,
+            None,
+            443,
+            "idle-write.test",
+            vec![Arc::from("direct")],
+            "MATCH",
+            "",
+        );
+        let conn_id_w = handle_w.id().to_string();
+        let meter_w = session(&stats, "idle-w@test", "198.51.100.21").with_clash_tracker(handle_w);
+        let mut metered_w = Metered::new(writer, meter_w);
+        // Fill the 16-byte duplex buffer so the next write parks.
+        metered_w.write_all(&[0xAA; 16]).await.unwrap();
+
+        let write_task = tokio::spawn(async move { metered_w.write_all(&[0xBB; 16]).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!write_task.is_finished(), "write should be parked waiting");
+
+        assert!(clash.close_connection(&conn_id_w));
+        let err = tokio::time::timeout(Duration::from_millis(500), write_task)
+            .await
+            .expect("stalled write must wake immediately upon Clash cancel")
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionAborted);
     }
 }

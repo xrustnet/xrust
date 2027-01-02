@@ -21,7 +21,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use bytes::BytesMut;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
@@ -148,6 +147,9 @@ pub(crate) async fn relay_with_config(
     }
     let brutal = inbound_cfg.and_then(|c| c.brutal);
     if preface.protocol == wire::PROTO_H2MUX {
+        if let Some(id) = vision.take() {
+            timeout(HANDSHAKE, crate::vless::vision_first(&mut writer, id, &[])).await??;
+        }
         let max_frame_size = inbound_cfg.map_or(0, |c| c.h2mux_max_read_frame_size);
         let ctx = Arc::new(context);
         let first = Arc::new(Semaphore::new(1));
@@ -162,9 +164,18 @@ pub(crate) async fn relay_with_config(
             let close = close_for_handler.clone();
             let fd = fd.clone();
             async move {
-                let _ =
-                    serve_stream_io(stream, None, &ctx, &first, brutal, fd, &brutal_done, &close)
-                        .await;
+                let _ = serve_stream_io(
+                    stream,
+                    None,
+                    true,
+                    &ctx,
+                    &first,
+                    brutal,
+                    fd,
+                    &brutal_done,
+                    &close,
+                )
+                .await;
             }
         };
         if preface.padding {
@@ -187,7 +198,7 @@ pub(crate) async fn relay_with_config(
                 writer,
                 queue,
                 preface.padding,
-                Some(&context),
+                Some(Arc::new(context)),
                 vision,
                 brutal,
                 fd,
@@ -225,6 +236,7 @@ impl SplittableStream for h2mux::H2ServerStream {
 async fn serve_stream_io<S>(
     mut stream: S,
     fin: Option<CancellationToken>,
+    directional_half_close: bool,
     ctx: &mux::Context,
     first: &Semaphore,
     brutal_cfg: Option<BrutalConfig>,
@@ -273,7 +285,7 @@ where
         );
     }
     if flags == 0 {
-        tcp(stream, fin, ctx, &target).await
+        tcp(stream, fin, directional_half_close, ctx, &target).await
     } else {
         udp::USER_LEVEL
             .scope(
@@ -287,6 +299,7 @@ where
 async fn tcp<S>(
     mut stream: S,
     fin: Option<CancellationToken>,
+    directional_half_close: bool,
     ctx: &mux::Context,
     target: &Target,
 ) -> Result<()>
@@ -335,23 +348,27 @@ where
             let _ = write.shutdown().await;
             Ok::<_, anyhow::Error>(())
         };
-        tokio::pin!(upload);
-        tokio::pin!(download);
-        tokio::select! {
-            result = &mut upload => {
-                result?;
-                if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                    Ok(())
-                } else {
-                    download.await
+        if directional_half_close {
+            half_close::join(upload, download, progress.clone()).await
+        } else {
+            tokio::pin!(upload);
+            tokio::pin!(download);
+            tokio::select! {
+                result = &mut upload => {
+                    result?;
+                    if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        Ok(())
+                    } else {
+                        download.await
+                    }
                 }
-            }
-            result = &mut download => {
-                result?;
-                if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
-                    upload.await
-                } else {
-                    Ok(())
+                result = &mut download => {
+                    result?;
+                    if fin.as_ref().is_some_and(CancellationToken::is_cancelled) {
+                        upload.await
+                    } else {
+                        Ok(())
+                    }
                 }
             }
         }
@@ -374,13 +391,13 @@ where
         flow: ctx.flow(),
         sniffing: &ctx.inbound.sniffing,
     };
-    let (mut read, mut write) = stream.into_split();
-    let (tx, rx) = mpsc::channel(16);
-    let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
+    let (read, mut write) = stream.into_split();
+    let (tx, rx) = mpsc::channel(64);
+    let (replies, mut down) = mpsc::channel::<udp::Packet>(64);
     let activity = udp::Activity::new();
     let upload = async {
-        let mut slab = BytesMut::new();
-        while let Ok(packet) = wire::packet_with_slab(&mut read, fixed.as_ref(), &mut slab).await {
+        let mut reader = wire::PacketReader::new(read);
+        while let Ok(packet) = reader.next(fixed.as_ref()).await {
             activity.touch();
             if tx.send(packet).await.is_err() {
                 break;
@@ -393,15 +410,32 @@ where
         result
     };
     let download = async {
+        const MAX_UDP_BATCH: usize = 16 * 1024;
         let mut buf = Vec::new();
         while let Some(packet) = down.recv().await {
             activity.touch();
-            wire::datagram_into(
+            buf.clear();
+            wire::append_datagram_into(
                 fixed.is_none().then_some(&packet.target),
                 &packet.data,
                 &mut buf,
             )?;
+            while buf.len() < MAX_UDP_BATCH {
+                match down.try_recv() {
+                    Ok(more) => {
+                        wire::append_datagram_into(
+                            fixed.is_none().then_some(&more.target),
+                            &more.data,
+                            &mut buf,
+                        )?;
+                    }
+                    Err(_) => break,
+                }
+            }
             write.write_all(&buf).await.context("SMUX UDP reply")?;
+            if buf.capacity() > 64 * 1024 {
+                buf = Vec::new();
+            }
         }
         Ok(())
     };

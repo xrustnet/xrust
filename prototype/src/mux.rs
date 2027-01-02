@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::SocketAddr;
@@ -11,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{Mutex as AsyncMutex, mpsc};
+use tokio::sync::mpsc;
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, PollSender};
@@ -35,12 +34,11 @@ const TCP: u8 = 1;
 const UDP: u8 = 2;
 const MAX_SESSIONS: usize = 1024;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
-const CLIENT_MAX_CHUNK: usize = 8192;
+const CLIENT_MAX_CHUNK: usize = 16 * 1024;
 const CLIENT_MAX_CONNECTIONS: usize = 1024;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const READ_SLAB_CAPACITY: usize = 128 * 1024;
 const READ_MIN_SPARE: usize = 32 * 1024;
-const CLIENT_WRITE_SLAB_CAP: usize = 64 * 1024;
 const VECTORED_SLOTS: usize = 16;
 
 pub struct Context {
@@ -332,10 +330,24 @@ impl AsyncRead for ChannelReader {
     }
 }
 
+#[cfg(test)]
 fn response(id: u16, target: Option<&Target>, payload: Option<&[u8]>, failed: bool) -> Vec<u8> {
     let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
     put_response(&mut frame, id, target, payload, failed);
     frame
+}
+
+#[inline]
+fn end_reply(id: u16, failed: bool) -> Reply {
+    let id_bytes = id.to_be_bytes();
+    Reply::Control([
+        0,
+        4,
+        id_bytes[0],
+        id_bytes[1],
+        END,
+        if failed { ERROR } else { 0 },
+    ])
 }
 
 /// Appends a server frame (a KEEP with data, or an END) to `out`.
@@ -369,7 +381,10 @@ fn put_response(
 /// What the server's sub-streams queue for the client.
 pub(crate) enum Reply {
     /// An encoded frame.
+    #[cfg_attr(not(test), allow(dead_code))]
     Frame(Vec<u8>),
+    /// A 6-byte inline control frame (e.g. END) with zero heap allocation.
+    Control([u8; 6]),
     /// A pre-framed zero-copy chunk (sliced from a `BytesMut` slab).
     Bytes(Bytes),
     /// A UDP reply of sub-stream `id`, encoded by the writer straight into its batch.
@@ -380,6 +395,7 @@ impl Reply {
     fn encoded(&self) -> Option<&[u8]> {
         match self {
             Self::Frame(frame) => Some(frame),
+            Self::Control(frame) => Some(frame.as_slice()),
             Self::Bytes(frame) => Some(frame.as_ref()),
             Self::Udp(..) => None,
         }
@@ -388,6 +404,7 @@ impl Reply {
     fn append(self, out: &mut Vec<u8>) {
         match self {
             Self::Frame(frame) => out.extend_from_slice(&frame),
+            Self::Control(frame) => out.extend_from_slice(&frame),
             Self::Bytes(frame) => out.extend_from_slice(&frame),
             Self::Udp(id, packet) => {
                 put_response(out, id, Some(&packet.target), Some(&packet.data), false)
@@ -397,9 +414,9 @@ impl Reply {
 }
 
 /// A batch stops growing at this size (the frames already in it go out whole).
-const BATCH_LIMIT: usize = 32 * 1024;
+const BATCH_LIMIT: usize = 64 * 1024;
 /// A batch buffer that grew beyond this is not kept for the next write.
-const BATCH_KEEP: usize = 64 * 1024;
+const BATCH_KEEP: usize = 128 * 1024;
 /// The reader sends a datagram of a direct UDP route itself while no more
 /// than this many frames of its size wait in the read buffer.
 const INLINE_FRAMES: usize = 4;
@@ -473,9 +490,10 @@ where
 }
 
 /// Writes `first` and whatever is already queued behind it (up to
-/// [`BATCH_LIMIT`]) with one write and one flush. Frame order and boundaries
-/// are unchanged. A lone pre-encoded frame is written without copying, and
-/// vectored writers send multiple pre-encoded frames directly via
+/// [`BATCH_LIMIT`] per write, coalescing up to 4 consecutive batches / 256 KiB
+/// before flushing to avoid mid-burst partial TLS records). Frame order and
+/// boundaries are unchanged. A lone pre-encoded frame is written without
+/// copying, and vectored writers send multiple pre-encoded frames directly via
 /// `poll_write_vectored` without an intermediate `batch` copy.
 pub(crate) async fn write_queued<T, W>(
     writer: &mut W,
@@ -488,56 +506,85 @@ pub(crate) async fn write_queued<T, W>(
 where
     W: AsyncWrite + Unpin + ?Sized,
 {
-    let next = queue.try_recv().ok();
-    if next.is_none()
-        && let Some(frame) = encoded(&first)
-    {
-        writer.write_all(frame).await?;
-        return writer.flush().await;
-    }
+    const MAX_FLUSH_BATCHES: usize = 4;
+    const MAX_FLUSH_BYTES: usize = 256 * 1024;
 
-    let first_len = if writer.is_write_vectored() {
-        encoded(&first).map(<[u8]>::len)
-    } else {
-        None
-    };
-    if let Some(mut total_bytes) = first_len {
-        let mut items: [Option<T>; VECTORED_SLOTS] = std::array::from_fn(|_| None);
-        let mut count = 0usize;
-        items[count] = Some(first);
-        count += 1;
+    let vectored = writer.is_write_vectored();
+    let mut current = first;
+    let mut batches = 0usize;
+    let mut unflushed_bytes = 0usize;
 
-        let mut pending_unencoded: Option<T> = None;
-        if let Some(second) = next {
-            if let Some(len) = encoded(&second).map(<[u8]>::len) {
-                total_bytes += len;
-                items[count] = Some(second);
-                count += 1;
-                while count < VECTORED_SLOTS && total_bytes < BATCH_LIMIT {
-                    let Ok(item) = queue.try_recv() else { break };
-                    if let Some(len) = encoded(&item).map(<[u8]>::len) {
-                        total_bytes += len;
-                        items[count] = Some(item);
-                        count += 1;
-                    } else {
-                        pending_unencoded = Some(item);
-                        break;
-                    }
-                }
-            } else {
-                pending_unencoded = Some(second);
-            }
+    loop {
+        let next = queue.try_recv().ok();
+        if next.is_none()
+            && let Some(frame) = encoded(&current)
+        {
+            writer.write_all(frame).await?;
+            return writer.flush().await;
         }
 
-        write_all_vectored_items(writer, &items[..count], &encoded).await?;
+        let first_len = if vectored {
+            encoded(&current).map(<[u8]>::len)
+        } else {
+            None
+        };
+        if let Some(mut total_bytes) = first_len {
+            let mut items: [Option<T>; VECTORED_SLOTS] = std::array::from_fn(|_| None);
+            let mut count = 0usize;
+            items[count] = Some(current);
+            count += 1;
 
-        if let Some(item) = pending_unencoded {
-            batch.clear();
-            append(item, batch);
-            while batch.len() < BATCH_LIMIT {
-                let Ok(item) = queue.try_recv() else { break };
-                append(item, batch);
+            let mut pending_unencoded: Option<T> = None;
+            if let Some(second) = next {
+                if let Some(len) = encoded(&second).map(<[u8]>::len) {
+                    total_bytes += len;
+                    items[count] = Some(second);
+                    count += 1;
+                    while count < VECTORED_SLOTS && total_bytes < BATCH_LIMIT {
+                        let Ok(item) = queue.try_recv() else { break };
+                        if let Some(len) = encoded(&item).map(<[u8]>::len) {
+                            total_bytes += len;
+                            items[count] = Some(item);
+                            count += 1;
+                        } else {
+                            pending_unencoded = Some(item);
+                            break;
+                        }
+                    }
+                } else {
+                    pending_unencoded = Some(second);
+                }
             }
+
+            write_all_vectored_items(writer, &items[..count], &encoded).await?;
+            unflushed_bytes += total_bytes;
+
+            if let Some(item) = pending_unencoded {
+                batch.clear();
+                append(item, batch);
+                while batch.len() < BATCH_LIMIT {
+                    let Ok(item) = queue.try_recv() else { break };
+                    append(item, batch);
+                }
+                unflushed_bytes += batch.len();
+                let result = writer.write_all(batch).await;
+                batch.clear();
+                if batch.capacity() > BATCH_KEEP {
+                    *batch = Vec::new();
+                }
+                result?;
+            }
+        } else {
+            batch.clear();
+            append(current, batch);
+            if let Some(next) = next {
+                append(next, batch);
+                while batch.len() < BATCH_LIMIT {
+                    let Ok(next) = queue.try_recv() else { break };
+                    append(next, batch);
+                }
+            }
+            unflushed_bytes += batch.len();
             let result = writer.write_all(batch).await;
             batch.clear();
             if batch.capacity() > BATCH_KEEP {
@@ -545,25 +592,16 @@ where
             }
             result?;
         }
-        return writer.flush().await;
-    }
 
-    batch.clear();
-    append(first, batch);
-    if let Some(next) = next {
-        append(next, batch);
-        while batch.len() < BATCH_LIMIT {
-            let Ok(next) = queue.try_recv() else { break };
-            append(next, batch);
+        batches += 1;
+        if batches >= MAX_FLUSH_BATCHES || unflushed_bytes >= MAX_FLUSH_BYTES {
+            return writer.flush().await;
+        }
+        match queue.try_recv() {
+            Ok(item) => current = item,
+            Err(_) => return writer.flush().await,
         }
     }
-    let result = writer.write_all(batch).await;
-    batch.clear();
-    if batch.capacity() > BATCH_KEEP {
-        *batch = Vec::new();
-    }
-    result?;
-    writer.flush().await
 }
 
 /// [`write_queued`] for a queue of encoded frames.
@@ -685,7 +723,7 @@ async fn tcp(
         .await?
     };
     let idle = origin.meter().policy().conn_idle_timeout();
-    let (mut read, mut write) = tokio::io::split(origin);
+    let (mut read, mut write) = origin.into_split();
     let progress = crate::half_close::Progress::default();
     let upload = async {
         let mut reader = progress.reader(&mut input);
@@ -695,8 +733,8 @@ async fn tcp(
     };
     let download = async {
         const SLAB_CAP: usize = 64 * 1024;
-        const CHUNK_MAX: usize = 16 * 1024;
         const HEADER_LEN: usize = 8;
+        const CHUNK_MAX: usize = crate::tls_stream::WRITE_RECORD - HEADER_LEN;
         let id_bytes = id.to_be_bytes();
         let mut slab = BytesMut::with_capacity(SLAB_CAP);
         loop {
@@ -751,9 +789,7 @@ fn start(
         let read = ChannelReader::new(rx);
         let worker = workers.spawn(async move {
             let result = tcp(id, read, &context, &target, &replies).await;
-            let _ = replies
-                .send(Reply::Frame(response(id, None, None, result.is_err())))
-                .await;
+            let _ = replies.send(end_reply(id, result.is_err())).await;
             id
         });
         (Input::Tcp(tx), worker)
@@ -763,9 +799,7 @@ fn start(
         let shortcut = direct.clone();
         let worker = workers.spawn(async move {
             let result = udp(id, receiver, &context, &replies, &shortcut).await;
-            let _ = replies
-                .send(Reply::Frame(response(id, None, None, result.is_err())))
-                .await;
+            let _ = replies.send(end_reply(id, result.is_err())).await;
             id
         });
         (
@@ -783,12 +817,34 @@ fn start(
     }
 }
 
+fn reap_worker(
+    finished: std::result::Result<(tokio::task::Id, u16), tokio::task::JoinError>,
+    sessions: &mut crate::quic::FastIntMap<u16, Session>,
+) {
+    match finished {
+        Ok((task, id)) => {
+            if sessions
+                .get(&id)
+                .is_some_and(|entry| entry.worker.id() == task)
+            {
+                sessions.remove(&id);
+            }
+        }
+        // A panicked worker must not hold its slot forever.
+        Err(error) if !error.is_cancelled() => {
+            let task = error.id();
+            sessions.retain(|_, entry| entry.worker.id() != task);
+        }
+        _ => {}
+    }
+}
+
 async fn dispatch<R: AsyncRead + Unpin>(
     mut reader: R,
     replies: mpsc::Sender<Reply>,
     context: Arc<Context>,
 ) -> Result<()> {
-    let mut sessions = HashMap::<u16, Session>::new();
+    let mut sessions = crate::quic::FastIntMap::<u16, Session>::default();
     let mut workers = JoinSet::new();
     // Xray holds a Mux user online until the carrier closes, not only while a
     // sub-stream runs. Counted from the first sub-stream.
@@ -801,10 +857,30 @@ async fn dispatch<R: AsyncRead + Unpin>(
     // workers are active.
     let mut last = tokio::time::Instant::now();
     let mut framer = FrameReader::new();
+    let mut fast_frames = 0u32;
     loop {
-        if workers.is_empty() {
-            last = tokio::time::Instant::now();
-        }
+        let fast_frame = if let Some(frame) = framer.try_parse()? {
+            fast_frames += 1;
+            if fast_frames >= 32 {
+                fast_frames = 0;
+                while let Some(finished) = workers.try_join_next_with_id() {
+                    reap_worker(finished, &mut sessions);
+                }
+                if workers.is_empty() {
+                    last = tokio::time::Instant::now();
+                }
+            }
+            Some(frame)
+        } else {
+            fast_frames = 0;
+            while let Some(finished) = workers.try_join_next_with_id() {
+                reap_worker(finished, &mut sessions);
+            }
+            if workers.is_empty() {
+                last = tokio::time::Instant::now();
+            }
+            None
+        };
         let Frame {
             id,
             status,
@@ -812,7 +888,9 @@ async fn dispatch<R: AsyncRead + Unpin>(
             network,
             mut target,
             payload,
-        } = {
+        } = if let Some(frame) = fast_frame {
+            frame
+        } else {
             let read = framer.read_frame(&mut reader);
             tokio::pin!(read);
             loop {
@@ -822,18 +900,8 @@ async fn dispatch<R: AsyncRead + Unpin>(
                         None => return Ok(()),
                     },
                     finished = workers.join_next_with_id(), if !workers.is_empty() => {
-                        match finished {
-                            Some(Ok((task, id))) => {
-                                if sessions.get(&id).is_some_and(|entry| entry.worker.id() == task) {
-                                    sessions.remove(&id);
-                                }
-                            }
-                            // A panicked worker must not hold its slot forever.
-                            Some(Err(error)) if !error.is_cancelled() => {
-                                let task = error.id();
-                                sessions.retain(|_, entry| entry.worker.id() != task);
-                            }
-                            _ => {}
+                        if let Some(finished) = finished {
+                            reap_worker(finished, &mut sessions);
                         }
                         if workers.is_empty() {
                             last = tokio::time::Instant::now();
@@ -866,15 +934,16 @@ async fn dispatch<R: AsyncRead + Unpin>(
         if status == NEW {
             if let Some(old) = sessions.remove(&id) {
                 old.worker.abort();
-                replies
-                    .send(Reply::Frame(response(id, None, None, true)))
-                    .await?;
+                replies.send(end_reply(id, true)).await?;
                 continue;
             }
             if sessions.len() >= MAX_SESSIONS {
-                replies
-                    .send(Reply::Frame(response(id, None, None, true)))
-                    .await?;
+                while let Some(finished) = workers.try_join_next_with_id() {
+                    reap_worker(finished, &mut sessions);
+                }
+            }
+            if sessions.len() >= MAX_SESSIONS {
+                replies.send(end_reply(id, true)).await?;
                 continue;
             }
             if online.is_none() {
@@ -896,9 +965,7 @@ async fn dispatch<R: AsyncRead + Unpin>(
             match sessions.get_mut(&id) {
                 // Unknown session: Go answers with a clean END.
                 None => {
-                    replies
-                        .send(Reply::Frame(response(id, None, None, false)))
-                        .await?;
+                    replies.send(end_reply(id, false)).await?;
                     continue;
                 }
                 // Input already closed by the client's END: data is dropped.
@@ -918,9 +985,7 @@ async fn dispatch<R: AsyncRead + Unpin>(
             if let Some(session) = sessions.remove(&id) {
                 session.worker.abort();
             }
-            replies
-                .send(Reply::Frame(response(id, None, None, true)))
-                .await?;
+            replies.send(end_reply(id, true)).await?;
         }
     }
 }
@@ -931,24 +996,30 @@ pub async fn relay(
     context: Context,
     mut vision: Option<Uuid>,
 ) -> Result<()> {
-    let (replies, mut output) = mpsc::channel::<Reply>(32);
+    let (replies, mut output) = mpsc::channel::<Reply>(128);
     let write = async {
         let mut batch = Vec::new();
         while let Some(reply) = output.recv().await {
             if let Some(id) = vision.take() {
                 let mut frame = Vec::new();
                 reply.append(&mut frame);
-                vision_first(&mut writer, id, &frame).await?;
+                timeout(WRITE_TIMEOUT, vision_first(&mut writer, id, &frame))
+                    .await
+                    .context("mux relay vision write timed out")??;
             } else {
-                write_queued(
-                    &mut writer,
-                    reply,
-                    &mut output,
-                    &mut batch,
-                    Reply::encoded,
-                    Reply::append,
+                timeout(
+                    WRITE_TIMEOUT,
+                    write_queued(
+                        &mut writer,
+                        reply,
+                        &mut output,
+                        &mut batch,
+                        Reply::encoded,
+                        Reply::append,
+                    ),
                 )
-                .await?;
+                .await
+                .context("mux relay write timed out")??;
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -1100,110 +1171,125 @@ impl MuxConfig {
     }
 }
 
+#[inline]
+fn target_wire_len(target: &Target) -> usize {
+    use crate::routing::Host;
+    use std::net::IpAddr;
+    match &target.host {
+        Host::Ip(IpAddr::V4(_)) => 2 + 1 + 4,
+        Host::Name(name) => 2 + 1 + 1 + name.len(),
+        Host::Ip(IpAddr::V6(_)) => 2 + 1 + 16,
+    }
+}
+
+#[inline]
+fn put_target_buf(dst: &mut impl BufMut, target: &Target) {
+    use crate::routing::Host;
+    use std::net::IpAddr;
+    dst.put_u16(target.port);
+    match &target.host {
+        Host::Ip(IpAddr::V4(ip)) => {
+            dst.put_u8(1);
+            dst.put_slice(&ip.octets());
+        }
+        Host::Name(name) => {
+            dst.put_u8(2);
+            dst.put_u8(name.len() as u8);
+            dst.put_slice(name.as_bytes());
+        }
+        Host::Ip(IpAddr::V6(ip)) => {
+            dst.put_u8(3);
+            dst.put_slice(&ip.octets());
+        }
+    }
+}
+
 fn encode_new_tcp(id: u16, target: &Target, payload: Option<&[u8]>) -> Bytes {
-    let mut frame = Vec::with_capacity(32 + payload.map_or(0, <[u8]>::len));
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(NEW);
-    frame.push(if payload.is_some() { DATA } else { 0 });
-    frame.push(TCP);
-    put_target(&mut frame, target);
-    let meta_len = (frame.len() - 2) as u16;
-    frame[..2].copy_from_slice(&meta_len.to_be_bytes());
-    if let Some(data) = payload {
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        frame.extend_from_slice(data);
-    }
-    Bytes::from(frame)
+    let meta_len = 5 + target_wire_len(target);
+    let exact_len = 2 + meta_len + payload.map_or(0, |d| 2 + d.len());
+    crate::quic::with_tx_slab(exact_len, |slab| {
+        slab.put_u16(meta_len as u16);
+        slab.put_u16(id);
+        slab.put_u8(NEW);
+        slab.put_u8(if payload.is_some() { DATA } else { 0 });
+        slab.put_u8(TCP);
+        put_target_buf(slab, target);
+        if let Some(data) = payload {
+            slab.put_u16(data.len() as u16);
+            slab.put_slice(data);
+        }
+        slab.split().freeze()
+    })
 }
 
-fn encode_new_udp(
-    id: u16,
-    target: &Target,
-    global_id: &[u8; 8],
-    payload: Option<&[u8]>,
-) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(40 + payload.map_or(0, <[u8]>::len));
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(NEW);
-    frame.push(if payload.is_some() { DATA } else { 0 });
-    frame.push(UDP);
-    put_target(&mut frame, target);
-    frame.extend_from_slice(global_id);
-    let meta_len = (frame.len() - 2) as u16;
-    frame[..2].copy_from_slice(&meta_len.to_be_bytes());
-    if let Some(data) = payload {
-        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
-        frame.extend_from_slice(data);
-    }
-    frame
+fn encode_new_udp(id: u16, target: &Target, global_id: &[u8; 8], payload: Option<&[u8]>) -> Bytes {
+    let meta_len = 13 + target_wire_len(target);
+    let exact_len = 2 + meta_len + payload.map_or(0, |d| 2 + d.len());
+    crate::quic::with_tx_slab(exact_len, |slab| {
+        slab.put_u16(meta_len as u16);
+        slab.put_u16(id);
+        slab.put_u8(NEW);
+        slab.put_u8(if payload.is_some() { DATA } else { 0 });
+        slab.put_u8(UDP);
+        put_target_buf(slab, target);
+        slab.put_slice(global_id);
+        if let Some(data) = payload {
+            slab.put_u16(data.len() as u16);
+            slab.put_slice(data);
+        }
+        slab.split().freeze()
+    })
 }
 
-fn encode_keep_tcp_slab(slab: &mut BytesMut, id: u16, payload: &[u8]) -> Bytes {
+fn encode_keep_tcp(id: u16, payload: &[u8]) -> Bytes {
     let frame_len = 8 + payload.len();
-    if slab.capacity() < frame_len {
-        slab.reserve(frame_len.max(CLIENT_WRITE_SLAB_CAP));
-    }
     let id_bytes = id.to_be_bytes();
     let len_bytes = (payload.len() as u16).to_be_bytes();
-    slab.put_slice(&[
-        0,
-        4,
-        id_bytes[0],
-        id_bytes[1],
-        KEEP,
-        DATA,
-        len_bytes[0],
-        len_bytes[1],
-    ]);
-    slab.put_slice(payload);
-    slab.split_to(frame_len).freeze()
+    crate::quic::with_tx_slab(frame_len, |slab| {
+        slab.put_slice(&[
+            0,
+            4,
+            id_bytes[0],
+            id_bytes[1],
+            KEEP,
+            DATA,
+            len_bytes[0],
+            len_bytes[1],
+        ]);
+        slab.put_slice(payload);
+        slab.split().freeze()
+    })
 }
 
-fn encode_keep_udp(id: u16, target: &Target, payload: &[u8]) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(32 + payload.len());
-    frame.extend_from_slice(&[0, 0]);
-    frame.extend_from_slice(&id.to_be_bytes());
-    frame.push(KEEP);
-    frame.push(DATA);
-    frame.push(UDP);
-    put_target(&mut frame, target);
-    let meta_len = (frame.len() - 2) as u16;
-    frame[..2].copy_from_slice(&meta_len.to_be_bytes());
-    frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-    frame.extend_from_slice(payload);
-    frame
+fn encode_keep_udp(id: u16, target: &Target, payload: &[u8]) -> Bytes {
+    let meta_len = 5 + target_wire_len(target);
+    let exact_len = 2 + meta_len + 2 + payload.len();
+    crate::quic::with_tx_slab(exact_len, |slab| {
+        slab.put_u16(meta_len as u16);
+        slab.put_u16(id);
+        slab.put_u8(KEEP);
+        slab.put_u8(DATA);
+        slab.put_u8(UDP);
+        put_target_buf(slab, target);
+        slab.put_u16(payload.len() as u16);
+        slab.put_slice(payload);
+        slab.split().freeze()
+    })
 }
 
 fn encode_end(id: u16, error: bool) -> Bytes {
     let id_bytes = id.to_be_bytes();
-    Bytes::copy_from_slice(&[
-        0,
-        4,
-        id_bytes[0],
-        id_bytes[1],
-        END,
-        if error { ERROR } else { 0 },
-    ])
-}
-
-fn encode_end_slab(slab: &mut BytesMut, id: u16, error: bool) -> Bytes {
-    let id_bytes = id.to_be_bytes();
-    let bytes = [
-        0,
-        4,
-        id_bytes[0],
-        id_bytes[1],
-        END,
-        if error { ERROR } else { 0 },
-    ];
-    if slab.capacity() >= bytes.len() {
-        slab.put_slice(&bytes);
-        slab.split_to(bytes.len()).freeze()
-    } else {
-        Bytes::copy_from_slice(&bytes)
-    }
+    crate::quic::with_tx_slab(6, |slab| {
+        slab.put_slice(&[
+            0,
+            4,
+            id_bytes[0],
+            id_bytes[1],
+            END,
+            if error { ERROR } else { 0 },
+        ]);
+        slab.split().freeze()
+    })
 }
 
 struct UdpSessionEntry {
@@ -1218,13 +1304,19 @@ impl Drop for UdpSessionEntry {
     }
 }
 
+struct TcpSessionEntry {
+    tx: mpsc::Sender<Bytes>,
+    clean_eof: Arc<AtomicBool>,
+    peer_error: Arc<AtomicBool>,
+}
+
 enum ClientSession {
-    Tcp(Arc<mpsc::Sender<Bytes>>),
+    Tcp(Arc<TcpSessionEntry>),
     Udp(Arc<UdpSessionEntry>),
 }
 
 enum CachedSession {
-    Tcp(Weak<mpsc::Sender<Bytes>>),
+    Tcp(Weak<TcpSessionEntry>),
     Udp(Weak<UdpSessionEntry>),
 }
 
@@ -1276,26 +1368,57 @@ impl<T: Send + 'static> ReserveSender<T> {
     }
 }
 
-struct MuxTcpStream {
+struct MuxTcpCleanup {
     worker: Arc<MuxWorker>,
     id: u16,
-    reader: ChannelReader,
-    sender: ReserveSender<Bytes>,
-    write_slab: BytesMut,
-    end_sent: bool,
 }
 
-impl AsyncRead for MuxTcpStream {
+impl Drop for MuxTcpCleanup {
+    fn drop(&mut self) {
+        self.worker.remove_session(self.id);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) struct MuxTcpReadHalf {
+    reader: ChannelReader,
+    clean_eof: Arc<AtomicBool>,
+    _cleanup: Arc<MuxTcpCleanup>,
+}
+
+impl AsyncRead for MuxTcpReadHalf {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().reader).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let this = self.get_mut();
+        match Pin::new(&mut this.reader).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                if this.clean_eof.load(Ordering::Acquire) {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(std::io::Error::from(ErrorKind::ConnectionReset)))
+                }
+            }
+            other => other,
+        }
     }
 }
 
-impl AsyncWrite for MuxTcpStream {
+#[allow(dead_code)]
+pub(crate) struct MuxTcpWriteHalf {
+    cleanup: Arc<MuxTcpCleanup>,
+    sender: ReserveSender<Bytes>,
+    peer_error: Arc<AtomicBool>,
+    end_sent: bool,
+}
+
+impl AsyncWrite for MuxTcpWriteHalf {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -1308,7 +1431,14 @@ impl AsyncWrite for MuxTcpStream {
                 "mux stream shut down",
             )));
         }
-        if this.worker.is_closed() {
+        if this.peer_error.load(Ordering::Acquire) {
+            this.sender.cancel_pending();
+            return Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "mux peer reset stream",
+            )));
+        }
+        if this.cleanup.worker.is_closed() {
             this.sender.cancel_pending();
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
@@ -1319,12 +1449,8 @@ impl AsyncWrite for MuxTcpStream {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(CLIENT_MAX_CHUNK);
-        let id = this.id;
-        let slab = &mut this.write_slab;
-        match this
-            .sender
-            .poll_send(cx, || encode_keep_tcp_slab(slab, id, &buf[..n]))
-        {
+        let id = this.cleanup.id;
+        match this.sender.poll_send(cx, || encode_keep_tcp(id, &buf[..n])) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => Poll::Ready(Ok(n)),
             Poll::Ready(Err(())) => Poll::Ready(Err(std::io::Error::new(
@@ -1335,7 +1461,9 @@ impl AsyncWrite for MuxTcpStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        if !self.end_sent && self.worker.is_closed() {
+        if !self.end_sent
+            && (self.peer_error.load(Ordering::Acquire) || self.cleanup.worker.is_closed())
+        {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "mux worker closed",
@@ -1349,39 +1477,29 @@ impl AsyncWrite for MuxTcpStream {
         if this.end_sent {
             return Poll::Ready(Ok(()));
         }
-        if this.worker.is_closed() {
+        if this.peer_error.load(Ordering::Acquire) || this.cleanup.worker.is_closed() {
             this.sender.cancel_pending();
-            this.write_slab = BytesMut::new();
             this.end_sent = true;
             return Poll::Ready(Ok(()));
         }
-        let id = this.id;
-        let slab = &mut this.write_slab;
-        match this
-            .sender
-            .poll_send(cx, || encode_end_slab(slab, id, false))
-        {
+        let id = this.cleanup.id;
+        match this.sender.poll_send(cx, || encode_end(id, false)) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) | Poll::Ready(Err(())) => {
                 this.end_sent = true;
-                this.write_slab = BytesMut::new();
                 Poll::Ready(Ok(()))
             }
         }
     }
 }
 
-impl Drop for MuxTcpStream {
+impl Drop for MuxTcpWriteHalf {
     fn drop(&mut self) {
-        self.worker.remove_session(self.id);
         if !self.end_sent {
             self.end_sent = true;
-            if !self.worker.is_closed() {
-                self.sender.try_send_best_effort(encode_end_slab(
-                    &mut self.write_slab,
-                    self.id,
-                    false,
-                ));
+            if !self.peer_error.load(Ordering::Acquire) && !self.cleanup.worker.is_closed() {
+                self.sender
+                    .try_send_best_effort(encode_end(self.cleanup.id, false));
             } else {
                 self.sender.cancel_pending();
             }
@@ -1391,9 +1509,49 @@ impl Drop for MuxTcpStream {
     }
 }
 
+pub(crate) struct MuxTcpStream {
+    read: MuxTcpReadHalf,
+    write: MuxTcpWriteHalf,
+}
+
+impl MuxTcpStream {
+    #[allow(dead_code)]
+    pub(crate) fn into_split(self) -> (MuxTcpReadHalf, MuxTcpWriteHalf) {
+        (self.read, self.write)
+    }
+}
+
+impl AsyncRead for MuxTcpStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().read).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for MuxTcpStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.get_mut().write).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.get_mut().write).poll_shutdown(cx)
+    }
+}
+
 struct MuxWorker {
     tx: mpsc::Sender<Bytes>,
-    sessions: Arc<StdMutex<HashMap<u16, ClientSession>>>,
+    sessions: Arc<StdMutex<crate::quic::FastIntMap<u16, ClientSession>>>,
     next_id: AtomicU16,
     active: Arc<AtomicUsize>,
     total: AtomicUsize,
@@ -1405,9 +1563,11 @@ struct MuxWorker {
 
 impl MuxWorker {
     fn spawn(stream: Box<dyn Tunnel>, max_concurrency: usize, max_connections: usize) -> Arc<Self> {
-        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (mut reader, mut writer) = crate::split_boxed_tunnel(stream);
         let (tx, mut rx) = mpsc::channel::<Bytes>(64);
-        let sessions = Arc::new(StdMutex::new(HashMap::<u16, ClientSession>::new()));
+        let sessions = Arc::new(StdMutex::new(
+            crate::quic::FastIntMap::<u16, ClientSession>::default(),
+        ));
         let active = Arc::new(AtomicUsize::new(0));
         let closed = Arc::new(AtomicBool::new(false));
         let cancel = CancellationToken::new();
@@ -1436,13 +1596,20 @@ impl MuxWorker {
                 let mut framer = FrameReader::new();
                 let mut last_session: Option<(u16, CachedSession)> = None;
                 loop {
-                    let frame = tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        res = framer.read_frame(&mut reader) => match res {
-                            Ok(Some(f)) => f,
-                            Ok(None) | Err(_) => break,
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let frame = match framer.try_parse() {
+                        Ok(Some(f)) => f,
+                        Ok(None) => tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            res = framer.read_frame(&mut reader) => match res {
+                                Ok(Some(f)) => f,
+                                Ok(None) | Err(_) => break,
+                            },
                         },
+                        Err(_) => break,
                     };
                     activity.store(true, Ordering::Relaxed);
                     match frame.status {
@@ -1452,7 +1619,14 @@ impl MuxWorker {
                                 last_session = None;
                             }
                             let mut map = sessions.lock().unwrap();
-                            if map.remove(&frame.id).is_some() {
+                            if let Some(session) = map.remove(&frame.id) {
+                                if let ClientSession::Tcp(entry) = &session {
+                                    if (frame.options & ERROR) != 0 {
+                                        entry.peer_error.store(true, Ordering::Release);
+                                    } else {
+                                        entry.clean_eof.store(true, Ordering::Release);
+                                    }
+                                }
                                 active.store(map.len(), Ordering::Relaxed);
                             }
                         }
@@ -1461,7 +1635,7 @@ impl MuxWorker {
                                 continue;
                             };
                             enum Dispatch {
-                                Tcp(Arc<mpsc::Sender<Bytes>>),
+                                Tcp(Arc<TcpSessionEntry>),
                                 Udp(Arc<UdpSessionEntry>),
                             }
                             let mut dispatch = match &last_session {
@@ -1476,12 +1650,12 @@ impl MuxWorker {
                             if dispatch.is_none() {
                                 let map = sessions.lock().unwrap();
                                 match map.get(&frame.id) {
-                                    Some(ClientSession::Tcp(tx)) => {
+                                    Some(ClientSession::Tcp(entry)) => {
                                         last_session = Some((
                                             frame.id,
-                                            CachedSession::Tcp(Arc::downgrade(tx)),
+                                            CachedSession::Tcp(Arc::downgrade(entry)),
                                         ));
-                                        dispatch = Some(Dispatch::Tcp(tx.clone()));
+                                        dispatch = Some(Dispatch::Tcp(entry.clone()));
                                     }
                                     Some(ClientSession::Udp(entry)) => {
                                         last_session = Some((
@@ -1501,10 +1675,19 @@ impl MuxWorker {
                                 }
                             }
                             let send_failed = match dispatch {
-                                Some(Dispatch::Tcp(tx)) => tokio::select! {
-                                    biased;
-                                    _ = cancel.cancelled() => break,
-                                    res = tx.send(data) => res.is_err(),
+                                Some(Dispatch::Tcp(entry)) => match entry.tx.try_send(data) {
+                                    Ok(()) => false,
+                                    Err(mpsc::error::TrySendError::Closed(_)) => true,
+                                    Err(mpsc::error::TrySendError::Full(data)) => {
+                                        if cancel.is_cancelled() {
+                                            break;
+                                        }
+                                        tokio::select! {
+                                            biased;
+                                            _ = cancel.cancelled() => break,
+                                            res = entry.tx.send(data) => res.is_err(),
+                                        }
+                                    }
                                 },
                                 Some(Dispatch::Udp(entry)) => {
                                     let target = frame
@@ -1548,48 +1731,72 @@ impl MuxWorker {
             let closed = closed;
             tokio::spawn(async move {
                 let mut batch = Vec::new();
+                let mut clean_shutdown = true;
                 let idle = tokio::time::sleep(CLIENT_IDLE_TIMEOUT);
                 tokio::pin!(idle);
                 loop {
+                    if cancel.is_cancelled() {
+                        clean_shutdown = false;
+                        break;
+                    }
+                    let frame = match rx.try_recv() {
+                        Ok(frame) => frame,
+                        Err(mpsc::error::TryRecvError::Disconnected) => break,
+                        Err(mpsc::error::TryRecvError::Empty) => {
+                            tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => {
+                                    clean_shutdown = false;
+                                    break;
+                                }
+                                frame = rx.recv() => match frame {
+                                    Some(frame) => frame,
+                                    None => break,
+                                },
+                                _ = &mut idle => {
+                                    if activity.swap(false, Ordering::Relaxed) {
+                                        idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
+                                        continue;
+                                    }
+                                    // Mark closed under the sessions lock so a concurrent
+                                    // allocate_session cannot slip a session in and lose it.
+                                    let empty = {
+                                        let map = sessions.lock().unwrap();
+                                        let empty = map.is_empty();
+                                        if empty {
+                                            closed.store(true, Ordering::Release);
+                                        }
+                                        empty
+                                    };
+                                    if empty {
+                                        break;
+                                    }
+                                    idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
+                                    continue;
+                                }
+                            }
+                        }
+                    };
+                    let write_ok = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => false,
+                        res = timeout(
+                            WRITE_TIMEOUT,
+                            write_frames(&mut writer, frame, &mut rx, &mut batch),
+                        ) => matches!(res, Ok(Ok(()))),
+                    };
+                    if !write_ok {
+                        clean_shutdown = false;
+                        break;
+                    }
+                    activity.store(true, Ordering::Relaxed);
+                }
+                if clean_shutdown && !cancel.is_cancelled() {
                     tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => break,
-                        frame = rx.recv() => {
-                            let Some(frame) = frame else {
-                                break;
-                            };
-                            if write_frames(&mut writer, frame, &mut rx, &mut batch)
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                            activity.store(true, Ordering::Relaxed);
-                        }
-                        _ = &mut idle => {
-                            if activity.swap(false, Ordering::Relaxed) {
-                                idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
-                                continue;
-                            }
-                            // Mark closed under the sessions lock so a concurrent
-                            // allocate_session cannot slip a session in and lose it.
-                            let empty = {
-                                let map = sessions.lock().unwrap();
-                                let empty = map.is_empty();
-                                if empty {
-                                    closed.store(true, Ordering::Release);
-                                }
-                                empty
-                            };
-                            if empty {
-                                break;
-                            }
-                            idle.as_mut().reset(tokio::time::Instant::now() + CLIENT_IDLE_TIMEOUT);
-                        }
+                        _ = cancel.cancelled() => {}
+                        _ = timeout(WRITE_TIMEOUT, writer.shutdown()) => {}
                     }
-                }
-                if !cancel.is_cancelled() {
-                    let _ = writer.shutdown().await;
                 }
                 closed.store(true, Ordering::Release);
                 cancel.cancel();
@@ -1660,7 +1867,13 @@ impl MuxWorker {
         target: &Target,
     ) -> std::result::Result<Box<dyn Tunnel>, OpenError> {
         let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(32);
-        let id = self.allocate_session(ClientSession::Tcp(Arc::new(rx_tx)))?;
+        let clean_eof = Arc::new(AtomicBool::new(false));
+        let peer_error = Arc::new(AtomicBool::new(false));
+        let id = self.allocate_session(ClientSession::Tcp(Arc::new(TcpSessionEntry {
+            tx: rx_tx,
+            clean_eof: Arc::clone(&clean_eof),
+            peer_error: Arc::clone(&peer_error),
+        })))?;
 
         let new_frame = encode_new_tcp(id, target, None);
         if self.tx.send(new_frame).await.is_err() {
@@ -1670,13 +1883,22 @@ impl MuxWorker {
             )));
         }
 
-        Ok(Box::new(MuxTcpStream {
+        let cleanup = Arc::new(MuxTcpCleanup {
             worker: self.clone(),
             id,
-            reader: ChannelReader::new(rx_rx),
-            sender: ReserveSender::new(self.tx.clone()),
-            write_slab: BytesMut::new(),
-            end_sent: false,
+        });
+        Ok(Box::new(MuxTcpStream {
+            read: MuxTcpReadHalf {
+                reader: ChannelReader::new(rx_rx),
+                clean_eof,
+                _cleanup: Arc::clone(&cleanup),
+            },
+            write: MuxTcpWriteHalf {
+                cleanup,
+                sender: ReserveSender::new(self.tx.clone()),
+                peer_error,
+                end_sent: false,
+            },
         }))
     }
 
@@ -1755,11 +1977,11 @@ impl MuxUdpSender {
         if self.is_closed() {
             bail!("mux worker closed");
         }
-        let frame = Bytes::from(if self.inner.first.swap(false, Ordering::AcqRel) {
+        let frame = if self.inner.first.swap(false, Ordering::AcqRel) {
             encode_new_udp(self.inner.id, target, &self.inner.global_id, Some(payload))
         } else {
             encode_keep_udp(self.inner.id, target, payload)
-        });
+        };
         self.inner
             .worker
             .tx
@@ -1784,7 +2006,7 @@ pub struct MuxPool {
     max_concurrency: usize,
     max_connections: usize,
     generation: Arc<std::sync::atomic::AtomicU64>,
-    workers: Arc<AsyncMutex<Vec<Arc<MuxWorker>>>>,
+    workers: Arc<StdMutex<Vec<Arc<MuxWorker>>>>,
 }
 
 impl MuxPool {
@@ -1797,17 +2019,19 @@ impl MuxPool {
             max_concurrency: max_concurrency.max(1),
             max_connections: max_connections.max(1),
             generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            workers: Arc::new(AsyncMutex::new(Vec::new())),
+            workers: Arc::new(StdMutex::new(Vec::new())),
         }
     }
 
     pub fn reset_connections(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut workers) = self.workers.try_lock() {
-            for w in workers.drain(..) {
-                w.close();
-            }
+        let drained: Vec<Arc<MuxWorker>> = {
+            let mut workers = self.workers.lock().unwrap();
+            workers.drain(..).collect()
+        };
+        for w in drained {
+            w.close();
         }
     }
 
@@ -1819,7 +2043,7 @@ impl MuxPool {
         for _ in 0..2 {
             let current_gen = self.generation.load(std::sync::atomic::Ordering::Relaxed);
             {
-                let mut workers = self.workers.lock().await;
+                let mut workers = self.workers.lock().unwrap();
                 workers.retain(|w| !w.is_closed());
                 if let Some(worker) = workers.iter().find(|w| !w.is_full()) {
                     return Ok(worker.clone());
@@ -1833,7 +2057,12 @@ impl MuxPool {
                 worker.close();
                 continue;
             }
-            let mut workers = self.workers.lock().await;
+            let mut workers = self.workers.lock().unwrap();
+            if self.generation.load(std::sync::atomic::Ordering::Relaxed) != current_gen {
+                drop(workers);
+                worker.close();
+                continue;
+            }
             workers.retain(|w| !w.is_closed());
             workers.push(worker.clone());
             return Ok(worker);
@@ -1969,6 +2198,7 @@ impl MuxClient {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     /// Records each write and flush.
     #[derive(Default)]
@@ -2239,11 +2469,10 @@ pub(crate) mod tests {
             }
         }
 
-        let mut slab = BytesMut::new();
         let mut wire = Vec::new();
-        wire.extend_from_slice(&encode_keep_tcp_slab(&mut slab, 42, b"fast-keep-payload"));
-        wire.extend_from_slice(&encode_keep_tcp_slab(&mut slab, 42, b""));
-        wire.extend_from_slice(&encode_end_slab(&mut slab, 42, false));
+        wire.extend_from_slice(&encode_keep_tcp(42, b"fast-keep-payload"));
+        wire.extend_from_slice(&encode_keep_tcp(42, b""));
+        wire.extend_from_slice(&encode_end(42, false));
 
         for step in [1usize, 3, 7, 1024] {
             let mut reader = StepReader {
@@ -2833,7 +3062,7 @@ pub(crate) mod tests {
         let mut s1 = pool.open_tcp(&target, &dial).await.unwrap();
         // Directly simulate the race where a second caller hits the full worker 1.
         let worker1 = {
-            let workers = pool.workers.lock().await;
+            let workers = pool.workers.lock().unwrap();
             workers[0].clone()
         };
         assert!(matches!(
@@ -3064,7 +3293,9 @@ pub(crate) mod tests {
 
         let shared_traffic = Arc::new(Traffic::default());
         let client = MuxClient::new(MuxConfig::compile(true, 4, 4, "allow").unwrap().unwrap());
-        let server_tasks = Arc::new(AsyncMutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let server_tasks = Arc::new(tokio::sync::Mutex::new(
+            Vec::<tokio::task::JoinHandle<()>>::new(),
+        ));
 
         let dial = {
             let shared_traffic = shared_traffic.clone();
@@ -3146,11 +3377,11 @@ pub(crate) mod tests {
         // Final reset and post-cycle baseline assertions.
         client.reset_connections();
         if let Some(pool) = &client.tcp_pool {
-            let workers = pool.workers.lock().await;
+            let workers = pool.workers.lock().unwrap();
             assert!(workers.is_empty(), "tcp_pool workers must be empty");
         }
         if let Some(pool) = &client.xudp_pool {
-            let workers = pool.workers.lock().await;
+            let workers = pool.workers.lock().unwrap();
             assert!(workers.is_empty(), "xudp_pool workers must be empty");
         }
 
@@ -3163,5 +3394,268 @@ pub(crate) mod tests {
             shared_traffic.online().is_empty(),
             "server online map must return to zero after mux cycles"
         );
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_client_clean_end_returns_eof() {
+        let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+        let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+
+        let mut framer = FrameReader::new();
+        let new_frame = framer.read_frame(&mut server_end).await.unwrap().unwrap();
+        assert_eq!(new_frame.status, NEW);
+        let id = new_frame.id;
+
+        let mut wire = Vec::new();
+        put_response(&mut wire, id, None, Some(b"hello"), false);
+        put_response(&mut wire, id, None, None, false);
+        server_end.write_all(&wire).await.unwrap();
+
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello");
+
+        worker.close();
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_client_end_error_returns_connection_reset_and_broken_pipe() {
+        let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+        let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+
+        let mut framer = FrameReader::new();
+        let new_frame = framer.read_frame(&mut server_end).await.unwrap().unwrap();
+        assert_eq!(new_frame.status, NEW);
+        let id = new_frame.id;
+
+        let mut wire = Vec::new();
+        put_response(&mut wire, id, None, Some(b"partial"), false);
+        put_response(&mut wire, id, None, None, true);
+        server_end.write_all(&wire).await.unwrap();
+
+        // Buffered bytes before END|ERROR are delivered first.
+        let mut head = [0u8; 7];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"partial");
+
+        // Subsequent read must return ConnectionReset, NOT clean EOF.
+        let mut tail = [0u8; 16];
+        let err = stream
+            .read(&mut tail)
+            .await
+            .expect_err("END|ERROR must surface ConnectionReset");
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+
+        // Subsequent writes must return BrokenPipe.
+        let werr = stream
+            .write_all(b"more")
+            .await
+            .expect_err("writes after END|ERROR must fail with BrokenPipe");
+        assert_eq!(werr.kind(), ErrorKind::BrokenPipe);
+
+        worker.close();
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_client_abrupt_carrier_eof_and_reset_return_connection_reset() {
+        // (a) Abrupt carrier EOF without END frame.
+        {
+            let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+            let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+            let target = Target::socket("127.0.0.1:80".parse().unwrap());
+            let mut stream = worker.open_tcp(&target).await.unwrap();
+
+            let mut framer = FrameReader::new();
+            let new_frame = framer.read_frame(&mut server_end).await.unwrap().unwrap();
+            let id = new_frame.id;
+
+            let mut wire = Vec::new();
+            put_response(&mut wire, id, None, Some(b"cut"), false);
+            server_end.write_all(&wire).await.unwrap();
+            drop(server_end);
+
+            let mut head = [0u8; 3];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"cut");
+
+            let mut buf = [0u8; 16];
+            let err = stream
+                .read(&mut buf)
+                .await
+                .expect_err("abrupt carrier EOF must return ConnectionReset");
+            assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        }
+
+        // (b) Pool reset_connections() while stream is open.
+        {
+            let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+            let pool = MuxPool::new(4);
+            let carrier = std::sync::Mutex::new(Some(client_end));
+            let target = Target::socket("127.0.0.1:80".parse().unwrap());
+            let mut stream = pool
+                .open_tcp(&target, || {
+                    let c = carrier.lock().unwrap().take();
+                    async move { Ok(Box::new(c.expect("single dial")) as Box<dyn Tunnel>) }
+                })
+                .await
+                .unwrap();
+
+            pool.reset_connections();
+            let mut buf = [0u8; 16];
+            let err = stream
+                .read(&mut buf)
+                .await
+                .expect_err("reset_connections() must return ConnectionReset");
+            assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+            drop(server_end);
+        }
+    }
+
+    struct StalledWriteTunnel {
+        write_entered: Arc<AtomicBool>,
+        on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl Drop for StalledWriteTunnel {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl AsyncRead for StalledWriteTunnel {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StalledWriteTunnel {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.write_entered.store(true, Ordering::SeqCst);
+            Poll::Pending
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_worker_writer_exits_promptly_on_cancel_while_write_stalled() {
+        let write_entered = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let tunnel = StalledWriteTunnel {
+            write_entered: Arc::clone(&write_entered),
+            on_drop: Some(drop_tx),
+        };
+        let worker = MuxWorker::spawn(Box::new(tunnel), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let _stream = worker.open_tcp(&target).await.unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            while !write_entered.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer task should enter poll_write");
+
+        worker.close();
+        timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("stalled MuxWorker writer did not exit promptly on cancel")
+            .expect("drop channel closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mux_worker_writer_times_out_on_stalled_write() {
+        let write_entered = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let tunnel = StalledWriteTunnel {
+            write_entered: Arc::clone(&write_entered),
+            on_drop: Some(drop_tx),
+        };
+        let worker = MuxWorker::spawn(Box::new(tunnel), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+
+        while !write_entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(WRITE_TIMEOUT + Duration::from_secs(1)).await;
+        timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("stalled MuxWorker writer must time out at WRITE_TIMEOUT")
+            .expect("drop channel closed");
+        assert!(worker.is_closed());
+
+        let mut buf = [0u8; 8];
+        let err = stream
+            .read(&mut buf)
+            .await
+            .expect_err("stream must see ConnectionReset after writer timeout");
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mux_relay_times_out_on_stalled_writer() {
+        for vision in [None, Some(Uuid::new_v4())] {
+            let write_entered = Arc::new(AtomicBool::new(false));
+            let (mut client_w, server_r) = tokio::io::duplex(4096);
+            // Send KEEP for unknown session 99 to trigger an immediate END reply
+            // that parks inside vision_first or write_queued on StalledWriteTunnel.
+            client_w
+                .write_all(&encode_keep_tcp(99, b"x"))
+                .await
+                .unwrap();
+
+            let writer = StalledWriteTunnel {
+                write_entered: Arc::clone(&write_entered),
+                on_drop: None,
+            };
+            let ctx = test_mux_context("127.0.0.1:1".parse().unwrap());
+            let started = tokio::time::Instant::now();
+            let err = relay(server_r, writer, ctx, vision)
+                .await
+                .expect_err("mux::relay must time out when writer stalls");
+            assert!(
+                write_entered.load(Ordering::SeqCst),
+                "writer should have been polled before timing out"
+            );
+            assert!(
+                started.elapsed() >= WRITE_TIMEOUT,
+                "relay exited before WRITE_TIMEOUT: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected error: {err}"
+            );
+            drop(client_w);
+        }
     }
 }

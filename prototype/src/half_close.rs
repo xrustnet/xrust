@@ -85,6 +85,9 @@ pub const COPY_BUFFER: usize = 32 * 1024;
 const COPY_POOL_LIMIT: usize = 3;
 const LARGE_COPY_POOL_LIMIT: usize = 2;
 const LARGE_COPY_MAX: usize = 64 * 1024;
+/// Initial capacity for [`take_scratch_buf`]: fits a full 64 KiB Vision-padded
+/// burst without `Vec::reserve` doubling to 128 KiB and missing `SCRATCH_BUF_POOL`.
+const SCRATCH_BUF_INIT_CAP: usize = 80 * 1024;
 const SCRATCH_BUF_MAX_CAP: usize = 96 * 1024;
 /// Size of a buffer from [`take_buffer`].
 pub const RELAY_BUFFER_LEN: usize = 64 * 1024;
@@ -162,7 +165,7 @@ pub fn give_buffer(buffer: Vec<u8>) {
     }
 }
 
-/// An empty scratch buffer with at least [`RELAY_BUFFER_LEN`] capacity for a
+/// An empty scratch buffer with at least [`SCRATCH_BUF_INIT_CAP`] capacity for a
 /// caller that appends encoded bytes; return it with [`give_scratch_buf`]
 /// whenever it would sit idle.
 pub fn take_scratch_buf() -> Vec<u8> {
@@ -172,7 +175,7 @@ pub fn take_scratch_buf() -> Vec<u8> {
             buf.clear();
             buf
         })
-        .unwrap_or_else(|| Vec::with_capacity(RELAY_BUFFER_LEN))
+        .unwrap_or_else(|| Vec::with_capacity(SCRATCH_BUF_INIT_CAP))
 }
 
 /// Returns a scratch buffer from [`take_scratch_buf`] to its pool without zeroing it.

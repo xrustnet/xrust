@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::fmt::Write as _;
 use std::io;
 use std::mem::MaybeUninit;
 use std::net::IpAddr;
@@ -9,17 +8,17 @@ use std::task::{Context, Poll, ready};
 use anyhow::Result;
 use base64::{
     Engine,
-    engine::general_purpose::{STANDARD as BASE64_STANDARD, URL_SAFE_NO_PAD},
+    engine::general_purpose::{STANDARD as BASE64_STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use futures_util::{Sink, Stream};
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
+use tokio_tungstenite::WebSocketStream;
+#[cfg(test)]
 use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
-use tokio_tungstenite::tungstenite::{Bytes, Error, Message, http};
-use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
+use tokio_tungstenite::tungstenite::{Error, Message};
 
 #[derive(Deserialize)]
 #[serde(try_from = "RawSettings")]
@@ -172,9 +171,79 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Ws<S> {
     }
 }
 
-/// Accepts a server WebSocket. The HTTP handshake (path, Host, early data in
-/// `Sec-WebSocket-Protocol`, 404) goes through tungstenite; the data path is
-/// [`ServerWs`].
+const HTTP_400: &[u8] =
+    b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const HTTP_404: &[u8] = b"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+async fn send_http_error(socket: &mut (impl AsyncWrite + Unpin + ?Sized), response: &[u8]) {
+    use tokio::io::AsyncWriteExt;
+    let _ = socket.write_all(response).await;
+    let _ = socket.flush().await;
+}
+
+/// Decodes Xray `?ed=` early data from `Sec-WebSocket-Protocol` without
+/// intermediate `String::replace` allocations in the common URL-safe or
+/// standard base64 cases.
+fn decode_early_data(text: &str) -> Option<Vec<u8>> {
+    let trimmed = text.trim_end_matches('=');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let has_std = bytes.iter().any(|&b| b == b'+' || b == b'/');
+    let decoded = if !has_std {
+        URL_SAFE_NO_PAD.decode(bytes).ok()?
+    } else if !bytes.iter().any(|&b| b == b'-' || b == b'_') {
+        STANDARD_NO_PAD.decode(bytes).ok()?
+    } else {
+        let mut normalized = Vec::with_capacity(bytes.len());
+        for &b in bytes {
+            normalized.push(match b {
+                b'+' => b'-',
+                b'/' => b'_',
+                other => other,
+            });
+        }
+        URL_SAFE_NO_PAD.decode(&normalized).ok()?
+    };
+    if decoded.is_empty() {
+        None
+    } else {
+        Some(decoded)
+    }
+}
+
+/// Validates RFC 6455 §4.2.1 `Sec-WebSocket-Key`: 24-byte base64 of a 16-byte nonce.
+fn is_valid_ws_key(key: &str) -> bool {
+    if key.len() != 24 {
+        return false;
+    }
+    let mut decoded = [0u8; 24];
+    BASE64_STANDARD
+        .decode_slice(key.as_bytes(), &mut decoded)
+        .is_ok_and(|n| n == 16)
+}
+
+fn host_header_matches(host_header: &str, expected: &str) -> bool {
+    if host_header.is_empty() {
+        return false;
+    }
+    if !host_header
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b':' | b'@' | b'/' | b'?' | b'#') || b <= 0x20 || b >= 0x7f)
+    {
+        return host_header.eq_ignore_ascii_case(expected);
+    }
+    host_header
+        .parse::<http::uri::Authority>()
+        .ok()
+        .is_some_and(|auth| auth.host().eq_ignore_ascii_case(expected))
+}
+
+/// Accepts a server WebSocket via a direct RFC 6455 HTTP/1.1 handshake (path,
+/// Host, early data in `Sec-WebSocket-Protocol`, 400/404/101) and returns a
+/// [`ServerWs`], preserving any pipelined trailing bytes.
 pub async fn accept<S>(
     socket: S,
     settings: &Settings,
@@ -187,65 +256,193 @@ where
 }
 
 pub(crate) async fn accept_boxed(
-    socket: Box<dyn crate::backend::Tunnel>,
+    mut socket: Box<dyn crate::backend::Tunnel>,
     settings: &Settings,
     trusted_forwarding_headers: &[String],
 ) -> Result<(ServerWs, Option<IpAddr>)> {
-    let mut pending = Bytes::new();
-    let mut forwarded_ip = None;
-    let path = settings.path.split('?').next().unwrap_or("/");
-    // Only the handshake runs through tungstenite: no frame buffers are needed
-    // (the server handshake refuses bytes after the request, so nothing is
-    // buffered when the socket is taken back).
-    let config = WebSocketConfig::default()
-        .read_buffer_size(0)
-        .write_buffer_size(0)
-        .max_write_buffer_size(4096)
-        .max_message_size(Some(MAX_MESSAGE as usize))
-        .max_frame_size(Some(MAX_FRAME as usize));
-    let stream = accept_hdr_async_with_config(
-        socket,
-        |request: &Request, mut response: Response| {
-            let host_matches = settings.host.is_empty()
-                || request
-                    .headers()
-                    .get(http::header::HOST)
-                    .is_some_and(|header| {
-                        header
-                            .to_str()
-                            .ok()
-                            .and_then(|host| host.parse::<http::uri::Authority>().ok())
-                            .is_some_and(|host| host.host().eq_ignore_ascii_case(&settings.host))
-                    });
-            if request.uri().path() != path || !host_matches {
-                return Err(http::Response::builder()
-                    .status(http::StatusCode::NOT_FOUND)
-                    .body(None)
-                    .expect("fixed HTTP response"));
+    use tokio::io::AsyncWriteExt;
+
+    let head =
+        read_handshake_buf(&mut *socket, "WebSocket handshake request header too large").await?;
+
+    let (pending, forwarded_ip) = {
+        let head_str = String::from_utf8_lossy(head.head_bytes());
+        let mut lines = head_str.split("\r\n");
+        let request_line = lines.next().unwrap_or_default();
+        if request_line.contains(['\r', '\n']) {
+            send_http_error(&mut *socket, HTTP_400).await;
+            anyhow::bail!("WebSocket handshake malformed request line");
+        }
+        let mut parts = request_line.split(' ');
+        let method = parts.next().unwrap_or_default();
+        let target = parts.next().unwrap_or_default();
+        let version = parts.next().unwrap_or_default();
+        if method != "GET" || target.is_empty() || version != "HTTP/1.1" || parts.next().is_some() {
+            send_http_error(&mut *socket, HTTP_400).await;
+            anyhow::bail!("WebSocket handshake invalid request line");
+        }
+
+        let parsed_uri: Option<http::Uri>;
+        let req_path: &str = if target.starts_with('/') {
+            if target.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                send_http_error(&mut *socket, HTTP_400).await;
+                anyhow::bail!("WebSocket handshake invalid request target");
             }
-            forwarded_ip = forwarded_client_ip(request.headers(), trusted_forwarding_headers);
-            if let Some(protocol) = request.headers().get(http::header::SEC_WEBSOCKET_PROTOCOL) {
-                if let Ok(text) = protocol.to_str() {
-                    if let Ok(bytes) = URL_SAFE_NO_PAD.decode(
-                        text.replace('+', "-")
-                            .replace('/', "_")
-                            .trim_end_matches('='),
-                    ) {
-                        if !bytes.is_empty() {
-                            pending = bytes.into();
-                            response
-                                .headers_mut()
-                                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, protocol.clone());
-                        }
-                    }
+            target.split('?').next().unwrap_or("/")
+        } else if let Ok(uri) = target.parse::<http::Uri>() {
+            parsed_uri = Some(uri);
+            parsed_uri.as_ref().unwrap().path()
+        } else {
+            send_http_error(&mut *socket, HTTP_400).await;
+            anyhow::bail!("WebSocket handshake invalid request target");
+        };
+
+        let trust_xff = trusted_forwarding_headers
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case("x-forwarded-for"));
+        let trust_real_ip = trusted_forwarding_headers
+            .iter()
+            .any(|trusted| trusted.eq_ignore_ascii_case("x-real-ip"));
+
+        let mut host_header: Option<&str> = None;
+        let mut has_upgrade_ws = false;
+        let mut has_connection_upgrade = false;
+        let mut ws_version_seen = false;
+        let mut ws_version_ok = false;
+        let mut ws_key: Option<&str> = None;
+        let mut ws_protocol: Option<&str> = None;
+        let mut xff_header: Option<&str> = None;
+        let mut real_ip_header: Option<&str> = None;
+
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            if line.contains(['\r', '\n']) {
+                send_http_error(&mut *socket, HTTP_400).await;
+                anyhow::bail!("WebSocket handshake malformed header line");
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                send_http_error(&mut *socket, HTTP_400).await;
+                anyhow::bail!("WebSocket handshake malformed header");
+            };
+            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b >= 0x7f) {
+                send_http_error(&mut *socket, HTTP_400).await;
+                anyhow::bail!("WebSocket handshake invalid header name");
+            }
+            let value = value.trim_matches(|c| c == ' ' || c == '\t');
+            if name.eq_ignore_ascii_case("host") {
+                if host_header.is_some() {
+                    send_http_error(&mut *socket, HTTP_400).await;
+                    anyhow::bail!("WebSocket handshake duplicate Host header");
                 }
+                host_header = Some(value);
+            } else if name.eq_ignore_ascii_case("upgrade") {
+                if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+                {
+                    has_upgrade_ws = true;
+                }
+            } else if name.eq_ignore_ascii_case("connection") {
+                if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    has_connection_upgrade = true;
+                }
+            } else if name.eq_ignore_ascii_case("sec-websocket-version") {
+                if ws_version_seen {
+                    ws_version_ok &= value == "13";
+                } else {
+                    ws_version_seen = true;
+                    ws_version_ok = value == "13";
+                }
+            } else if name.eq_ignore_ascii_case("sec-websocket-key") {
+                if ws_key.is_some() {
+                    send_http_error(&mut *socket, HTTP_400).await;
+                    anyhow::bail!("WebSocket handshake duplicate Sec-WebSocket-Key header");
+                }
+                ws_key = Some(value);
+            } else if ws_protocol.is_none() && name.eq_ignore_ascii_case("sec-websocket-protocol") {
+                ws_protocol = Some(value);
+            } else if trust_xff
+                && xff_header.is_none()
+                && name.eq_ignore_ascii_case("x-forwarded-for")
+            {
+                xff_header = Some(value);
+            } else if trust_real_ip
+                && real_ip_header.is_none()
+                && name.eq_ignore_ascii_case("x-real-ip")
+            {
+                real_ip_header = Some(value);
             }
-            Ok(response)
-        },
-        Some(config),
-    )
-    .await?;
-    let ws = ServerWs::from_boxed(stream.into_inner(), pending, settings.heartbeat_period);
+        }
+
+        let Some(host_val) = host_header.filter(|h| !h.is_empty()) else {
+            send_http_error(&mut *socket, HTTP_400).await;
+            anyhow::bail!("WebSocket handshake missing Host header");
+        };
+        let Some(ws_key) = ws_key.filter(|k| is_valid_ws_key(k)) else {
+            send_http_error(&mut *socket, HTTP_400).await;
+            anyhow::bail!("WebSocket handshake invalid or missing Sec-WebSocket-Key");
+        };
+        if !has_upgrade_ws || !has_connection_upgrade || !ws_version_ok {
+            send_http_error(&mut *socket, HTTP_400).await;
+            anyhow::bail!("WebSocket handshake missing required upgrade headers");
+        }
+
+        let expected_path = settings.path.split('?').next().unwrap_or("/");
+        let host_matches =
+            settings.host.is_empty() || host_header_matches(host_val, &settings.host);
+        if req_path != expected_path || !host_matches {
+            send_http_error(&mut *socket, HTTP_404).await;
+            anyhow::bail!("WebSocket handshake rejected: path or host mismatch");
+        }
+
+        let forwarded_ip = xff_header
+            .and_then(|value| value.split(',').next())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok())
+            .or_else(|| real_ip_header.and_then(|value| value.trim().parse::<IpAddr>().ok()));
+
+        let mut pending = Bytes::new();
+        let mut echo_protocol: Option<&str> = None;
+        if let Some(protocol) = ws_protocol
+            && let Some(bytes) = decode_early_data(protocol)
+        {
+            pending = bytes.into();
+            echo_protocol = Some(protocol);
+        }
+
+        let accept_key = compute_accept_key(ws_key);
+        let mut response = StackOrVec::<256>::new();
+        response.push_bytes(
+            b"HTTP/1.1 101 Switching Protocols\r\n\
+              Upgrade: websocket\r\n\
+              Connection: Upgrade\r\n\
+              Sec-WebSocket-Accept: ",
+        );
+        response.push_bytes(&accept_key);
+        response.push_bytes(b"\r\n");
+        if let Some(protocol) = echo_protocol {
+            response.push_bytes(b"Sec-WebSocket-Protocol: ");
+            response.push_bytes(protocol.as_bytes());
+            response.push_bytes(b"\r\n");
+        }
+        response.push_bytes(b"\r\n");
+
+        socket.write_all(response.as_slice()).await?;
+        socket.flush().await?;
+
+        (pending, forwarded_ip)
+    };
+
+    let ws = ServerWs::from_boxed_with_rest(
+        socket,
+        pending,
+        head.rest_bytes(),
+        settings.heartbeat_period,
+    );
     Ok((ws, forwarded_ip))
 }
 
@@ -281,10 +478,10 @@ pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String])
 }
 
 // ---------------------------------------------------------------------------
-// Server data path. After the tungstenite handshake the raw socket is framed
-// here: an idle connection holds no buffers (the read buffer comes from a
-// per-thread pool and goes back as soon as the socket has nothing more), and a
-// write sends header and payload with one vectored write, without copying.
+// Server data path. After the direct RFC 6455 handshake the raw socket is
+// framed here: an idle connection holds no buffers (the read buffer comes from
+// a per-thread pool and goes back as soon as the socket has nothing more), and
+// a write sends header and payload with one vectored write, without copying.
 //
 // The checks are those of tungstenite on the server side: masked frames only,
 // RSV bits zero, frame and message limits, control frames final and at most
@@ -295,20 +492,24 @@ pub(crate) fn forwarded_client_ip(headers: &http::HeaderMap, trusted: &[String])
 
 /// Read buffer taken from the pool while a socket has data.
 const READ_BUFFER: usize = 64 * 1024;
-const READ_POOL_LIMIT: usize = 2;
-/// Write buffer target capacity (one full 64 KiB frame: 4B+WRITE_CHUNK or 8B+CLIENT_WRITE_CHUNK).
-const WRITE_BUFFER: usize = WRITE_CHUNK + 4;
-const WRITE_POOL_LIMIT: usize = 2;
+const READ_POOL_LIMIT: usize = 8;
+/// Write buffer target capacity (one full TLS bulk frame: 4B+WRITE_CHUNK or 8B+CLIENT_WRITE_CHUNK).
+const WRITE_BUFFER: usize = crate::tls_stream::TLS_BULK_BUFFER;
+const WRITE_POOL_LIMIT: usize = 8;
+/// Stack fast-path limit for small/medium frames (avoids WRITE_POOL / heap traffic).
+const SMALL_WRITE_STACK: usize = 4096;
+/// Stack fast-path buffer size for HTTP/1.1 handshake requests/responses.
+const HANDSHAKE_STACK: usize = 1024;
 /// Largest frame and message accepted from a peer (as configured before for tungstenite).
 const MAX_FRAME: u64 = 2 * 1024 * 1024;
 const MAX_MESSAGE: u64 = 2 * 1024 * 1024;
 /// Largest data frame written by the server; the downlink copy uses the same chunk.
-/// With its 4-byte header a frame is exactly 64 KiB, what TlsStream takes in one write,
-/// so a frame never leaves a few bytes behind for a record of their own.
-pub(crate) const WRITE_CHUNK: usize = 64 * 1024 - 4;
+/// With its 4-byte header a frame is exactly `TLS_BULK_BUFFER` (4 TLS 1.3 records,
+/// 65,468 bytes), so a frame never leaves a few bytes behind for a record of their own.
+pub(crate) const WRITE_CHUNK: usize = crate::tls_stream::TLS_BULK_BUFFER - 4;
 /// Largest data frame written by the client. With its 8-byte masked header a frame
-/// is exactly 64 KiB and the payload starts on an 8-byte aligned offset.
-pub(crate) const CLIENT_WRITE_CHUNK: usize = 64 * 1024 - 8;
+/// is exactly `TLS_BULK_BUFFER` (65,468 bytes) and the payload starts on an 8-byte aligned offset.
+pub(crate) const CLIENT_WRITE_CHUNK: usize = crate::tls_stream::TLS_BULK_BUFFER - 8;
 /// Control frames queued for writing (heartbeat Ping and Close); beyond it they are dropped.
 const CONTROL_LIMIT: usize = 1024;
 /// Free room in the caller's buffer worth another read for the same message.
@@ -317,7 +518,7 @@ const EAGER_MIN: usize = 4096;
 const DIRECT_READ_MIN: u64 = 16_384;
 /// Longest frame header: 2 + 8 (length) + 4 (mask).
 const MAX_HEADER: usize = 14;
-/// Maximum HTTP/1.1 handshake response header size accepted by [`connect`].
+/// Maximum HTTP/1.1 handshake header size accepted by [`accept`] and [`connect`].
 const HANDSHAKE_HEADER_LIMIT: usize = 16 * 1024;
 /// RFC 6455 §1.3 WebSocket GUID for `Sec-WebSocket-Accept`.
 const WS_GUID: &[u8] = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -330,14 +531,17 @@ thread_local! {
 }
 
 fn take_read_buffer() -> Vec<u8> {
-    READ_POOL
+    let mut buf = READ_POOL
         .with(|pool| pool.borrow_mut().pop())
-        .unwrap_or_else(|| vec![0; READ_BUFFER])
+        .unwrap_or_else(|| Vec::with_capacity(READ_BUFFER));
+    buf.clear();
+    buf
 }
 
 fn release_read_buffer(buffer: &mut Vec<u8>) {
-    let old = std::mem::take(buffer);
-    if old.len() == READ_BUFFER {
+    let mut old = std::mem::take(buffer);
+    if old.capacity() == READ_BUFFER {
+        old.clear();
         let _ = READ_POOL.try_with(|pool| {
             let mut pool = pool.borrow_mut();
             if pool.len() < READ_POOL_LIMIT {
@@ -844,6 +1048,8 @@ pub struct ServerWs {
     /// Control frames (heartbeat Ping, Close) waiting for a frame boundary.
     ctrl: Vec<u8>,
     ctrl_pos: usize,
+    /// Control frame bytes were written to `inner` and still need `poll_flush`.
+    ctrl_flush_pending: bool,
     /// Bytes accepted from the caller but not yet on the socket (rare path).
     spill: Vec<u8>,
     spill_pos: usize,
@@ -876,6 +1082,15 @@ impl ServerWs {
         pending: Bytes,
         heartbeat_period: u32,
     ) -> Self {
+        Self::from_boxed_with_rest(inner, pending, &[], heartbeat_period)
+    }
+
+    fn from_boxed_with_rest(
+        inner: Box<dyn crate::backend::Tunnel>,
+        pending: Bytes,
+        rest: &[u8],
+        heartbeat_period: u32,
+    ) -> Self {
         let heartbeat = (heartbeat_period > 0).then(|| {
             let period = std::time::Duration::from_secs(u64::from(heartbeat_period));
             let mut interval =
@@ -883,12 +1098,21 @@ impl ServerWs {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval
         });
+        let (rbuf, rend) = if rest.is_empty() {
+            (Vec::new(), 0)
+        } else if rest.len() <= READ_BUFFER {
+            let mut buf = take_read_buffer();
+            buf.extend_from_slice(rest);
+            (buf, rest.len())
+        } else {
+            (rest.to_vec(), rest.len())
+        };
         Self {
             inner,
             pending,
-            rbuf: Vec::new(),
+            rbuf,
             rpos: 0,
-            rend: 0,
+            rend,
             stash: [0; MAX_HEADER],
             stash_len: 0,
             frame: None,
@@ -899,6 +1123,7 @@ impl ServerWs {
             pong: None,
             ctrl: Vec::new(),
             ctrl_pos: 0,
+            ctrl_flush_pending: false,
             spill: Vec::new(),
             spill_pos: 0,
             frame_left: 0,
@@ -947,7 +1172,9 @@ impl ServerWs {
         if left > MAX_HEADER {
             return;
         }
-        self.stash[..left].copy_from_slice(&self.rbuf[self.rpos..self.rend]);
+        if left > 0 {
+            self.stash[..left].copy_from_slice(&self.rbuf[self.rpos..self.rend]);
+        }
         self.stash_len = left;
         release_read_buffer(&mut self.rbuf);
         self.rpos = 0;
@@ -956,16 +1183,22 @@ impl ServerWs {
 
     /// Makes room at the end of the read buffer, taking one from the pool.
     fn prepare_read_buffer(&mut self) {
-        if self.rbuf.is_empty() {
+        if self.rbuf.capacity() == 0 {
             self.rbuf = take_read_buffer();
             let stashed = self.stash_len;
-            self.rbuf[..stashed].copy_from_slice(&self.stash[..stashed]);
-            self.stash_len = 0;
+            if stashed > 0 {
+                self.rbuf.extend_from_slice(&self.stash[..stashed]);
+                self.stash_len = 0;
+            }
             self.rpos = 0;
             self.rend = stashed;
         } else if self.rpos > 0 {
-            self.rbuf.copy_within(self.rpos..self.rend, 0);
-            self.rend -= self.rpos;
+            let left = self.rend - self.rpos;
+            if left > 0 {
+                self.rbuf.copy_within(self.rpos..self.rend, 0);
+            }
+            self.rbuf.truncate(left);
+            self.rend = left;
             self.rpos = 0;
         }
     }
@@ -1111,10 +1344,8 @@ impl Drop for ServerWs {
 }
 
 impl ServerWs {
-    /// Writes spilled bytes and, at a frame boundary, queued control frames.
-    /// Ready(Ok) when nothing written by us is left (control frames may still
-    /// wait while a data frame is incomplete).
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Drains only `self.spill` and returns it to `WRITE_POOL` once empty.
+    fn poll_drain_spill(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.spill_pos < self.spill.len() {
             let n = ready!(write_some(
                 &mut self.inner,
@@ -1127,10 +1358,17 @@ impl ServerWs {
             release_write_buffer(&mut self.spill);
             self.spill_pos = 0;
         }
+        Poll::Ready(Ok(()))
+    }
+
+    /// Writes spilled bytes and, at a frame boundary, queued control frames.
+    /// Ready(Ok) when nothing written by us is left (control frames may still
+    /// wait while a data frame is incomplete).
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain_spill(cx))?;
         if self.frame_left > 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut wrote = false;
         if let Some(pong) = self.pong.take() {
             // A Pong is small: it goes out whole or waits whole.
             let mut frame = [0u8; 127];
@@ -1139,9 +1377,10 @@ impl ServerWs {
             frame[2..2 + pong.len()].copy_from_slice(&pong);
             let frame = &frame[..2 + pong.len()];
             match Pin::new(&mut self.inner).poll_write(cx, frame) {
-                Poll::Ready(Ok(n)) if n == frame.len() => wrote = true,
+                Poll::Ready(Ok(n)) if n >= frame.len() => self.ctrl_flush_pending = true,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
+                    self.ctrl_flush_pending = true;
                     self.ensure_spill_buffer(frame.len() - n);
                     self.spill.extend_from_slice(&frame[n..]);
                     return self.poll_drain(cx);
@@ -1156,14 +1395,15 @@ impl ServerWs {
         while self.ctrl_pos < self.ctrl.len() {
             let n = ready!(write_some(&mut self.inner, cx, &self.ctrl[self.ctrl_pos..]))?;
             self.ctrl_pos += n;
-            wrote = true;
+            self.ctrl_flush_pending = true;
         }
         if !self.ctrl.is_empty() {
             self.ctrl = Vec::new();
             self.ctrl_pos = 0;
         }
-        if wrote {
+        if self.ctrl_flush_pending {
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.ctrl_flush_pending = false;
         }
         Poll::Ready(Ok(()))
     }
@@ -1186,6 +1426,7 @@ impl ServerWs {
             ready!(self.poll_drain(cx))?;
             if self.frame_left == 0 {
                 ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+                self.ctrl_flush_pending = false;
             }
         }
         self.closing = false;
@@ -1222,6 +1463,8 @@ impl ServerWs {
                         self.drain_from_reader(cx)?;
                         if closed {
                             release_read_buffer(&mut self.rbuf);
+                            self.rpos = 0;
+                            self.rend = 0;
                             self.closing = true;
                             if dst.filled().len() > start {
                                 // Hand the data over first; the echo follows on
@@ -1279,7 +1522,7 @@ impl ServerWs {
                     }
                     let rem = dst.remaining() as u64;
                     if frame.left >= rem || frame.left >= DIRECT_READ_MIN {
-                        if !self.rbuf.is_empty() {
+                        if self.rbuf.capacity() > 0 {
                             release_read_buffer(&mut self.rbuf);
                             self.rpos = 0;
                             self.rend = 0;
@@ -1360,28 +1603,34 @@ impl ServerWs {
                 }
             }
             self.prepare_read_buffer();
-            let mut rb = ReadBuf::new(&mut self.rbuf[self.rend..]);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
-                Poll::Ready(Ok(())) => {
-                    let got = rb.filled().len();
-                    if got == 0 {
+            debug_assert_eq!(self.rbuf.len(), self.rend);
+            let got = {
+                let mut rb = ReadBuf::uninit(self.rbuf.spare_capacity_mut());
+                match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => rb.filled().len(),
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {
+                        self.park_read_buffer();
                         if delivered {
-                            // The next read reports it.
                             return Poll::Ready(Ok(()));
                         }
-                        return Poll::Ready(Err(reset_error()));
+                        return Poll::Pending;
                     }
-                    self.rend += got;
                 }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {
-                    self.park_read_buffer();
-                    if delivered {
-                        return Poll::Ready(Ok(()));
-                    }
-                    return Poll::Pending;
+            };
+            if got == 0 {
+                if delivered {
+                    // The next read reports it.
+                    return Poll::Ready(Ok(()));
                 }
+                return Poll::Ready(Err(reset_error()));
             }
+            // SAFETY: `poll_read` returned `Poll::Ready(Ok(()))` and filled `got`
+            // initialized bytes at the start of `self.rbuf.spare_capacity_mut()`.
+            unsafe {
+                self.rbuf.set_len(self.rend + got);
+            }
+            self.rend += got;
         }
     }
 }
@@ -1439,6 +1688,8 @@ impl AsyncRead for ServerWs {
         if let Poll::Ready(Err(error)) = poll {
             this.failed = true;
             release_read_buffer(&mut this.rbuf);
+            this.rpos = 0;
+            this.rend = 0;
             if dst.filled().len() > start {
                 // Data before the error is delivered; the next read fails.
                 return Poll::Ready(Ok(()));
@@ -1466,7 +1717,9 @@ impl ServerWs {
             let take = self.frame_left.min(bytes.len());
             let n = ready!(write_some(&mut self.inner, cx, &bytes[..take]))?;
             self.frame_left -= n;
-            if self.frame_left == 0 && (!self.ctrl.is_empty() || self.pong.is_some()) {
+            if self.frame_left == 0
+                && (!self.ctrl.is_empty() || self.pong.is_some() || self.ctrl_flush_pending)
+            {
                 // The frame is complete: queued control frames may go now.
                 if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
                     return Poll::Ready(Err(error));
@@ -1480,11 +1733,34 @@ impl ServerWs {
         let header_len = data_header(&mut header, size);
         let header = &header[..header_len];
         if !self.inner.is_write_vectored() {
+            let frame_len = header_len + size;
+            if frame_len <= SMALL_WRITE_STACK {
+                let mut stack = [MaybeUninit::<u8>::uninit(); SMALL_WRITE_STACK];
+                // SAFETY: `frame_len <= SMALL_WRITE_STACK`; both `header` and `payload`
+                // initialize every byte of `stack[..frame_len]` before constructing `frame`.
+                let frame: &[u8] = unsafe {
+                    let dst = stack.as_mut_ptr().cast::<u8>();
+                    std::ptr::copy_nonoverlapping(header.as_ptr(), dst, header_len);
+                    std::ptr::copy_nonoverlapping(payload.as_ptr(), dst.add(header_len), size);
+                    std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), frame_len)
+                };
+                return match Pin::new(&mut self.inner).poll_write(cx, frame) {
+                    Poll::Ready(Ok(n)) if n >= frame_len => Poll::Ready(Ok(size)),
+                    Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(n)) => {
+                        self.ensure_spill_buffer(frame_len - n);
+                        self.spill.extend_from_slice(&frame[n..]);
+                        Poll::Ready(Ok(size))
+                    }
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Pending => Poll::Pending,
+                };
+            }
             // One write per frame: header and payload copied together into a pooled buffer.
-            self.ensure_spill_buffer(header_len + size);
+            self.ensure_spill_buffer(frame_len);
             self.spill.extend_from_slice(header);
             self.spill.extend_from_slice(payload);
-            if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
+            if let Poll::Ready(Err(error)) = self.poll_drain_spill(cx) {
                 return Poll::Ready(Err(error));
             }
             return Poll::Ready(Ok(size));
@@ -1571,7 +1847,9 @@ impl ServerWs {
                 n
             };
             self.frame_left -= n;
-            if self.frame_left == 0 && (!self.ctrl.is_empty() || self.pong.is_some()) {
+            if self.frame_left == 0
+                && (!self.ctrl.is_empty() || self.pong.is_some() || self.ctrl_flush_pending)
+            {
                 // The frame is complete: queued control frames may go now.
                 if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
                     return Poll::Ready(Err(error));
@@ -1599,12 +1877,40 @@ impl ServerWs {
         let header_len = data_header(&mut header, size);
         let header = &header[..header_len];
         if !self.inner.is_write_vectored() {
-            self.ensure_spill_buffer(header_len + size);
+            let frame_len = header_len + size;
+            if frame_len <= SMALL_WRITE_STACK {
+                let mut stack = [MaybeUninit::<u8>::uninit(); SMALL_WRITE_STACK];
+                // SAFETY: `frame_len <= SMALL_WRITE_STACK`; `header` plus all `payload_slices`
+                // sum to `frame_len`, initializing `stack[..frame_len]` completely.
+                let frame: &[u8] = unsafe {
+                    let dst = stack.as_mut_ptr().cast::<u8>();
+                    std::ptr::copy_nonoverlapping(header.as_ptr(), dst, header_len);
+                    let mut offset = header_len;
+                    for slice in &payload_slices[..count] {
+                        std::ptr::copy_nonoverlapping(slice.as_ptr(), dst.add(offset), slice.len());
+                        offset += slice.len();
+                    }
+                    debug_assert_eq!(offset, frame_len);
+                    std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), frame_len)
+                };
+                return match Pin::new(&mut self.inner).poll_write(cx, frame) {
+                    Poll::Ready(Ok(n)) if n >= frame_len => Poll::Ready(Ok(size)),
+                    Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                    Poll::Ready(Ok(n)) => {
+                        self.ensure_spill_buffer(frame_len - n);
+                        self.spill.extend_from_slice(&frame[n..]);
+                        Poll::Ready(Ok(size))
+                    }
+                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                    Poll::Pending => Poll::Pending,
+                };
+            }
+            self.ensure_spill_buffer(frame_len);
             self.spill.extend_from_slice(header);
             for slice in &payload_slices[..count] {
                 self.spill.extend_from_slice(slice);
             }
-            if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
+            if let Poll::Ready(Err(error)) = self.poll_drain_spill(cx) {
                 return Poll::Ready(Err(error));
             }
             return Poll::Ready(Ok(size));
@@ -1656,7 +1962,9 @@ impl ServerWs {
 
     fn poll_flush_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain(cx))?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1670,7 +1978,9 @@ impl ServerWs {
             self.queue_control(0x8, &[]);
             ready!(self.poll_drain(cx))?;
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn note_blocked<T>(&mut self, poll: Poll<T>) -> Poll<T> {
@@ -1796,36 +2106,146 @@ fn write_masked_control(out: &mut [u8; 131], opcode: u8, payload: &[u8], mask: [
     6 + payload.len()
 }
 
-fn compute_accept_key(key: &str) -> String {
+struct StackOrVec<const N: usize> {
+    stack: [u8; N],
+    stack_len: usize,
+    heap: Vec<u8>,
+}
+
+impl<const N: usize> StackOrVec<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            stack: [0u8; N],
+            stack_len: 0,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if !self.heap.is_empty() {
+            self.heap.extend_from_slice(bytes);
+        } else if self.stack_len + bytes.len() <= N {
+            self.stack[self.stack_len..self.stack_len + bytes.len()].copy_from_slice(bytes);
+            self.stack_len += bytes.len();
+        } else {
+            self.heap = Vec::with_capacity((self.stack_len + bytes.len()).max(N * 2));
+            self.heap.extend_from_slice(&self.stack[..self.stack_len]);
+            self.heap.extend_from_slice(bytes);
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        if !self.heap.is_empty() {
+            &self.heap
+        } else {
+            &self.stack[..self.stack_len]
+        }
+    }
+}
+
+enum HandshakeStorage {
+    Stack([u8; HANDSHAKE_STACK]),
+    Heap(Vec<u8>),
+}
+
+struct HandshakeHead {
+    storage: HandshakeStorage,
+    head_len: usize,
+    total_len: usize,
+}
+
+impl HandshakeHead {
+    fn head_bytes(&self) -> &[u8] {
+        match &self.storage {
+            HandshakeStorage::Stack(buf) => &buf[..self.head_len],
+            HandshakeStorage::Heap(buf) => &buf[..self.head_len],
+        }
+    }
+
+    fn rest_bytes(&self) -> &[u8] {
+        match &self.storage {
+            HandshakeStorage::Stack(buf) => &buf[self.head_len..self.total_len],
+            HandshakeStorage::Heap(buf) => &buf[self.head_len..self.total_len],
+        }
+    }
+
+    fn into_rest_vec(self) -> Vec<u8> {
+        let rest_len = self.total_len - self.head_len;
+        if rest_len == 0 {
+            return Vec::new();
+        }
+        match self.storage {
+            HandshakeStorage::Stack(buf) => buf[self.head_len..self.total_len].to_vec(),
+            HandshakeStorage::Heap(mut buf) => buf.split_off(self.head_len),
+        }
+    }
+}
+
+fn compute_accept_key(key: &str) -> [u8; 28] {
     let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     ctx.update(key.as_bytes());
     ctx.update(WS_GUID);
     let digest = ctx.finish();
-    BASE64_STANDARD.encode(digest.as_ref())
+    let mut out = [0u8; 28];
+    let len = BASE64_STANDARD
+        .encode_slice(digest.as_ref(), &mut out)
+        .expect("28 bytes holds 20-byte SHA-1 base64");
+    debug_assert_eq!(len, 28);
+    out
 }
 
-async fn read_handshake_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(String, Vec<u8>)> {
+async fn read_handshake_buf(
+    stream: &mut (impl AsyncRead + Unpin + ?Sized),
+    too_large_msg: &'static str,
+) -> Result<HandshakeHead> {
     use tokio::io::AsyncReadExt;
 
-    let mut data = Vec::with_capacity(1024);
+    let mut stack = [0u8; HANDSHAKE_STACK];
+    let mut len = 0usize;
     let mut scan_from = 0usize;
+
+    loop {
+        if let Some(rel) = stack[scan_from..len]
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+        {
+            let head_len = scan_from + rel + 4;
+            return Ok(HandshakeHead {
+                storage: HandshakeStorage::Stack(stack),
+                head_len,
+                total_len: len,
+            });
+        }
+        if len == HANDSHAKE_STACK {
+            break;
+        }
+        let n = stream.read(&mut stack[len..]).await?;
+        anyhow::ensure!(n != 0, "WebSocket connection closed during handshake");
+        scan_from = len.saturating_sub(3);
+        len += n;
+    }
+
+    let mut data = Vec::with_capacity(HANDSHAKE_STACK * 2);
+    data.extend_from_slice(&stack);
+    scan_from = data.len().saturating_sub(3);
     loop {
         if let Some(rel) = data[scan_from..]
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
         {
-            let end = scan_from + rel + 4;
-            let rest = data.split_off(end);
-            let head = match String::from_utf8(data) {
-                Ok(text) => text,
-                Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
-            };
-            return Ok((head, rest));
+            let head_len = scan_from + rel + 4;
+            anyhow::ensure!(head_len <= HANDSHAKE_HEADER_LIMIT, "{too_large_msg}");
+            let total_len = data.len();
+            return Ok(HandshakeHead {
+                storage: HandshakeStorage::Heap(data),
+                head_len,
+                total_len,
+            });
         }
-        anyhow::ensure!(
-            data.len() < HANDSHAKE_HEADER_LIMIT,
-            "WebSocket handshake response header too large"
-        );
+        anyhow::ensure!(data.len() < HANDSHAKE_HEADER_LIMIT, "{too_large_msg}");
         let prev_len = data.len();
         anyhow::ensure!(
             stream.read_buf(&mut data).await? != 0,
@@ -1833,6 +2253,13 @@ async fn read_handshake_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(S
         );
         scan_from = prev_len.saturating_sub(3);
     }
+}
+
+#[cfg(test)]
+async fn read_handshake_head(stream: &mut (impl AsyncRead + Unpin)) -> Result<(String, Vec<u8>)> {
+    let buf = read_handshake_buf(stream, "WebSocket handshake response header too large").await?;
+    let head = String::from_utf8_lossy(buf.head_bytes()).into_owned();
+    Ok((head, buf.into_rest_vec()))
 }
 
 /// Runs an RFC 6455 HTTP/1.1 Upgrade client handshake over `io` and returns a
@@ -1921,88 +2348,102 @@ where
         std::str::from_utf8(&key_buf[..key_len]).expect("base64 is ASCII")
     };
     let expected_accept = compute_accept_key(key);
+    let expected_accept_str = std::str::from_utf8(&expected_accept).expect("base64 is ASCII");
 
-    let extra_len: usize = extras.iter().map(|(n, v)| n.len() + v.len() + 4).sum();
-    let mut request = String::with_capacity(
-        192 + path.len() + host_val.len() + ua_val.len() + key.len() + extra_len,
-    );
-    let _ = write!(
-        request,
-        "GET {path} HTTP/1.1\r\n\
-         Host: {host_val}\r\n\
-         Upgrade: {upgrade_val}\r\n\
-         Connection: {connection_val}\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
-         Sec-WebSocket-Version: {version_val}\r\n\
-         User-Agent: {ua_val}\r\n"
-    );
+    let mut request = StackOrVec::<HANDSHAKE_STACK>::new();
+    request.push_bytes(b"GET ");
+    request.push_bytes(path.as_bytes());
+    request.push_bytes(b" HTTP/1.1\r\nHost: ");
+    request.push_bytes(host_val.as_bytes());
+    request.push_bytes(b"\r\nUpgrade: ");
+    request.push_bytes(upgrade_val.as_bytes());
+    request.push_bytes(b"\r\nConnection: ");
+    request.push_bytes(connection_val.as_bytes());
+    request.push_bytes(b"\r\nSec-WebSocket-Key: ");
+    request.push_bytes(key.as_bytes());
+    request.push_bytes(b"\r\nSec-WebSocket-Version: ");
+    request.push_bytes(version_val.as_bytes());
+    request.push_bytes(b"\r\nUser-Agent: ");
+    request.push_bytes(ua_val.as_bytes());
+    request.push_bytes(b"\r\n");
     for (name, value) in extras {
-        let _ = write!(request, "{name}: {value}\r\n");
+        request.push_bytes(name.as_bytes());
+        request.push_bytes(b": ");
+        request.push_bytes(value.as_bytes());
+        request.push_bytes(b"\r\n");
     }
-    request.push_str("\r\n");
+    request.push_bytes(b"\r\n");
 
-    io.write_all(request.as_bytes()).await?;
+    io.write_all(request.as_slice()).await?;
     io.flush().await?;
 
-    let (head, rest) = read_handshake_head(&mut io).await?;
-    let mut lines = head.split("\r\n");
-    let status_line = lines.next().unwrap_or_default();
-    let mut status_parts = status_line.splitn(3, ' ');
-    let version = status_parts.next().unwrap_or_default();
-    let status = status_parts.next().unwrap_or_default();
-    anyhow::ensure!(
-        version == "HTTP/1.1" && status == "101",
-        "WebSocket handshake refused: {status_line}"
-    );
+    let head = read_handshake_buf(&mut io, "WebSocket handshake response header too large").await?;
+    {
+        let head_str = String::from_utf8_lossy(head.head_bytes());
+        let mut lines = head_str.split("\r\n");
+        let status_line = lines.next().unwrap_or_default();
+        let mut status_parts = status_line.splitn(3, ' ');
+        let version = status_parts.next().unwrap_or_default();
+        let status = status_parts.next().unwrap_or_default();
+        anyhow::ensure!(
+            version == "HTTP/1.1" && status == "101",
+            "WebSocket handshake refused: {status_line}"
+        );
 
-    let mut has_connection = false;
-    let mut has_upgrade = false;
-    let mut accept_header: Option<&str> = None;
-    for line in lines {
-        if line.is_empty() {
-            break;
+        let mut has_connection = false;
+        let mut has_upgrade = false;
+        let mut accept_header: Option<&str> = None;
+        for line in lines {
+            if line.is_empty() {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                continue;
+            };
+            let (name, value) = (name.trim(), value.trim());
+            if name.eq_ignore_ascii_case("connection") {
+                if value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
+                {
+                    has_connection = true;
+                }
+            } else if name.eq_ignore_ascii_case("upgrade") {
+                if value.eq_ignore_ascii_case("websocket") {
+                    has_upgrade = true;
+                }
+            } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
+                if let Some(prev) = accept_header {
+                    anyhow::ensure!(
+                        prev == value,
+                        "conflicting Sec-WebSocket-Accept headers in handshake response"
+                    );
+                } else {
+                    accept_header = Some(value);
+                }
+            }
         }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        if name.eq_ignore_ascii_case("connection") {
-            if value
-                .split(',')
-                .any(|token| token.trim().eq_ignore_ascii_case("upgrade"))
-            {
-                has_connection = true;
-            }
-        } else if name.eq_ignore_ascii_case("upgrade") {
-            if value.eq_ignore_ascii_case("websocket") {
-                has_upgrade = true;
-            }
-        } else if name.eq_ignore_ascii_case("sec-websocket-accept") {
-            if let Some(prev) = accept_header {
-                anyhow::ensure!(
-                    prev == value,
-                    "conflicting Sec-WebSocket-Accept headers in handshake response"
-                );
-            } else {
-                accept_header = Some(value);
-            }
-        }
+
+        anyhow::ensure!(
+            has_connection,
+            "WebSocket handshake missing Connection: Upgrade header"
+        );
+        anyhow::ensure!(
+            has_upgrade,
+            "WebSocket handshake missing Upgrade: websocket header"
+        );
+        anyhow::ensure!(
+            accept_header == Some(expected_accept_str),
+            "WebSocket handshake invalid Sec-WebSocket-Accept"
+        );
     }
 
-    anyhow::ensure!(
-        has_connection,
-        "WebSocket handshake missing Connection: Upgrade header"
-    );
-    anyhow::ensure!(
-        has_upgrade,
-        "WebSocket handshake missing Upgrade: websocket header"
-    );
-    anyhow::ensure!(
-        accept_header == Some(expected_accept.as_str()),
-        "WebSocket handshake invalid Sec-WebSocket-Accept"
-    );
-
-    Ok(ClientWs::new(io, rest, heartbeat_period))
+    let client = if head.rest_bytes().len() <= READ_BUFFER {
+        ClientWs::from_rest_slice(io, head.rest_bytes(), heartbeat_period)
+    } else {
+        ClientWs::new(io, head.into_rest_vec(), heartbeat_period)
+    };
+    Ok(client)
 }
 
 /// Incoming server frame (always unmasked per RFC 6455 §5.1).
@@ -2034,6 +2475,8 @@ pub struct ClientWs<S> {
     /// Pre-masked control frames (heartbeat Ping, Close) waiting to flush.
     ctrl: Vec<u8>,
     ctrl_pos: usize,
+    /// Control frame bytes were written to `inner` and still need `poll_flush`.
+    ctrl_flush_pending: bool,
     /// Pooled 64 KiB write buffer holding one complete masked frame being drained.
     wbuf: Vec<u8>,
     wpos: usize,
@@ -2054,6 +2497,33 @@ impl<S> ClientWs<S> {
     /// bytes received immediately after the HTTP 101 response headers.
     /// With `heartbeat_period > 0`, must be called inside a Tokio runtime.
     pub fn new(inner: S, rest: Vec<u8>, heartbeat_period: u32) -> Self {
+        let (rbuf, rend) = if rest.is_empty() {
+            (Vec::new(), 0)
+        } else if rest.len() <= READ_BUFFER {
+            let mut buf = take_read_buffer();
+            buf.extend_from_slice(&rest);
+            (buf, rest.len())
+        } else {
+            let len = rest.len();
+            (rest, len)
+        };
+        Self::from_parts(inner, rbuf, rend, heartbeat_period)
+    }
+
+    fn from_rest_slice(inner: S, rest: &[u8], heartbeat_period: u32) -> Self {
+        let (rbuf, rend) = if rest.is_empty() {
+            (Vec::new(), 0)
+        } else if rest.len() <= READ_BUFFER {
+            let mut buf = take_read_buffer();
+            buf.extend_from_slice(rest);
+            (buf, rest.len())
+        } else {
+            (rest.to_vec(), rest.len())
+        };
+        Self::from_parts(inner, rbuf, rend, heartbeat_period)
+    }
+
+    fn from_parts(inner: S, rbuf: Vec<u8>, rend: usize, heartbeat_period: u32) -> Self {
         let heartbeat = (heartbeat_period > 0).then(|| {
             let period = std::time::Duration::from_secs(u64::from(heartbeat_period));
             let mut interval =
@@ -2061,17 +2531,6 @@ impl<S> ClientWs<S> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             interval
         });
-        let (rbuf, rend) = if rest.is_empty() {
-            (Vec::new(), 0)
-        } else if rest.len() <= READ_BUFFER {
-            let mut buf = take_read_buffer();
-            let len = rest.len();
-            buf[..len].copy_from_slice(&rest);
-            (buf, len)
-        } else {
-            let len = rest.len();
-            (rest, len)
-        };
         Self {
             inner,
             rbuf,
@@ -2087,6 +2546,7 @@ impl<S> ClientWs<S> {
             pong: None,
             ctrl: Vec::new(),
             ctrl_pos: 0,
+            ctrl_flush_pending: false,
             wbuf: Vec::new(),
             wpos: 0,
             write_blocked: false,
@@ -2135,7 +2595,9 @@ impl<S> ClientWs<S> {
         if left > MAX_HEADER {
             return;
         }
-        self.stash[..left].copy_from_slice(&self.rbuf[self.rpos..self.rend]);
+        if left > 0 {
+            self.stash[..left].copy_from_slice(&self.rbuf[self.rpos..self.rend]);
+        }
         self.stash_len = left;
         release_read_buffer(&mut self.rbuf);
         self.rpos = 0;
@@ -2143,16 +2605,22 @@ impl<S> ClientWs<S> {
     }
 
     fn prepare_read_buffer(&mut self) {
-        if self.rbuf.is_empty() {
+        if self.rbuf.capacity() == 0 {
             self.rbuf = take_read_buffer();
             let stashed = self.stash_len;
-            self.rbuf[..stashed].copy_from_slice(&self.stash[..stashed]);
-            self.stash_len = 0;
+            if stashed > 0 {
+                self.rbuf.extend_from_slice(&self.stash[..stashed]);
+                self.stash_len = 0;
+            }
             self.rpos = 0;
             self.rend = stashed;
         } else if self.rpos > 0 {
-            self.rbuf.copy_within(self.rpos..self.rend, 0);
-            self.rend -= self.rpos;
+            let left = self.rend - self.rpos;
+            if left > 0 {
+                self.rbuf.copy_within(self.rpos..self.rend, 0);
+            }
+            self.rbuf.truncate(left);
+            self.rend = left;
             self.rpos = 0;
         }
     }
@@ -2288,8 +2756,8 @@ impl<S> Drop for ClientWs<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
-    /// Drains the current buffered frame and any queued control frames.
-    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    /// Drains only `self.wbuf` and returns it to `WRITE_POOL` once empty.
+    fn poll_drain_wbuf(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.wpos < self.wbuf.len() {
             let n = ready!(write_some(&mut self.inner, cx, &self.wbuf[self.wpos..]))?;
             self.wpos += n;
@@ -2298,16 +2766,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
             release_write_buffer(&mut self.wbuf);
             self.wpos = 0;
         }
-        let mut wrote = false;
+        Poll::Ready(Ok(()))
+    }
+
+    /// Drains the current buffered frame and any queued control frames.
+    fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain_wbuf(cx))?;
         if let Some(pong) = self.pong.take() {
             let mask = next_client_mask()?;
             let mut frame = [0u8; 131];
             let len = write_masked_control(&mut frame, 0xA, &pong, mask);
             let frame = &frame[..len];
             match Pin::new(&mut self.inner).poll_write(cx, frame) {
-                Poll::Ready(Ok(n)) if n == frame.len() => wrote = true,
+                Poll::Ready(Ok(n)) if n >= frame.len() => self.ctrl_flush_pending = true,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
+                    self.ctrl_flush_pending = true;
                     self.ensure_write_buffer(frame.len() - n);
                     self.wbuf.extend_from_slice(&frame[n..]);
                     return self.poll_drain(cx);
@@ -2322,14 +2796,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         while self.ctrl_pos < self.ctrl.len() {
             let n = ready!(write_some(&mut self.inner, cx, &self.ctrl[self.ctrl_pos..]))?;
             self.ctrl_pos += n;
-            wrote = true;
+            self.ctrl_flush_pending = true;
         }
         if !self.ctrl.is_empty() {
             self.ctrl = Vec::new();
             self.ctrl_pos = 0;
         }
-        if wrote {
+        if self.ctrl_flush_pending {
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.ctrl_flush_pending = false;
         }
         Poll::Ready(Ok(()))
     }
@@ -2348,6 +2823,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         if !self.write_blocked {
             ready!(self.poll_drain(cx))?;
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.ctrl_flush_pending = false;
         }
         self.closing = false;
         self.eof = true;
@@ -2426,7 +2902,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
                     }
                     let rem = dst.remaining() as u64;
                     if frame.left >= rem || frame.left >= DIRECT_READ_MIN {
-                        if !self.rbuf.is_empty() {
+                        if self.rbuf.capacity() > 0 {
                             release_read_buffer(&mut self.rbuf);
                             self.rpos = 0;
                             self.rend = 0;
@@ -2498,27 +2974,33 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
                 }
             }
             self.prepare_read_buffer();
-            let mut rb = ReadBuf::new(&mut self.rbuf[self.rend..]);
-            match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
-                Poll::Ready(Ok(())) => {
-                    let got = rb.filled().len();
-                    if got == 0 {
+            debug_assert_eq!(self.rbuf.len(), self.rend);
+            let got = {
+                let mut rb = ReadBuf::uninit(self.rbuf.spare_capacity_mut());
+                match Pin::new(&mut self.inner).poll_read(cx, &mut rb) {
+                    Poll::Ready(Ok(())) => rb.filled().len(),
+                    Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                    Poll::Pending => {
+                        self.park_read_buffer();
                         if delivered {
                             return Poll::Ready(Ok(()));
                         }
-                        return Poll::Ready(Err(reset_error()));
+                        return Poll::Pending;
                     }
-                    self.rend += got;
                 }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => {
-                    self.park_read_buffer();
-                    if delivered {
-                        return Poll::Ready(Ok(()));
-                    }
-                    return Poll::Pending;
+            };
+            if got == 0 {
+                if delivered {
+                    return Poll::Ready(Ok(()));
                 }
+                return Poll::Ready(Err(reset_error()));
             }
+            // SAFETY: `poll_read` returned `Poll::Ready(Ok(()))` and filled `got`
+            // initialized bytes at the start of `self.rbuf.spare_capacity_mut()`.
+            unsafe {
+                self.rbuf.set_len(self.rend + got);
+            }
+            self.rend += got;
         }
     }
 
@@ -2538,10 +3020,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         let mask = next_client_mask()?;
         let mut header = [0u8; 8];
         let header_len = client_data_header(&mut header, size, mask);
+        let frame_len = header_len + size;
 
-        self.ensure_write_buffer(header_len + size);
+        if frame_len <= SMALL_WRITE_STACK {
+            let mut stack = [MaybeUninit::<u8>::uninit(); SMALL_WRITE_STACK];
+            // SAFETY: `frame_len <= SMALL_WRITE_STACK`; `header[..header_len]` and
+            // `unmask_into_uninit` initialize every byte in `stack[..frame_len]`
+            // before constructing `frame`.
+            let frame: &[u8] = unsafe {
+                std::ptr::copy_nonoverlapping(
+                    header.as_ptr(),
+                    stack.as_mut_ptr().cast::<u8>(),
+                    header_len,
+                );
+                unmask_into_uninit(&mut stack[header_len..frame_len], payload, mask, 0);
+                std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), frame_len)
+            };
+            return match Pin::new(&mut self.inner).poll_write(cx, frame) {
+                Poll::Ready(Ok(n)) if n >= frame_len => Poll::Ready(Ok(size)),
+                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => {
+                    self.ensure_write_buffer(frame_len - n);
+                    self.wbuf.extend_from_slice(&frame[n..]);
+                    Poll::Ready(Ok(size))
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
+        self.ensure_write_buffer(frame_len);
         self.wbuf.extend_from_slice(&header[..header_len]);
-        // SAFETY: `ensure_write_buffer(header_len + size)` guarantees at least
+        // SAFETY: `ensure_write_buffer(frame_len)` guarantees at least
         // `size` spare bytes after `header_len`; `unmask_into_uninit` initializes
         // every byte in `spare[..size]` before `set_len`.
         unsafe {
@@ -2551,7 +3061,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
             self.wbuf.set_len(new_len);
         }
 
-        match self.poll_drain(cx) {
+        match self.poll_drain_wbuf(cx) {
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(size)),
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
         }
@@ -2591,11 +3101,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         let mask = next_client_mask()?;
         let mut header = [0u8; 8];
         let header_len = client_data_header(&mut header, size, mask);
+        let frame_len = header_len + size;
 
-        self.ensure_write_buffer(header_len + size);
+        if frame_len <= SMALL_WRITE_STACK {
+            let mut stack = [MaybeUninit::<u8>::uninit(); SMALL_WRITE_STACK];
+            // SAFETY: `frame_len <= SMALL_WRITE_STACK`; `header` plus all `payload_slices`
+            // sum to `frame_len`, initializing every byte in `stack[..frame_len]`.
+            let frame: &[u8] = unsafe {
+                std::ptr::copy_nonoverlapping(
+                    header.as_ptr(),
+                    stack.as_mut_ptr().cast::<u8>(),
+                    header_len,
+                );
+                let payload_dst = &mut stack[header_len..frame_len];
+                let mut offset = 0usize;
+                for slice in &payload_slices[..count] {
+                    let end = offset + slice.len();
+                    unmask_into_uninit(&mut payload_dst[offset..end], slice, mask, offset);
+                    offset = end;
+                }
+                debug_assert_eq!(offset, size);
+                std::slice::from_raw_parts(stack.as_ptr().cast::<u8>(), frame_len)
+            };
+            return match Pin::new(&mut self.inner).poll_write(cx, frame) {
+                Poll::Ready(Ok(n)) if n >= frame_len => Poll::Ready(Ok(size)),
+                Poll::Ready(Ok(0)) => Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
+                Poll::Ready(Ok(n)) => {
+                    self.ensure_write_buffer(frame_len - n);
+                    self.wbuf.extend_from_slice(&frame[n..]);
+                    Poll::Ready(Ok(size))
+                }
+                Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+                Poll::Pending => Poll::Pending,
+            };
+        }
+
+        self.ensure_write_buffer(frame_len);
         self.wbuf.extend_from_slice(&header[..header_len]);
         let mut offset = 0usize;
-        // SAFETY: `ensure_write_buffer(header_len + size)` guarantees at least
+        // SAFETY: `ensure_write_buffer(frame_len)` guarantees at least
         // `size` spare bytes after `header_len`; each slice initializes its
         // disjoint subrange before `set_len`.
         unsafe {
@@ -2610,7 +3154,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         }
         debug_assert_eq!(offset, size);
 
-        match self.poll_drain(cx) {
+        match self.poll_drain_wbuf(cx) {
             Poll::Ready(Ok(())) | Poll::Pending => Poll::Ready(Ok(size)),
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
         }
@@ -2618,7 +3162,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
 
     fn poll_flush_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain(cx))?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -2629,7 +3175,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
             self.queue_control(0x8, &[])?;
             ready!(self.poll_drain(cx))?;
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn note_blocked<T>(&mut self, poll: Poll<T>) -> Poll<T> {
@@ -3132,7 +3680,7 @@ mod server_tests {
     }
 
     /// One client frame on the wire.
-    fn client_frame(fin: bool, opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    pub(super) fn client_frame(fin: bool, opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
         let mut out = vec![(u8::from(fin) << 7) | opcode];
         let len = payload.len();
         if len < 126 {
@@ -3900,6 +4448,150 @@ mod server_tests {
         );
     }
 
+    #[test]
+    fn write_chunks_align_with_tls_bulk_buffer() {
+        assert_eq!(WRITE_CHUNK + 4, crate::tls_stream::TLS_BULK_BUFFER);
+        assert_eq!(CLIENT_WRITE_CHUNK + 8, crate::tls_stream::TLS_BULK_BUFFER);
+        assert_eq!(WRITE_BUFFER, crate::tls_stream::TLS_BULK_BUFFER);
+        assert_eq!(CLIENT_WRITE_CHUNK % 4, 0);
+        assert!(WRITE_CHUNK <= usize::from(u16::MAX));
+    }
+
+    #[test]
+    fn decode_early_data_handles_url_safe_standard_and_mixed_alphabets() {
+        // Bytes whose base64 encoding contains both '+' and '/' in standard, '-' and '_' in URL-safe.
+        let payload = [0xfbu8, 0xff, 0xfe, 0x3e, 0x3f, 0x00, 0xab];
+        let url_no_pad = URL_SAFE_NO_PAD.encode(payload);
+        assert!(url_no_pad.contains('-') && url_no_pad.contains('_'));
+        assert_eq!(
+            decode_early_data(&url_no_pad).as_deref(),
+            Some(&payload[..])
+        );
+        assert_eq!(
+            decode_early_data(&format!("{url_no_pad}==")).as_deref(),
+            Some(&payload[..])
+        );
+
+        let std_padded = BASE64_STANDARD.encode(payload);
+        assert!(std_padded.contains('+') && std_padded.contains('/'));
+        assert_eq!(
+            decode_early_data(&std_padded).as_deref(),
+            Some(&payload[..])
+        );
+        assert_eq!(
+            decode_early_data(std_padded.trim_end_matches('=')).as_deref(),
+            Some(&payload[..])
+        );
+
+        // Mixed alphabet: replace only '+' -> '-', keeping '/'.
+        let mixed = std_padded.replace('+', "-");
+        assert!(mixed.contains('-') && mixed.contains('/'));
+        assert_eq!(decode_early_data(&mixed).as_deref(), Some(&payload[..]));
+
+        assert_eq!(decode_early_data(""), None);
+        assert_eq!(decode_early_data("==="), None);
+        assert_eq!(decode_early_data("not valid base64!!"), None);
+    }
+
+    #[tokio::test]
+    async fn accept_direct_handshake_validates_400_404_forwarding_early_data_and_pipelining() {
+        let settings = Settings {
+            path: "/ws?ed=2048".into(),
+            host: "example.test".into(),
+            ..Default::default()
+        };
+
+        // 1. 404 on wrong path and wrong host.
+        for (target, host) in [("/wrong", "example.test"), ("/ws", "other.test")] {
+            let (s, mut c) = tokio::io::duplex(4096);
+            let req = format!(
+                "GET {target} HTTP/1.1\r\n\
+                 Host: {host}\r\n\
+                 Upgrade: websocket\r\n\
+                 Connection: Upgrade\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Version: 13\r\n\r\n"
+            );
+            c.write_all(req.as_bytes()).await.unwrap();
+            assert!(accept(s, &settings, &[]).await.is_err());
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with(b"HTTP/1.1 404 Not Found\r\n"),
+                "target={target} host={host} resp={:?}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        // 2. 400 on invalid RFC 6455 requests.
+        let bad_requests = [
+            "POST /ws HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.0\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n\r\n",
+            "GET /ws HTTP/1.1\r\nHost: example.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: not-24-bytes\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        ];
+        for req in bad_requests {
+            let (s, mut c) = tokio::io::duplex(4096);
+            c.write_all(req.as_bytes()).await.unwrap();
+            assert!(accept(s, &settings, &[]).await.is_err());
+            let mut resp = Vec::new();
+            c.read_to_end(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with(b"HTTP/1.1 400 Bad Request\r\n"),
+                "req={req:?} resp={:?}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+
+        // 3. Valid handshake with >1024 B request (spilling HandshakeStorage::Heap & StackOrVec),
+        //    large early data (?ed=2048), trusted forwarding headers, Host:port, and pipelined frame.
+        let early: Vec<u8> = (0..1536usize)
+            .map(|i| ((i * 31 + 7) & 0xff) as u8)
+            .collect();
+        let early_b64 = BASE64_STANDARD.encode(&early);
+        let (s, mut c) = tokio::io::duplex(64 * 1024);
+        let mut raw = format!(
+            "GET /ws?ed=2048 HTTP/1.1\r\n\
+             Host: EXAMPLE.TEST:443\r\n\
+             Upgrade: WebSocket\r\n\
+             Connection: keep-alive, Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Protocol: {early_b64}\r\n\
+             X-Forwarded-For: 203.0.113.5, 198.51.100.1\r\n\
+             X-Real-IP: 192.0.2.9\r\n\r\n"
+        )
+        .into_bytes();
+        raw.extend(client_frame(true, 0x2, b"pipelined-body", [9, 8, 7, 6]));
+        raw.extend(client_frame(true, 0x8, b"\x03\xe8", [1, 2, 3, 4]));
+        c.write_all(&raw).await.unwrap();
+
+        let trusted = vec!["X-Real-IP".to_string(), "X-Forwarded-For".to_string()];
+        let (mut ws, ip) = accept(s, &settings, &trusted).await.unwrap();
+        assert_eq!(ip, Some("203.0.113.5".parse().unwrap()));
+
+        let mut resp_buf = vec![0u8; 4096];
+        let mut resp_len = 0usize;
+        while !resp_buf[..resp_len].windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = c.read(&mut resp_buf[resp_len..]).await.unwrap();
+            assert!(n > 0);
+            resp_len += n;
+        }
+        let resp_str = std::str::from_utf8(&resp_buf[..resp_len]).unwrap();
+        assert!(resp_str.starts_with("HTTP/1.1 101 Switching Protocols\r\n"));
+        assert!(resp_str.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n"));
+        assert!(resp_str.contains(&format!("Sec-WebSocket-Protocol: {early_b64}\r\n")));
+
+        let mut got = Vec::new();
+        ws.read_to_end(&mut got).await.unwrap();
+        let mut expected = early;
+        expected.extend_from_slice(b"pipelined-body");
+        assert_eq!(got, expected);
+    }
+
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 }
 
@@ -4115,7 +4807,8 @@ mod client_tests {
             assert_eq!(uas, vec!["CustomUA/2.0"]);
             assert_eq!(customs, vec!["second"]);
 
-            let accept = compute_accept_key(&key);
+            let accept_bytes = compute_accept_key(&key);
+            let accept = std::str::from_utf8(&accept_bytes).unwrap();
             let mut response = format!(
                 "HTTP/1.1 101 Switching Protocols\r\n\
                  Connection: keep-alive, Upgrade\r\n\
@@ -4452,5 +5145,356 @@ mod client_tests {
         b.write_all(&next[1..]).await.unwrap();
         let n = client.read(&mut buf).await.unwrap();
         assert_eq!(&buf[..n], b"tail");
+    }
+
+    #[tokio::test]
+    async fn small_writes_use_stack_fast_path_without_touching_write_pool() {
+        /// Writer that alternates Pending / partial / full writes to exercise all 3 stack branches.
+        struct ControlledWriter {
+            mode: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            out: Vec<u8>,
+        }
+        impl AsyncRead for ControlledWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                _: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        impl AsyncWrite for ControlledWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                match self.mode.load(std::sync::atomic::Ordering::Relaxed) {
+                    0 => Poll::Pending,
+                    n => {
+                        let take = buf.len().min(n);
+                        self.out.extend_from_slice(&buf[..take]);
+                        Poll::Ready(Ok(take))
+                    }
+                }
+            }
+            fn is_write_vectored(&self) -> bool {
+                false
+            }
+            fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. ClientWs stack fast path: Pending returns Pending with held_capacity == 0;
+        //    full small write never populates WRITE_POOL; partial spills remainder into wbuf.
+        WRITE_POOL.with(|pool| pool.borrow_mut().clear());
+        let mode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut client = ClientWs::new(
+            ControlledWriter {
+                mode: mode.clone(),
+                out: Vec::new(),
+            },
+            Vec::new(),
+            0,
+        );
+        let p = futures_util::poll!(std::pin::pin!(client.write(b"hello")));
+        assert!(p.is_pending());
+        assert_eq!(client.held_capacity(), 0);
+        assert_eq!(WRITE_POOL.with(|pool| pool.borrow().len()), 0);
+
+        mode.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(client.write(b"hello").await.unwrap(), 5);
+        assert_eq!(client.held_capacity(), 0);
+        assert_eq!(WRITE_POOL.with(|pool| pool.borrow().len()), 0);
+
+        // Partial small write (accepts 3 of 11 bytes): spills remaining 8 bytes to wbuf, then drains.
+        mode.store(3, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(client.write(b"world").await.unwrap(), 5);
+        assert!(client.held_capacity() > 0);
+        mode.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        client.flush().await.unwrap();
+        assert_eq!(client.held_capacity(), 0);
+
+        // Verify raw client wire output decodes back to "helloworld" on ServerWs.
+        let mut wire = std::mem::take(&mut client.inner.out);
+        let close_mask = [1, 2, 3, 4];
+        let mut close = [0u8; 6];
+        close[0] = 0x88;
+        close[1] = 0x80;
+        close[2..6].copy_from_slice(&close_mask);
+        wire.extend_from_slice(&close);
+        let mut server_reader = ServerWs::new(ScriptIo::new(wire, 1), Bytes::new(), 0);
+        let mut decoded = Vec::new();
+        server_reader.read_to_end(&mut decoded).await.unwrap();
+        assert_eq!(decoded, b"helloworld");
+
+        // 2. Non-vectored ServerWs stack fast path.
+        WRITE_POOL.with(|pool| pool.borrow_mut().clear());
+        let smode = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut server = ServerWs::new(
+            ControlledWriter {
+                mode: smode.clone(),
+                out: Vec::new(),
+            },
+            Bytes::new(),
+            0,
+        );
+        let p = futures_util::poll!(std::pin::pin!(server.write(b"abc")));
+        assert!(p.is_pending());
+        assert_eq!(server.held_capacity(), 0);
+        assert_eq!(WRITE_POOL.with(|pool| pool.borrow().len()), 0);
+
+        smode.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(server.write(b"abc").await.unwrap(), 3);
+        assert_eq!(server.held_capacity(), 0);
+        assert_eq!(WRITE_POOL.with(|pool| pool.borrow().len()), 0);
+    }
+
+    struct BufferedFlushState {
+        input: Vec<u8>,
+        rpos: usize,
+        staged: Vec<u8>,
+        flushed: Vec<u8>,
+        max_write: usize,
+        allow_flush: bool,
+        flush_calls: usize,
+    }
+
+    struct BufferedFlushIo(std::sync::Arc<std::sync::Mutex<BufferedFlushState>>);
+
+    impl BufferedFlushIo {
+        fn new(
+            input: Vec<u8>,
+            max_write: usize,
+            allow_flush: bool,
+        ) -> (Self, std::sync::Arc<std::sync::Mutex<BufferedFlushState>>) {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(BufferedFlushState {
+                input,
+                rpos: 0,
+                staged: Vec::new(),
+                flushed: Vec::new(),
+                max_write,
+                allow_flush,
+                flush_calls: 0,
+            }));
+            (Self(state.clone()), state)
+        }
+    }
+
+    impl AsyncRead for BufferedFlushIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            if state.rpos < state.input.len() {
+                let take = (state.input.len() - state.rpos).min(buf.remaining());
+                let start = state.rpos;
+                buf.put_slice(&state.input[start..start + take]);
+                state.rpos += take;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for BufferedFlushIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            let take = bytes.len().min(state.max_write);
+            state.staged.extend_from_slice(&bytes[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            false
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            state.flush_calls += 1;
+            if !state.allow_flush {
+                return Poll::Pending;
+            }
+            let staged = std::mem::take(&mut state.staged);
+            state.flushed.extend_from_slice(&staged);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_ws_retries_pending_control_flush_and_flushes_partial_pong() {
+        // 1. Pong accepted by poll_write, poll_flush returns Pending, retried on next poll.
+        let ping = super::server_tests::client_frame(true, 0x9, b"ping", [1, 2, 3, 4]);
+        let (io, state) = BufferedFlushIo::new(ping, usize::MAX, false);
+        let mut server = ServerWs::new(io, Bytes::new(), 0);
+        let mut buf = [0u8; 16];
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged, b"\x8A\x04ping");
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(server.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed, b"\x8A\x04ping");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!server.ctrl_flush_pending);
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        assert_eq!(state.lock().unwrap().flush_calls, 2);
+
+        // 2. Partial Pong write spills into `spill`, recurses, and still flushes.
+        let ping2 = super::server_tests::client_frame(true, 0x9, b"hello", [5, 6, 7, 8]);
+        let (io, state) = BufferedFlushIo::new(ping2, 2, false);
+        let mut server = ServerWs::new(io, Bytes::new(), 0);
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged, b"\x8A\x05hello");
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(server.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed, b"\x8A\x05hello");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!server.ctrl_flush_pending);
+
+        // 3. Heartbeat Ping (`ctrl`) accepted by poll_write, poll_flush returns Pending, retried.
+        let (io, state) = BufferedFlushIo::new(Vec::new(), usize::MAX, false);
+        let mut server = ServerWs::new(io, Bytes::new(), 5);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged, b"\x89\x00");
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(server.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed, b"\x89\x00");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!server.ctrl_flush_pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_ws_retries_pending_control_flush_and_flushes_partial_pong() {
+        // 1. Masked Pong accepted by poll_write, poll_flush returns Pending, retried on next poll.
+        let ping = server_frame(true, 0x9, b"ping");
+        let (io, state) = BufferedFlushIo::new(ping, usize::MAX, false);
+        let mut client = ClientWs::new(io, Vec::new(), 0);
+        let mut buf = [0u8; 16];
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged.len(), 10);
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(client.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed.len(), 10);
+            assert_eq!(st.flushed[0], 0x8A);
+            assert_eq!(st.flushed[1], 0x80 | 4);
+            let mut payload = st.flushed[6..10].to_vec();
+            unmask(&mut payload, st.flushed[2..6].try_into().unwrap(), 0);
+            assert_eq!(payload, b"ping");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!client.ctrl_flush_pending);
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        assert_eq!(state.lock().unwrap().flush_calls, 2);
+
+        // 2. Partial Pong write spills into `wbuf`, recurses, and still flushes.
+        let ping2 = server_frame(true, 0x9, b"hello");
+        let (io, state) = BufferedFlushIo::new(ping2, 3, false);
+        let mut client = ClientWs::new(io, Vec::new(), 0);
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged.len(), 11);
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(client.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed.len(), 11);
+            assert_eq!(st.flushed[0], 0x8A);
+            assert_eq!(st.flushed[1], 0x80 | 5);
+            let mut payload = st.flushed[6..11].to_vec();
+            unmask(&mut payload, st.flushed[2..6].try_into().unwrap(), 0);
+            assert_eq!(payload, b"hello");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!client.ctrl_flush_pending);
+
+        // 3. Heartbeat Ping (`ctrl`) accepted by poll_write, poll_flush returns Pending, retried.
+        let (io, state) = BufferedFlushIo::new(Vec::new(), usize::MAX, false);
+        let mut client = ClientWs::new(io, Vec::new(), 5);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged.len(), 6);
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(client.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed.len(), 6);
+            assert_eq!(st.flushed[0], 0x89);
+            assert_eq!(st.flushed[1], 0x80);
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!client.ctrl_flush_pending);
     }
 }

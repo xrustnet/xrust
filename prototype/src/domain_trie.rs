@@ -8,8 +8,8 @@
 //!   label byte arena (`Box<[u8]>`), and (for non-ZST `T`) a flat `values` table
 //!   indexed by a sampled popcount rank every 32 nodes.
 //!
-//! For `DomainTrie<()>`, `values` and `value_base` are empty — only 2 heap
-//! allocations regardless of how many hundreds of thousands of domains are loaded.
+//! For `DomainTrie<()>`, `value_base` is empty and `values` is zero-byte-allocated —
+//! only 2 heap allocations regardless of how many hundreds of thousands of domains are loaded.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -349,8 +349,12 @@ impl<T> Builder<T> {
         let mut label_offset: Vec<u32> = vec![0u32; num_labels];
         let mut label_prefix: Vec<u32> = vec![0u32; num_labels];
         let mut labels: Vec<u8> = Vec::with_capacity(total_label_bytes);
+        let mut has_nul_label = false;
         for id in sorted_ids {
             let bytes = self.labels.get_bytes(id);
+            if bytes.contains(&0) {
+                has_nul_label = true;
+            }
             label_offset[id as usize] = labels.len() as u32;
             label_prefix[id as usize] = label_prefix_key(bytes);
             labels.extend_from_slice(bytes);
@@ -392,13 +396,13 @@ impl<T> Builder<T> {
             let node = &mut self.nodes[old as usize];
             let mut mask = 0u8;
             if let Some(v) = node.exact.take() {
-                if !is_zst {
+                if !is_zst || values.is_empty() {
                     values.push(v);
                 }
                 mask |= MASK_EXACT;
             }
             if let Some(v) = node.dot.take() {
-                if !is_zst {
+                if !is_zst || values.is_empty() {
                     values.push(v);
                 }
                 mask |= MASK_DOT;
@@ -454,6 +458,7 @@ impl<T> Builder<T> {
             value_base: value_base.into_boxed_slice(),
             labels: labels.into_boxed_slice(),
             overflow,
+            has_nul_label,
         }
     }
 }
@@ -489,13 +494,17 @@ struct Sealed<T> {
     value_base: Box<[u32]>,
     labels: Box<[u8]>,
     overflow: HashMap<(u32, u8), Box<[T]>, FastBuild>,
+    /// `true` iff any stored label contains a `0x00` byte. When `false`,
+    /// `label_prefix_key` uniquely encodes every 1–3 byte NUL-free label.
+    has_nul_label: bool,
 }
 
 impl<T> Sealed<T> {
     #[inline]
-    fn cmp_label(&self, offset: u32, query: &[u8]) -> Ordering {
-        let stored = &self.labels[offset as usize..];
-        for (i, &q) in query.iter().enumerate() {
+    fn cmp_label_from(&self, offset: u32, query: &[u8], start: usize) -> Ordering {
+        let stored = &self.labels[offset as usize + start..];
+        let tail = &query[start..];
+        for (i, &q) in tail.iter().enumerate() {
             let s = stored[i];
             if s == b'.' {
                 return Ordering::Less;
@@ -505,7 +514,7 @@ impl<T> Sealed<T> {
                 non_eq => return non_eq,
             }
         }
-        if stored[query.len()] == b'.' {
+        if stored[tail.len()] == b'.' {
             Ordering::Equal
         } else {
             Ordering::Greater
@@ -538,6 +547,10 @@ impl<T> Sealed<T> {
             }
         }
         let query_pk = label_prefix_key(label);
+        let short_exact = !self.has_nul_label && label.len() <= 3 && !label.contains(&0);
+        // When the 4th byte of `query_pk` is non-zero, any stored label with
+        // `pk == query_pk` necessarily has length >= 4 and identical bytes `0..4`.
+        let cmp_start = if (query_pk & 0xFF) != 0 { 4 } else { 0 };
         let keys = &self.prefix_keys[lo..hi];
         if keys.len() <= LINEAR_SCAN_THRESHOLD {
             for (i, &pk) in keys.iter().enumerate() {
@@ -548,7 +561,10 @@ impl<T> Sealed<T> {
                     return None;
                 }
                 let idx = lo + i;
-                match self.cmp_label(self.nodes[idx].label, label) {
+                if short_exact {
+                    return Some(idx);
+                }
+                match self.cmp_label_from(self.nodes[idx].label, label, cmp_start) {
                     Ordering::Equal => return Some(idx),
                     Ordering::Greater => return None,
                     Ordering::Less => {}
@@ -563,8 +579,10 @@ impl<T> Sealed<T> {
             let pk = keys[mid];
             let ord = if pk != query_pk {
                 pk.cmp(&query_pk)
+            } else if short_exact {
+                return Some(lo + mid);
             } else {
-                self.cmp_label(self.nodes[lo + mid].label, label)
+                self.cmp_label_from(self.nodes[lo + mid].label, label, cmp_start)
             };
             match ord {
                 Ordering::Less => left = mid + 1,
@@ -588,14 +606,25 @@ impl<T> Sealed<T> {
     #[inline]
     fn exact(&self, node: usize) -> Option<&T> {
         let mask = self.nodes[node].mask();
-        (mask & MASK_EXACT != 0).then(|| &self.values[self.value_index(node)])
+        (mask & MASK_EXACT != 0).then(|| {
+            if std::mem::size_of::<T>() == 0 {
+                &self.values[0]
+            } else {
+                &self.values[self.value_index(node)]
+            }
+        })
     }
 
     #[inline]
     fn dot(&self, node: usize) -> Option<&T> {
         let mask = self.nodes[node].mask();
-        (mask & MASK_DOT != 0)
-            .then(|| &self.values[self.value_index(node) + usize::from(mask & MASK_EXACT)])
+        (mask & MASK_DOT != 0).then(|| {
+            if std::mem::size_of::<T>() == 0 {
+                &self.values[0]
+            } else {
+                &self.values[self.value_index(node) + usize::from(mask & MASK_EXACT)]
+            }
+        })
     }
 
     #[cfg(test)]
@@ -836,8 +865,23 @@ impl<T> DomainTrie<T> {
     /// Returns the **minimum** value among all exact/suffix patterns matching
     /// `lower_domain`. Used by policy-wide `DomainIndex` for first-match-wins
     /// routing dispatch. Single backward pass, zero allocations.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn search_min_normalized(&self, lower_domain: &str) -> Option<T>
+    where
+        T: Copy + Ord,
+    {
+        self.search_min_normalized_stop_at(lower_domain, None)
+    }
+
+    /// Like [`Self::search_min_normalized`], but returns immediately as soon as
+    /// a match `v <= stop` is found (e.g., `stop_at = Some(domain_min_rule)`).
+    #[inline]
+    pub(crate) fn search_min_normalized_stop_at(
+        &self,
+        lower_domain: &str,
+        stop_at: Option<T>,
+    ) -> Option<T>
     where
         T: Copy + Ord,
     {
@@ -867,10 +911,16 @@ impl<T> DomainTrie<T> {
                     let slot = &b.nodes[node as usize];
                     let cand = if is_last { slot.exact } else { slot.dot };
                     if let Some(v) = cand {
-                        best = Some(match best {
+                        let new_best = match best {
                             Some(cur) => cur.min(v),
                             None => v,
-                        });
+                        };
+                        if let Some(stop) = stop_at
+                            && new_best <= stop
+                        {
+                            return Some(new_best);
+                        }
+                        best = Some(new_best);
                     }
                     if is_last {
                         break;
@@ -900,10 +950,16 @@ impl<T> DomainTrie<T> {
                         s.dot(node).copied()
                     };
                     if let Some(v) = cand {
-                        best = Some(match best {
+                        let new_best = match best {
                             Some(cur) => cur.min(v),
                             None => v,
-                        });
+                        };
+                        if let Some(stop) = stop_at
+                            && new_best <= stop
+                        {
+                            return Some(new_best);
+                        }
+                        best = Some(new_best);
                     }
                     if is_last {
                         break;
@@ -916,11 +972,27 @@ impl<T> DomainTrie<T> {
 
     /// Like [`Self::search_min_normalized`], but skips inactive (removed) values
     /// and checks the slot overflow table when the primary value is inactive.
+    #[cfg(test)]
     #[inline]
     pub(crate) fn search_min_filtered(
         &self,
         lower_domain: &str,
-        mut is_active: impl FnMut(T) -> bool,
+        is_active: impl FnMut(T) -> bool,
+    ) -> Option<T>
+    where
+        T: Copy + Ord,
+    {
+        self.search_min_filtered_stop_at(lower_domain, None, is_active)
+    }
+
+    /// Like [`Self::search_min_filtered`], but returns immediately as soon as
+    /// an active match `v <= stop` is found.
+    #[inline]
+    pub(crate) fn search_min_filtered_stop_at<F: FnMut(T) -> bool>(
+        &self,
+        lower_domain: &str,
+        stop_at: Option<T>,
+        mut pred: F,
     ) -> Option<T>
     where
         T: Copy + Ord,
@@ -955,18 +1027,26 @@ impl<T> DomainTrie<T> {
                         (slot.dot, MASK_DOT)
                     };
                     if let Some(v) = cand {
-                        let chosen = if is_active(v) {
+                        let chosen = if pred(v) {
                             Some(v)
-                        } else {
+                        } else if !b.overflow.is_empty() {
                             b.overflow
                                 .get(&(node, slot_mask))
-                                .and_then(|vals| vals.iter().copied().find(|&ov| is_active(ov)))
+                                .and_then(|vals| vals.iter().copied().find(|&ov| pred(ov)))
+                        } else {
+                            None
                         };
                         if let Some(v) = chosen {
-                            best = Some(match best {
+                            let new_best = match best {
                                 Some(cur) => cur.min(v),
                                 None => v,
-                            });
+                            };
+                            if let Some(stop) = stop_at
+                                && new_best <= stop
+                            {
+                                return Some(new_best);
+                            }
+                            best = Some(new_best);
                         }
                     }
                     if is_last {
@@ -997,18 +1077,26 @@ impl<T> DomainTrie<T> {
                         (s.dot(node).copied(), MASK_DOT)
                     };
                     if let Some(v) = cand {
-                        let chosen = if is_active(v) {
+                        let chosen = if pred(v) {
                             Some(v)
-                        } else {
+                        } else if !s.overflow.is_empty() {
                             s.overflow
                                 .get(&(node as u32, slot_mask))
-                                .and_then(|vals| vals.iter().copied().find(|&ov| is_active(ov)))
+                                .and_then(|vals| vals.iter().copied().find(|&ov| pred(ov)))
+                        } else {
+                            None
                         };
                         if let Some(v) = chosen {
-                            best = Some(match best {
+                            let new_best = match best {
                                 Some(cur) => cur.min(v),
                                 None => v,
-                            });
+                            };
+                            if let Some(stop) = stop_at
+                                && new_best <= stop
+                            {
+                                return Some(new_best);
+                            }
+                            best = Some(new_best);
                         }
                     }
                     if is_last {
@@ -1016,6 +1104,95 @@ impl<T> DomainTrie<T> {
                     }
                 }
                 best
+            }
+        }
+    }
+
+    /// Invokes `f(val)` for every matching exact or suffix rule value (including
+    /// duplicate-slot overflow entries inserted via `insert_*_multi`).
+    #[inline]
+    pub(crate) fn for_each_match_normalized<F: FnMut(T)>(&self, lower_domain: &str, mut f: F)
+    where
+        T: Copy,
+    {
+        if lower_domain.is_empty() {
+            return;
+        }
+        match &self.state {
+            TrieState::Empty => {}
+            TrieState::Building(b) => {
+                let mut node = 0u32;
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let label_str = std::str::from_utf8(label).unwrap();
+                    let Some(child) = b.child(node, label_str) else {
+                        break;
+                    };
+                    node = child;
+                    let slot = &b.nodes[node as usize];
+                    let (cand, slot_mask) = if is_last {
+                        (slot.exact, MASK_EXACT)
+                    } else {
+                        (slot.dot, MASK_DOT)
+                    };
+                    if let Some(v) = cand {
+                        f(v);
+                        if !b.overflow.is_empty()
+                            && let Some(vals) = b.overflow.get(&(node, slot_mask))
+                        {
+                            for &ov in vals {
+                                f(ov);
+                            }
+                        }
+                    }
+                    if is_last {
+                        break;
+                    }
+                }
+            }
+            TrieState::Sealed(s) => {
+                let mut node = 0usize;
+                let mut remaining = lower_domain.as_bytes();
+                loop {
+                    let (label, is_last) = match remaining.iter().rposition(|&c| c == b'.') {
+                        Some(dot) => {
+                            let label = &remaining[dot + 1..];
+                            remaining = &remaining[..dot];
+                            (label, false)
+                        }
+                        None => (remaining, true),
+                    };
+                    let Some(child) = s.find_child(node, label) else {
+                        break;
+                    };
+                    node = child;
+                    let (cand, slot_mask) = if is_last {
+                        (s.exact(node).copied(), MASK_EXACT)
+                    } else {
+                        (s.dot(node).copied(), MASK_DOT)
+                    };
+                    if let Some(v) = cand {
+                        f(v);
+                        if !s.overflow.is_empty()
+                            && let Some(vals) = s.overflow.get(&(node as u32, slot_mask))
+                        {
+                            for &ov in vals {
+                                f(ov);
+                            }
+                        }
+                    }
+                    if is_last {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1261,5 +1438,133 @@ mod tests {
                 "unexpected match for {miss:?}"
             );
         }
+    }
+
+    #[test]
+    fn stop_at_and_nul_label_safety_and_for_each_match() {
+        // Test both unsealed (Building) and sealed states for stop_at & for_each_match_normalized.
+        let build_trie = || {
+            let mut trie = DomainTrie::<u32>::new();
+            trie.insert_suffix_multi("example.com", 2);
+            trie.insert_suffix_multi("example.com", 5);
+            trie.insert_exact_multi("example.com", 6);
+            trie.insert_exact_multi("sub.example.com", 7);
+            trie.insert_exact_multi("sub.example.com", 9);
+            trie.insert_suffix_multi("sub.example.com", 10);
+            trie
+        };
+
+        for sealed in [false, true] {
+            let mut trie = build_trie();
+            if sealed {
+                trie.seal();
+            }
+
+            assert_eq!(
+                trie.search_min_normalized_stop_at("sub.example.com", Some(2)),
+                Some(2)
+            );
+            assert_eq!(
+                trie.search_min_normalized_stop_at("sub.example.com", Some(1)),
+                Some(2)
+            );
+            assert_eq!(
+                trie.search_min_filtered_stop_at("sub.example.com", Some(5), |v| v != 2),
+                Some(5)
+            );
+            assert_eq!(
+                trie.search_min_filtered_stop_at("sub.example.com", Some(7), |v| v >= 7),
+                Some(7)
+            );
+
+            // Apex matches suffix (exact slot) + exact-only rules, each once.
+            let mut apex = Vec::new();
+            trie.for_each_match_normalized("example.com", |v| apex.push(v));
+            apex.sort_unstable();
+            assert_eq!(apex, vec![2, 5, 6]);
+
+            // Subdomain matches ancestor suffix rules (dot slot, NOT exact-only 6) + own exact/suffix.
+            let mut sub = Vec::new();
+            trie.for_each_match_normalized("sub.example.com", |v| sub.push(v));
+            sub.sort_unstable();
+            assert_eq!(sub, vec![2, 5, 7, 9, 10]);
+
+            // Deeper subdomain matches ancestor suffix rules only (2, 5, 10).
+            let mut deep = Vec::new();
+            trie.for_each_match_normalized("a.sub.example.com", |v| deep.push(v));
+            deep.sort_unstable();
+            assert_eq!(deep, vec![2, 5, 10]);
+
+            let mut miss = Vec::new();
+            trie.for_each_match_normalized("other.org", |v| miss.push(v));
+            assert!(miss.is_empty());
+        }
+
+        // Verify NUL bytes in queries or stored labels never cause false positives or OOB reads.
+        let mut clean = DomainTrie::<u32>::new();
+        clean.insert_exact("ab.com", 1);
+        clean.insert_exact("abcd.com", 2);
+        clean.seal();
+        if let TrieState::Sealed(ref s) = clean.state {
+            assert!(!s.has_nul_label);
+        }
+        assert_eq!(clean.search_min_normalized("ab.com"), Some(1));
+        assert_eq!(clean.search_min_normalized("ab\0.com"), None);
+        assert_eq!(clean.search_min_normalized("ab\0\0.com"), None);
+        assert_eq!(clean.search_min_normalized("abcd.com"), Some(2));
+        assert_eq!(clean.search_min_normalized("abcde.com"), None);
+
+        let mut with_nul = DomainTrie::<u32>::new();
+        with_nul.insert_exact("ab.com", 1);
+        with_nul.insert_exact("ab\0.com", 2);
+        with_nul.seal();
+        if let TrieState::Sealed(ref s) = with_nul.state {
+            assert!(s.has_nul_label);
+        }
+        assert_eq!(with_nul.search_min_normalized("ab.com"), Some(1));
+        assert_eq!(with_nul.search_min_normalized("ab\0.com"), Some(2));
+        assert_eq!(with_nul.search_min_normalized("ab\0\0.com"), None);
+    }
+
+    #[test]
+    fn sealed_zst_trie_supports_value_returning_queries_without_panicking() {
+        let mut trie = DomainTrie::<()>::new();
+        trie.insert_exact("api.example.com", ());
+        trie.insert_suffix("google.com", ());
+        trie.seal();
+
+        assert_eq!(
+            trie.search_min_normalized_stop_at("api.example.com", None),
+            Some(())
+        );
+        assert_eq!(
+            trie.search_min_normalized_stop_at("www.google.com", Some(())),
+            Some(())
+        );
+        assert_eq!(
+            trie.search_min_normalized_stop_at("miss.example.org", None),
+            None
+        );
+
+        assert_eq!(
+            trie.search_min_filtered_stop_at("api.example.com", None, |()| true),
+            Some(())
+        );
+        assert_eq!(
+            trie.search_min_filtered_stop_at("www.google.com", None, |()| false),
+            None
+        );
+
+        let mut exact_hits = 0usize;
+        trie.for_each_match_normalized("api.example.com", |()| exact_hits += 1);
+        assert_eq!(exact_hits, 1);
+
+        let mut suffix_hits = 0usize;
+        trie.for_each_match_normalized("a.b.google.com", |()| suffix_hits += 1);
+        assert_eq!(suffix_hits, 1);
+
+        let mut miss_hits = 0usize;
+        trie.for_each_match_normalized("other.net", |()| miss_hits += 1);
+        assert_eq!(miss_hits, 0);
     }
 }
