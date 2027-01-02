@@ -102,10 +102,15 @@ impl Method {
     /// Pre-initialized AWS-LC `EVP_AEAD_CTX` for a stream or UDP session.
     pub(crate) fn session_evp(self, key: &[u8], salt: &[u8]) -> Result<EvpAead> {
         let (subkey, len) = self.derive("shadowsocks 2022 session subkey", key, salt);
+        self.evp_from_subkey(&subkey[..len])
+    }
+
+    /// Constructs a pre-initialized `EvpAead` from an already-derived session subkey.
+    pub(crate) fn evp_from_subkey(self, subkey: &[u8]) -> Result<EvpAead> {
         match self {
-            Self::Aes128 => EvpAead::aes_128_gcm(&subkey[..len]),
-            Self::Aes256 => EvpAead::aes_256_gcm(&subkey[..len]),
-            Self::ChaCha20Poly1305 => EvpAead::chacha20_poly1305(&subkey[..len]),
+            Self::Aes128 => EvpAead::aes_128_gcm(subkey),
+            Self::Aes256 => EvpAead::aes_256_gcm(subkey),
+            Self::ChaCha20Poly1305 => EvpAead::chacha20_poly1305(subkey),
         }
     }
 
@@ -371,6 +376,18 @@ impl EvpAead {
     ) -> Result<&'a mut [u8]> {
         evp_open_into_ctx(&self.ctx, nonce, ciphertext_and_tag, out)
     }
+
+    /// Decrypts and authenticates `ciphertext_and_tag` directly into
+    /// uninitialized output memory `out`, returning the plaintext length written.
+    #[inline]
+    pub(crate) fn open_into_uninit(
+        &self,
+        nonce: &[u8],
+        ciphertext_and_tag: &[u8],
+        out: &mut [std::mem::MaybeUninit<u8>],
+    ) -> Result<usize> {
+        evp_open_into_uninit_ctx(&self.ctx, nonce, ciphertext_and_tag, out)
+    }
 }
 
 struct StackCtxGuard(*mut aws_lc_sys::EVP_AEAD_CTX);
@@ -456,31 +473,30 @@ fn evp_open_in_place_ctx<'a>(
 }
 
 #[inline]
-fn evp_open_into_ctx<'a>(
+fn evp_open_into_uninit_ctx(
     ctx: &aws_lc_sys::EVP_AEAD_CTX,
     nonce: &[u8],
     ciphertext_and_tag: &[u8],
-    out: &'a mut Vec<u8>,
-) -> Result<&'a mut [u8]> {
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<usize> {
     ensure!(
         ciphertext_and_tag.len() >= TAG,
         "invalid Shadowsocks AEAD data"
     );
     let pt_len = ciphertext_and_tag.len() - TAG;
+    ensure!(
+        out.len() >= pt_len,
+        "output buffer too small for Shadowsocks AEAD plaintext"
+    );
     let (ct, tag) = ciphertext_and_tag.split_at(pt_len);
-    out.clear();
-    out.reserve(pt_len);
     let (in_ptr, out_ptr) = if pt_len == 0 {
         (std::ptr::null(), std::ptr::null_mut())
     } else {
-        (
-            ct.as_ptr(),
-            out.spare_capacity_mut().as_mut_ptr().cast::<u8>(),
-        )
+        (ct.as_ptr(), out.as_mut_ptr().cast::<u8>())
     };
-    // SAFETY: `ctx` is initialized; `out_ptr` has capacity >= `pt_len` and is
-    // disjoint from `ct` and `tag`. On success (`ok == 1`), all `pt_len` bytes
-    // are initialized.
+    // SAFETY: `ctx` is initialized; `out.len() >= pt_len` and `out` is disjoint
+    // from `ct` and `tag`. On success (`ok == 1`), the first `pt_len` bytes of
+    // `out` are initialized.
     let ok = unsafe {
         aws_lc_sys::EVP_AEAD_CTX_open_gather(
             ctx,
@@ -496,11 +512,63 @@ fn evp_open_into_ctx<'a>(
         )
     };
     ensure!(ok == 1, "invalid Shadowsocks AEAD data");
-    // SAFETY: All `pt_len` bytes were initialized by `EVP_AEAD_CTX_open_gather`.
+    Ok(pt_len)
+}
+
+#[inline]
+fn evp_open_into_ctx<'a>(
+    ctx: &aws_lc_sys::EVP_AEAD_CTX,
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &'a mut Vec<u8>,
+) -> Result<&'a mut [u8]> {
+    ensure!(
+        ciphertext_and_tag.len() >= TAG,
+        "invalid Shadowsocks AEAD data"
+    );
+    let pt_len = ciphertext_and_tag.len() - TAG;
+    out.clear();
+    out.reserve(pt_len);
+    let written = evp_open_into_uninit_ctx(
+        ctx,
+        nonce,
+        ciphertext_and_tag,
+        &mut out.spare_capacity_mut()[..pt_len],
+    )?;
+    // SAFETY: All `written` bytes were initialized by `EVP_AEAD_CTX_open_gather`.
     unsafe {
-        out.set_len(pt_len);
+        out.set_len(written);
     }
     Ok(out.as_mut_slice())
+}
+
+/// Stack-allocated one-shot AEAD open directly into uninitialized output
+/// memory `out` (zero heap allocation), returning the plaintext length written.
+#[inline]
+pub(crate) fn evp_open_into_uninit_oneshot(
+    aead_fn: unsafe extern "C" fn() -> *const aws_lc_sys::EVP_AEAD,
+    key: &[u8],
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    out: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<usize> {
+    let mut ctx = std::mem::MaybeUninit::<aws_lc_sys::EVP_AEAD_CTX>::zeroed();
+    // SAFETY: `ctx` stays pinned on the stack for the entire call and is cleaned
+    // up unconditionally by `_guard`.
+    unsafe {
+        aws_lc_sys::EVP_AEAD_CTX_zero(ctx.as_mut_ptr());
+        let _guard = StackCtxGuard(ctx.as_mut_ptr());
+        let ok = aws_lc_sys::EVP_AEAD_CTX_init(
+            ctx.as_mut_ptr(),
+            aead_fn(),
+            key.as_ptr(),
+            key.len(),
+            TAG,
+            std::ptr::null_mut(),
+        );
+        ensure!(ok == 1, "AEAD context initialization failed");
+        evp_open_into_uninit_ctx(&*ctx.as_ptr(), nonce, ciphertext_and_tag, out)
+    }
 }
 
 /// Stack-allocated one-shot AEAD open directly into `out` (zero heap allocation).
@@ -737,8 +805,14 @@ pub(crate) fn parse_request_fixed_evp(key: &EvpAead, fixed: &mut [u8]) -> Result
     Ok(length)
 }
 
-/// Opens and parses a request's variable header (nonce 1) in place using `EvpAead`.
-pub(crate) fn parse_request_body_evp(key: &EvpAead, body: &mut [u8]) -> Result<(Target, Vec<u8>)> {
+/// Opens and parses a request's variable header (nonce 1) in place using
+/// `EvpAead`, returning the target and the byte range of the initial payload
+/// inside `body` without copying it into a separate `Vec`.
+pub(crate) fn parse_request_body_evp_range(
+    key: &EvpAead,
+    body: &mut [u8],
+) -> Result<(Target, std::ops::Range<usize>)> {
+    let base = body.as_ptr() as usize;
     let plain = key.open_in_place(&nonce_bytes(1), body)?;
     let (target, rest) = parse_socks_target(plain)?;
     ensure!(rest.len() >= 2, "short Shadowsocks 2022 request");
@@ -749,7 +823,13 @@ pub(crate) fn parse_request_body_evp(key: &EvpAead, body: &mut [u8]) -> Result<(
         padding != 0 || !payload.is_empty(),
         "Shadowsocks 2022 request with neither padding nor payload"
     );
-    Ok((target, payload.to_vec()))
+    let start = if payload.is_empty() {
+        0
+    } else {
+        payload.as_ptr() as usize - base
+    };
+    let end = start + payload.len();
+    Ok((target, start..end))
 }
 
 /// Opens and validates a request's fixed header (nonce 0), returning the variable body length.
@@ -998,26 +1078,29 @@ impl Keys {
     }
 
     /// Writes the salt, identity headers and header chunks that open a connection
-    /// directly into `wire`, carrying `payload`, returning `(salt, EvpAead)` so
-    /// subsequent chunks scatter-seal directly into `wire` without a pre-seal copy.
+    /// directly into `wire`, carrying `payload`, returning `(salt, salt_len, EvpAead)`
+    /// so subsequent chunks scatter-seal directly into `wire` without a pre-seal copy.
     pub(crate) fn request_into_evp(
         &self,
         target: &Target,
         payload: &[u8],
         wire: &mut Vec<u8>,
-    ) -> Result<(Vec<u8>, EvpAead)> {
+    ) -> Result<([u8; 32], usize, EvpAead)> {
         let method = self.method;
         let salt_len = method.key_length();
         let mut salt = [0u8; 32];
         random(&mut salt[..salt_len])?;
-        let mut target_buf = Vec::with_capacity(32);
-        put_socks_target(&mut target_buf, target)?;
+        let target_len = match &target.host {
+            crate::routing::Host::Ip(std::net::IpAddr::V4(_)) => 1 + 4 + 2,
+            crate::routing::Host::Ip(std::net::IpAddr::V6(_)) => 1 + 16 + 2,
+            crate::routing::Host::Name(name) => 1 + 1 + usize::from(u8::try_from(name.len())?) + 2,
+        };
         let padding = if payload.len() < MAX_PADDING {
             padding_length(MAX_PADDING)
         } else {
             0
         };
-        let body_len = target_buf.len() + 2 + padding + payload.len();
+        let body_len = target_len + 2 + padding + payload.len();
         let body_len_u16 = u16::try_from(body_len)?;
         wire.clear();
         wire.reserve(
@@ -1046,13 +1129,14 @@ impl Keys {
         fixed[9..11].copy_from_slice(&body_len_u16.to_be_bytes());
         key.append_sealed(&nonce_bytes(0), &fixed, wire)?;
         let body_start = wire.len();
-        wire.extend_from_slice(&target_buf);
+        put_socks_target(wire, target)?;
+        debug_assert_eq!(wire.len() - body_start, target_len);
         wire.extend_from_slice(&(padding as u16).to_be_bytes());
         wire.resize(wire.len() + padding, 0);
         wire.extend_from_slice(payload);
         let tag = key.seal_in_place_separate_tag(&nonce_bytes(1), &mut wire[body_start..])?;
         wire.extend_from_slice(&tag);
-        Ok((salt[..salt_len].to_vec(), key))
+        Ok((salt, salt_len, key))
     }
 
     /// Writes the salt, identity headers and header chunks that open a connection
@@ -1666,6 +1750,31 @@ pub(crate) fn packet_payload_with_evp_into<'a>(
     parse_aes_client_body(plain, now_secs)
 }
 
+/// Opens an uncached AES client UDP packet using a stack-allocated one-shot AEAD
+/// context (zero heap allocation), returning `(target, payload, subkey, key_len)`
+/// so callers only heap-allocate a cached `EvpAead` after authentication and
+/// replay checks succeed.
+pub(crate) fn packet_payload_oneshot_into<'a>(
+    method: Method,
+    user: &[u8],
+    header: &[u8; BLOCK],
+    body: &[u8],
+    now_secs: u64,
+    out: &'a mut Vec<u8>,
+) -> Result<(Target, &'a [u8], [u8; 32], usize)> {
+    let aead_fn = match method {
+        Method::Aes128 => aws_lc_sys::EVP_aead_aes_128_gcm,
+        Method::Aes256 => aws_lc_sys::EVP_aead_aes_256_gcm,
+        Method::ChaCha20Poly1305 => {
+            bail!("2022-blake3-chacha20-poly1305 does not use AES UDP subkeys")
+        }
+    };
+    let (subkey, len) = method.derive("shadowsocks 2022 session subkey", user, &header[..8]);
+    let plain = evp_open_into_oneshot(aead_fn, &subkey[..len], &header[4..], body, out)?;
+    let (target, payload) = parse_aes_client_body(plain, now_secs)?;
+    Ok((target, payload, subkey, len))
+}
+
 /// The target and payload slice of a client packet, using a pre-derived session AEAD key.
 pub fn packet_payload_with_key<'a>(
     key: &aead::LessSafeKey,
@@ -2270,6 +2379,70 @@ mod tests {
             }
             for h in handles {
                 h.join().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn evp_open_into_uninit_and_oneshot_packet_payload_roundtrip() {
+        for (name, len) in [
+            ("2022-blake3-aes-128-gcm", 16),
+            ("2022-blake3-aes-256-gcm", 32),
+        ] {
+            let method = Method::parse(name).unwrap();
+            let psk = vec![0x91u8; len];
+            let psk_b64 = base64::engine::general_purpose::STANDARD.encode(&psk);
+            let keys = Keys::parse(method, &psk_b64).unwrap();
+            let target = Target::socket("1.1.1.1:53".parse().unwrap());
+            let pkt = keys.seal_datagram(123, 0, &target, b"oneshot-udp").unwrap();
+            let (hdr, id) = packet_identity(method, &psk, &pkt, false).unwrap();
+            assert!(id.is_none());
+
+            // 1. One-shot UDP open + evp_from_subkey reuse.
+            let mut scratch = Vec::new();
+            let (got_target, got_payload, subkey, subkey_len) =
+                packet_payload_oneshot_into(method, &psk, &hdr, &pkt[BLOCK..], now(), &mut scratch)
+                    .unwrap();
+            assert_eq!(got_target, target);
+            assert_eq!(got_payload, b"oneshot-udp");
+            let cached = method.evp_from_subkey(&subkey[..subkey_len]).unwrap();
+            let (got_target2, got_payload2) =
+                packet_payload_with_evp_into(&cached, &hdr, &pkt[BLOCK..], now(), &mut scratch)
+                    .unwrap();
+            assert_eq!(got_target2, target);
+            assert_eq!(got_payload2, b"oneshot-udp");
+
+            // 2. Tampered UDP packet fails cleanly without panicking.
+            let mut tampered = pkt.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert!(
+                packet_payload_oneshot_into(
+                    method,
+                    &psk,
+                    &hdr,
+                    &tampered[BLOCK..],
+                    now(),
+                    &mut scratch
+                )
+                .is_err()
+            );
+
+            // 3. `open_into_uninit` matches `open_into` for empty and non-empty plaintexts.
+            let nonce = nonce_bytes(7);
+            for plain in [b"".as_slice(), b"direct-into-uninit-payload".as_slice()] {
+                let mut sealed = Vec::new();
+                cached.append_sealed(&nonce, plain, &mut sealed).unwrap();
+                let mut uninit = vec![std::mem::MaybeUninit::<u8>::uninit(); plain.len()];
+                let written = cached
+                    .open_into_uninit(&nonce, &sealed, &mut uninit)
+                    .unwrap();
+                assert_eq!(written, plain.len());
+                // SAFETY: `open_into_uninit` initialized all `written` bytes.
+                let out: Vec<u8> = uninit[..written]
+                    .iter()
+                    .map(|b| unsafe { b.assume_init() })
+                    .collect();
+                assert_eq!(out.as_slice(), plain);
             }
         }
     }

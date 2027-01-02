@@ -9,12 +9,12 @@
 //! - Inbound session acceptor (`AnyTlsInbound`)
 //! - Outbound reusable TLS session pool (`AnyTlsClientPool`)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -45,7 +45,9 @@ pub const FRAME_HEADER_LEN: usize = 7;
 pub const MAX_FRAME_PAYLOAD: usize = u16::MAX as usize;
 
 /// Default maximum chunk size when fragmenting writes into `CMD_PSH` frames.
-const DEFAULT_CHUNK_SIZE: usize = 16 * 1024;
+/// Aligned so `FRAME_HEADER_LEN + DEFAULT_CHUNK_SIZE == 32_768` (two exact
+/// 16 KiB TLS records and 8 exact frames per 256 KiB TX slab with 0 tail waste).
+const DEFAULT_CHUNK_SIZE: usize = 32 * 1024 - FRAME_HEADER_LEN;
 
 /// Channel capacity for per-stream inbound data buffering.
 const STREAM_CHANNEL_CAP: usize = 64;
@@ -62,11 +64,11 @@ const WRITER_BATCH_CAP: usize = 64 * 1024;
 /// Maximum pre-framed chunks coalesced into one `poll_write_vectored` call.
 const WRITER_BATCH_IOV: usize = 32;
 
-/// Per-stream ping-pong slab size for pre-framed `CMD_PSH` writes.
-const WRITE_SLAB_CAP: usize = 64 * 1024;
-
 /// Streaming read buffer capacity for the session reader task.
 const READER_BUF_CAP: usize = 128 * 1024;
+
+/// Static pre-encoded 7-byte `CMD_HEARTBEAT` frame (zero heap allocation).
+const HEARTBEAT_FRAME: Bytes = Bytes::from_static(&[CMD_HEARTBEAT, 0, 0, 0, 0, 0, 0]);
 
 // Command byte values.
 pub const CMD_WASTE: u8 = 0;
@@ -280,6 +282,8 @@ pub struct PaddingScheme {
     pub stop: usize,
     pub rules: HashMap<usize, Vec<PaddingElement>>,
     pub raw: Vec<String>,
+    wire_bytes: Bytes,
+    md5_hex: String,
 }
 
 /// Standard AnyTLS default padding scheme lines.
@@ -382,18 +386,39 @@ impl PaddingScheme {
         }
 
         let stop = stop.unwrap_or_else(|| rules.keys().copied().max().map_or(0, |m| m + 1));
-        Ok(Self { stop, rules, raw })
+        let wire_string = raw.join("\n");
+        let digest = md5::compute(wire_string.as_bytes());
+        let md5_hex = format!("{digest:x}");
+        let wire_bytes = Bytes::from(wire_string);
+        Ok(Self {
+            stop,
+            rules,
+            raw,
+            wire_bytes,
+            md5_hex,
+        })
     }
 
     /// Serializes the scheme back to newline-delimited text for `CMD_UPDATE_PADDING_SCHEME`.
     pub fn to_wire_string(&self) -> String {
-        self.raw.join("\n")
+        String::from_utf8_lossy(&self.wire_bytes).into_owned()
     }
 
-    /// Computes the lowercase hex MD5 of the wire representation (`padding-md5`).
+    /// Returns the precomputed wire representation as a cheaply cloneable `Bytes`.
+    #[inline]
+    fn wire_bytes(&self) -> Bytes {
+        self.wire_bytes.clone()
+    }
+
+    /// Returns the precomputed lowercase hex MD5 of the wire representation (`padding-md5`).
     pub fn md5_hex(&self) -> String {
-        let digest = md5::compute(self.to_wire_string().as_bytes());
-        format!("{digest:x}")
+        self.md5_hex.clone()
+    }
+
+    /// Borrows the precomputed lowercase hex MD5 without allocating.
+    #[inline]
+    fn md5_hex_str(&self) -> &str {
+        &self.md5_hex
     }
 
     /// Generates concrete padding actions for packet `pkt_index` using `rng`.
@@ -483,62 +508,6 @@ pub fn apply_padding(data: &[u8], actions: &[PaddingAction]) -> Vec<(bool, Vec<u
     }
 
     out
-}
-
-/// Applies padding rules directly to `writer` using slices of `data` and a
-/// reusable `waste_scratch` buffer, preserving exact AnyTLS record boundaries
-/// without per-chunk heap allocations.
-async fn write_padded_data<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    data: &[u8],
-    elements: &[PaddingElement],
-    rng: &mut FastRng,
-    waste_scratch: &mut Vec<u8>,
-) -> io::Result<()> {
-    let mut offset = 0usize;
-
-    for &el in elements {
-        match el {
-            PaddingElement::CheckMark => {
-                if offset >= data.len() {
-                    break;
-                }
-            }
-            PaddingElement::Range(lo, hi) => {
-                let target = rng.range_inclusive(lo, hi);
-                let remaining = data.len().saturating_sub(offset);
-                if remaining >= target {
-                    if target > 0 {
-                        writer.write_all(&data[offset..offset + target]).await?;
-                        offset += target;
-                    }
-                } else {
-                    if remaining > 0 {
-                        writer.write_all(&data[offset..]).await?;
-                        offset = data.len();
-                    }
-                    let pad_needed = target - remaining;
-                    if pad_needed >= FRAME_HEADER_LEN {
-                        let waste_payload_len =
-                            (pad_needed - FRAME_HEADER_LEN).min(MAX_FRAME_PAYLOAD);
-                        waste_scratch.clear();
-                        encode_waste_into(waste_payload_len, waste_scratch);
-                        writer.write_all(waste_scratch).await?;
-                    } else if pad_needed > 0 {
-                        waste_scratch.clear();
-                        encode_waste_into(0, waste_scratch);
-                        writer.write_all(waste_scratch).await?;
-                    }
-                }
-            }
-        }
-    }
-
-    if offset < data.len() {
-        writer.write_all(&data[offset..]).await?;
-    }
-
-    Ok(())
 }
 
 /// Lightweight deterministic/seeded SplitMix64 PRNG for padding size selection.
@@ -698,11 +667,7 @@ impl Frame {
     }
 
     pub fn update_padding_scheme(scheme: &PaddingScheme) -> Self {
-        Self::new(
-            FrameCommand::UpdatePaddingScheme,
-            0,
-            Bytes::from(scheme.to_wire_string()),
-        )
+        Self::new(FrameCommand::UpdatePaddingScheme, 0, scheme.wire_bytes())
     }
 
     pub fn heartbeat() -> Self {
@@ -809,136 +774,86 @@ impl Frame {
             payload,
         }))
     }
-
-    /// Reads the next frame from a streaming 128 KiB `BytesMut` read buffer
-    /// with zero extra payload copies.
-    async fn read_streaming<R: AsyncRead + Unpin>(
-        reader: &mut R,
-        read_buf: &mut BytesMut,
-    ) -> Result<Option<Self>> {
-        loop {
-            if read_buf.len() >= FRAME_HEADER_LEN {
-                let cmd = FrameCommand::from_u8(read_buf[0])?;
-                let stream_id =
-                    u32::from_be_bytes([read_buf[1], read_buf[2], read_buf[3], read_buf[4]]);
-                let len = u16::from_be_bytes([read_buf[5], read_buf[6]]) as usize;
-                let total = FRAME_HEADER_LEN + len;
-                if read_buf.len() >= total {
-                    if cmd == FrameCommand::Waste {
-                        read_buf.advance(total);
-                        return Ok(Some(Self {
-                            cmd,
-                            stream_id,
-                            payload: Bytes::new(),
-                        }));
-                    }
-                    read_buf.advance(FRAME_HEADER_LEN);
-                    let payload = if len > 0 {
-                        read_buf.split_to(len).freeze()
-                    } else {
-                        Bytes::new()
-                    };
-                    return Ok(Some(Self {
-                        cmd,
-                        stream_id,
-                        payload,
-                    }));
-                }
-                let needed = total - read_buf.len();
-                if read_buf.capacity() - read_buf.len() < needed.max(4096) {
-                    read_buf.reserve(needed.max(READER_BUF_CAP));
-                }
-            } else if read_buf.capacity() - read_buf.len() < 4096 {
-                read_buf.reserve(READER_BUF_CAP);
-            }
-
-            let n = reader.read_buf(read_buf).await?;
-            if n == 0 {
-                if read_buf.is_empty() {
-                    return Ok(None);
-                }
-                return Err(
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "truncated AnyTLS frame").into(),
-                );
-            }
-        }
-    }
 }
 
-/// Encodes a 7-byte `CMD_FIN` frame directly into `Bytes`.
+/// Encodes a 7-byte `CMD_FIN` frame directly into the shared TX slab.
 #[inline]
 fn encode_fin_bytes(stream_id: u32) -> Bytes {
-    let mut hdr = [0u8; FRAME_HEADER_LEN];
-    hdr[0] = CMD_FIN;
-    hdr[1..5].copy_from_slice(&stream_id.to_be_bytes());
-    Bytes::copy_from_slice(&hdr)
+    crate::quic::with_tx_slab(FRAME_HEADER_LEN, |slab| {
+        slab.put_u8(CMD_FIN);
+        slab.put_u32(stream_id);
+        slab.put_u16(0);
+        slab.split().freeze()
+    })
 }
 
-/// Writes a batch of pre-framed `Bytes` chunks using `poll_write_vectored` when
-/// supported by `writer`, falling back to a single coalesced `write_all` otherwise.
-async fn write_all_vectored<W: AsyncWrite + Unpin>(
-    writer: &mut W,
-    chunks: &[Bytes],
-    scratch: &mut Vec<u8>,
-) -> io::Result<()> {
-    if chunks.is_empty() {
-        return Ok(());
-    }
-    if chunks.len() == 1 {
-        return writer.write_all(&chunks[0]).await;
-    }
-    if !writer.is_write_vectored() {
-        scratch.clear();
-        let total: usize = chunks.iter().map(Bytes::len).sum();
-        scratch.reserve(total);
-        for c in chunks {
-            scratch.extend_from_slice(c);
-        }
-        return writer.write_all(scratch).await;
-    }
+/// Encodes a 7-byte empty `CMD_SYNACK` frame directly into the shared TX slab.
+#[inline]
+fn encode_syn_ack_ok(stream_id: u32) -> Bytes {
+    crate::quic::with_tx_slab(FRAME_HEADER_LEN, |slab| {
+        slab.put_u8(CMD_SYNACK);
+        slab.put_u32(stream_id);
+        slab.put_u16(0);
+        slab.split().freeze()
+    })
+}
 
-    let mut idx = 0usize;
-    let mut off = 0usize;
-    while idx < chunks.len() {
-        let mut slices = [io::IoSlice::new(&[]); WRITER_BATCH_IOV];
-        let mut count = 0usize;
-        let mut i = idx;
-        let mut o = off;
-        while i < chunks.len() && count < slices.len() {
-            let part = &chunks[i][o..];
-            if !part.is_empty() {
-                slices[count] = io::IoSlice::new(part);
-                count += 1;
-            }
-            i += 1;
-            o = 0;
+/// Encodes a `CMD_SYN` frame with its SOCKS5 address payload directly into a
+/// single shared TX-slab `Bytes` buffer with zero intermediate `Vec` allocation.
+fn encode_syn_frame(stream_id: u32, target: &Target) -> Result<Bytes> {
+    match &target.host {
+        Host::Ip(IpAddr::V4(v4)) => {
+            let payload_len = 1 + 4 + 2;
+            Ok(crate::quic::with_tx_slab(
+                FRAME_HEADER_LEN + payload_len,
+                |slab| {
+                    slab.put_u8(CMD_SYN);
+                    slab.put_u32(stream_id);
+                    slab.put_u16(payload_len as u16);
+                    slab.put_u8(ATYP_IPV4);
+                    slab.put_slice(&v4.octets());
+                    slab.put_u16(target.port);
+                    slab.split().freeze()
+                },
+            ))
         }
-        if count == 0 {
-            break;
+        Host::Ip(IpAddr::V6(v6)) => {
+            let payload_len = 1 + 16 + 2;
+            Ok(crate::quic::with_tx_slab(
+                FRAME_HEADER_LEN + payload_len,
+                |slab| {
+                    slab.put_u8(CMD_SYN);
+                    slab.put_u32(stream_id);
+                    slab.put_u16(payload_len as u16);
+                    slab.put_u8(ATYP_IPV6);
+                    slab.put_slice(&v6.octets());
+                    slab.put_u16(target.port);
+                    slab.split().freeze()
+                },
+            ))
         }
-        let mut n = std::future::poll_fn(|cx| {
-            Pin::new(&mut *writer).poll_write_vectored(cx, &slices[..count])
-        })
-        .await?;
-        if n == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::WriteZero,
-                "failed to write AnyTLS batch",
-            ));
-        }
-        while n > 0 && idx < chunks.len() {
-            let rem = chunks[idx].len() - off;
-            if n >= rem {
-                n -= rem;
-                idx += 1;
-                off = 0;
-            } else {
-                off += n;
-                n = 0;
-            }
+        Host::Name(domain) => {
+            let domain = validate_domain(domain)?;
+            ensure!(
+                domain.len() <= 255,
+                "domain name too long for SOCKS5 address"
+            );
+            let payload_len = 1 + 1 + domain.len() + 2;
+            Ok(crate::quic::with_tx_slab(
+                FRAME_HEADER_LEN + payload_len,
+                |slab| {
+                    slab.put_u8(CMD_SYN);
+                    slab.put_u32(stream_id);
+                    slab.put_u16(payload_len as u16);
+                    slab.put_u8(ATYP_DOMAIN);
+                    slab.put_u8(domain.len() as u8);
+                    slab.put_slice(domain.as_bytes());
+                    slab.put_u16(target.port);
+                    slab.split().freeze()
+                },
+            ))
         }
     }
-    Ok(())
 }
 
 /// Parses `key=value\n` settings payload used by `CMD_SETTINGS` / `CMD_SERVER_SETTINGS`.
@@ -1050,8 +965,6 @@ pub struct AnyTlsStream {
     read_rx: mpsc::Receiver<Bytes>,
     read_buf: Bytes,
     write_tx: PollSender<Bytes>,
-    write_slab: BytesMut,
-    spare_slab: BytesMut,
     shared: Arc<SessionShared>,
     closed: bool,
 }
@@ -1068,8 +981,6 @@ impl AnyTlsStream {
             read_rx,
             read_buf: Bytes::new(),
             write_tx: PollSender::new(write_tx),
-            write_slab: BytesMut::new(),
-            spare_slab: BytesMut::new(),
             shared,
             closed: false,
         }
@@ -1168,18 +1079,14 @@ impl AsyncWrite for AnyTlsStream {
         }
 
         let n = buf.len().min(DEFAULT_CHUNK_SIZE);
-        let frame_len = FRAME_HEADER_LEN + n;
-        if this.write_slab.capacity() < frame_len {
-            std::mem::swap(&mut this.write_slab, &mut this.spare_slab);
-            if this.write_slab.capacity() < frame_len {
-                this.write_slab.reserve(WRITE_SLAB_CAP.max(frame_len));
-            }
-        }
-        this.write_slab.put_u8(CMD_PSH);
-        this.write_slab.put_u32(this.stream_id);
-        this.write_slab.put_u16(n as u16);
-        this.write_slab.put_slice(&buf[..n]);
-        let encoded = this.write_slab.split().freeze();
+        let stream_id = this.stream_id;
+        let encoded = crate::quic::with_tx_slab(FRAME_HEADER_LEN + n, |slab| {
+            slab.put_u8(CMD_PSH);
+            slab.put_u32(stream_id);
+            slab.put_u16(n as u16);
+            slab.put_slice(&buf[..n]);
+            slab.split().freeze()
+        });
 
         if this.write_tx.send_item(encoded).is_err() {
             return Poll::Ready(Err(io::Error::new(
@@ -1188,6 +1095,72 @@ impl AsyncWrite for AnyTlsStream {
             )));
         }
         Poll::Ready(Ok(n))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let this = self.get_mut();
+        if this.closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AnyTLS stream is closed",
+            )));
+        }
+        let mut total = 0usize;
+        for slice in bufs {
+            let rem = DEFAULT_CHUNK_SIZE - total;
+            if rem == 0 {
+                break;
+            }
+            total += slice.len().min(rem);
+        }
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        match this.write_tx.poll_reserve(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(_)) => {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "AnyTLS session closed",
+                )));
+            }
+        }
+
+        let stream_id = this.stream_id;
+        let encoded = crate::quic::with_tx_slab(FRAME_HEADER_LEN + total, |slab| {
+            slab.put_u8(CMD_PSH);
+            slab.put_u32(stream_id);
+            slab.put_u16(total as u16);
+            let mut left = total;
+            for slice in bufs {
+                if left == 0 {
+                    break;
+                }
+                let take = slice.len().min(left);
+                if take > 0 {
+                    slab.put_slice(&slice[..take]);
+                    left -= take;
+                }
+            }
+            slab.split().freeze()
+        });
+
+        if this.write_tx.send_item(encoded).is_err() {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "AnyTLS session closed",
+            )));
+        }
+        Poll::Ready(Ok(total))
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
@@ -1224,9 +1197,7 @@ impl Drop for AnyTlsStream {
                 let _ = tx.try_send(encode_fin_bytes(self.stream_id));
             }
         }
-        if let Ok(mut streams) = self.shared.streams.lock() {
-            streams.remove(&self.stream_id);
-        }
+        self.shared.remove_stream(self.stream_id);
     }
 }
 
@@ -1235,8 +1206,9 @@ impl Drop for AnyTlsStream {
 // ---------------------------------------------------------------------------
 
 struct SessionShared {
-    streams: Mutex<HashMap<u32, mpsc::Sender<Bytes>>>,
-    syn_acks: Mutex<HashMap<u32, oneshot::Sender<Result<()>>>>,
+    streams: Mutex<crate::quic::FastIntMap<u32, mpsc::Sender<Bytes>>>,
+    syn_acks: Mutex<crate::quic::FastIntMap<u32, oneshot::Sender<Result<()>>>>,
+    active_stream_count: AtomicUsize,
     padding: RwLock<Arc<PaddingScheme>>,
     peer_version: AtomicU32,
     closed: AtomicBool,
@@ -1250,14 +1222,32 @@ struct SessionShared {
 impl SessionShared {
     fn new(padding: Arc<PaddingScheme>) -> Self {
         Self {
-            streams: Mutex::new(HashMap::new()),
-            syn_acks: Mutex::new(HashMap::new()),
+            streams: Mutex::new(crate::quic::FastIntMap::default()),
+            syn_acks: Mutex::new(crate::quic::FastIntMap::default()),
+            active_stream_count: AtomicUsize::new(0),
             padding: RwLock::new(padding),
             peer_version: AtomicU32::new(PROTOCOL_VERSION as u32),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             last_active_ms: AtomicU64::new(0),
             created_at: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn insert_stream(&self, stream_id: u32, tx: mpsc::Sender<Bytes>) {
+        let mut streams = self.streams.lock().unwrap();
+        streams.insert(stream_id, tx);
+        self.active_stream_count
+            .store(streams.len(), Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn remove_stream(&self, stream_id: u32) {
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.remove(&stream_id);
+            self.active_stream_count
+                .store(streams.len(), Ordering::Relaxed);
         }
     }
 
@@ -1280,11 +1270,739 @@ impl SessionShared {
 
     fn mark_closed(&self) {
         self.closed.store(true, Ordering::Release);
-        self.streams.lock().unwrap().clear();
-        let mut acks = self.syn_acks.lock().unwrap();
-        for (_, tx) in acks.drain() {
-            let _ = tx.send(Err(anyhow::anyhow!("AnyTLS session closed")));
+        if let Ok(mut streams) = self.streams.lock() {
+            streams.clear();
         }
+        self.active_stream_count.store(0, Ordering::Relaxed);
+        if let Ok(mut acks) = self.syn_acks.lock() {
+            for (_, tx) in acks.drain() {
+                let _ = tx.send(Err(anyhow::anyhow!("AnyTLS session closed")));
+            }
+        }
+    }
+}
+
+const MRU_SLOTS: usize = 4;
+const DRIVER_MAX_WRITE_BATCHES: usize = 8;
+const DRIVER_MAX_READ_STEPS: usize = 64;
+
+enum DriverStep {
+    Pending,
+    HitFairnessCap,
+    Closed,
+}
+
+#[inline]
+fn poll_read_into_bytes_mut<S: AsyncRead + Unpin>(
+    transport: &mut S,
+    cx: &mut TaskContext<'_>,
+    buf: &mut BytesMut,
+) -> Poll<io::Result<usize>> {
+    let dst = buf.spare_capacity_mut();
+    let mut read_buf = ReadBuf::uninit(dst);
+    match Pin::new(transport).poll_read(cx, &mut read_buf) {
+        Poll::Pending => Poll::Pending,
+        Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        Poll::Ready(Ok(())) => {
+            let n = read_buf.filled().len();
+            // SAFETY: `ReadBuf::filled().len()` bytes were initialized by `poll_read`.
+            unsafe {
+                buf.advance_mut(n);
+            }
+            Poll::Ready(Ok(n))
+        }
+    }
+}
+
+/// Splits `frame` into exact AnyTLS padded segments (data slices + `CMD_WASTE`
+/// frames) pushed onto `padded_out` so each segment is written with its own
+/// `poll_write`, preserving exact TLS record boundaries.
+fn enqueue_padded_frame(
+    padded_out: &mut VecDeque<(Bytes, usize)>,
+    frame: Bytes,
+    elements: &[PaddingElement],
+    rng: &mut FastRng,
+) {
+    let mut offset = 0usize;
+    for &el in elements {
+        match el {
+            PaddingElement::CheckMark => {
+                if offset >= frame.len() {
+                    break;
+                }
+            }
+            PaddingElement::Range(lo, hi) => {
+                let target = rng.range_inclusive(lo, hi);
+                let remaining = frame.len().saturating_sub(offset);
+                if remaining >= target {
+                    if target > 0 {
+                        padded_out.push_back((frame.slice(offset..offset + target), 0));
+                        offset += target;
+                    }
+                } else {
+                    if remaining > 0 {
+                        padded_out.push_back((frame.slice(offset..), 0));
+                        offset = frame.len();
+                    }
+                    let pad_needed = target - remaining;
+                    if pad_needed >= FRAME_HEADER_LEN {
+                        let waste_payload_len =
+                            (pad_needed - FRAME_HEADER_LEN).min(MAX_FRAME_PAYLOAD);
+                        let waste = crate::quic::with_tx_slab(
+                            FRAME_HEADER_LEN + waste_payload_len,
+                            |slab| {
+                                slab.put_u8(CMD_WASTE);
+                                slab.put_u32(0);
+                                slab.put_u16(waste_payload_len as u16);
+                                slab.put_bytes(0u8, waste_payload_len);
+                                slab.split().freeze()
+                            },
+                        );
+                        padded_out.push_back((waste, 0));
+                    } else if pad_needed > 0 {
+                        padded_out
+                            .push_back((Bytes::from_static(&[CMD_WASTE, 0, 0, 0, 0, 0, 0]), 0));
+                    }
+                }
+            }
+        }
+    }
+    if offset < frame.len() {
+        padded_out.push_back((frame.slice(offset..), 0));
+    }
+}
+
+/// Single-task full-duplex driver owning `transport` directly without
+/// `tokio::io::split`'s blocking `std::sync::Mutex`.
+struct AnyTlsDriver<S> {
+    transport: S,
+    is_client: bool,
+    shared: Arc<SessionShared>,
+    write_tx_weak: mpsc::WeakSender<Bytes>,
+    write_rx: mpsc::Receiver<Bytes>,
+    write_rx_closed: bool,
+
+    // Write half state:
+    pkt_index: usize,
+    padding_done: bool,
+    rng: FastRng,
+    ctrl_out: VecDeque<Bytes>,
+    padded_out: VecDeque<(Bytes, usize)>,
+    batch: Vec<Bytes>,
+    batch_idx: usize,
+    batch_off: usize,
+    fallback_buf: Vec<u8>,
+    fallback_off: usize,
+    need_flush: bool,
+    shutting_down: bool,
+
+    // Read half state:
+    read_buf: BytesMut,
+    mru: [Option<(u32, mpsc::Sender<Bytes>)>; MRU_SLOTS],
+    pending_psh: Option<(u32, PollSender<Bytes>, Bytes)>,
+    accept_tx: Option<PollSender<(Target, AnyTlsStream)>>,
+    pending_accept: Option<(Target, AnyTlsStream)>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
+    #[inline]
+    fn mru_remove(&mut self, stream_id: u32) {
+        for slot in &mut self.mru {
+            if slot.as_ref().is_some_and(|(id, _)| *id == stream_id) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn mru_insert(&mut self, stream_id: u32, tx: mpsc::Sender<Bytes>) {
+        // Check if already present or find an empty slot / evict LRU (slot 3).
+        if let Some(pos) = self
+            .mru
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|(id, _)| *id == stream_id))
+        {
+            self.mru[pos] = Some((stream_id, tx));
+            if pos > 0 {
+                self.mru[..=pos].rotate_right(1);
+            }
+            return;
+        }
+        self.mru.rotate_right(1);
+        self.mru[0] = Some((stream_id, tx));
+    }
+
+    fn refill_write_queue(&mut self, first: Bytes) {
+        self.shared.mark_active();
+        let mut frame = first;
+        let mut batch_bytes = 0usize;
+
+        loop {
+            if self.padding_done {
+                batch_bytes += frame.len();
+                self.batch.push(frame);
+            } else {
+                let scheme = self.shared.padding.read().unwrap().clone();
+                if self.pkt_index >= scheme.stop {
+                    self.padding_done = true;
+                    batch_bytes += frame.len();
+                    self.batch.push(frame);
+                } else if let Some(elements) = scheme.rules.get(&self.pkt_index) {
+                    if !self.batch.is_empty() {
+                        // Flush already-accumulated unpadded batch before this padded frame.
+                        self.ctrl_out.push_front(frame);
+                        break;
+                    }
+                    self.pkt_index += 1;
+                    if self.pkt_index >= scheme.stop {
+                        self.padding_done = true;
+                    }
+                    enqueue_padded_frame(&mut self.padded_out, frame, elements, &mut self.rng);
+                    break;
+                } else {
+                    self.pkt_index += 1;
+                    if self.pkt_index >= scheme.stop {
+                        self.padding_done = true;
+                    }
+                    batch_bytes += frame.len();
+                    self.batch.push(frame);
+                }
+            }
+
+            if batch_bytes >= WRITER_BATCH_CAP || self.batch.len() >= WRITER_BATCH_IOV {
+                break;
+            }
+            if let Some(next) = self.ctrl_out.pop_front() {
+                frame = next;
+            } else if !self.write_rx_closed {
+                match self.write_rx.try_recv() {
+                    Ok(next) => frame = next,
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        self.write_rx_closed = true;
+                        break;
+                    }
+                }
+            } else {
+                break;
+            }
+        }
+
+        if self.batch.len() > 1 && !self.transport.is_write_vectored() {
+            self.fallback_buf.clear();
+            self.fallback_buf.reserve(batch_bytes);
+            for chunk in self.batch.drain(..) {
+                self.fallback_buf.extend_from_slice(&chunk);
+            }
+            self.fallback_off = 0;
+        }
+    }
+
+    fn poll_writes(&mut self, cx: &mut TaskContext<'_>) -> DriverStep {
+        let mut refill_rounds = 0usize;
+        loop {
+            if self.shutting_down {
+                return match Pin::new(&mut self.transport).poll_shutdown(cx) {
+                    Poll::Pending => DriverStep::Pending,
+                    Poll::Ready(_) => DriverStep::Closed,
+                };
+            }
+
+            if let Some((chunk, off)) = self.padded_out.front_mut() {
+                match Pin::new(&mut self.transport).poll_write(cx, &chunk[*off..]) {
+                    Poll::Pending => return DriverStep::Pending,
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return DriverStep::Closed,
+                    Poll::Ready(Ok(n)) => {
+                        *off += n;
+                        self.need_flush = true;
+                        if *off >= chunk.len() {
+                            self.padded_out.pop_front();
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if self.fallback_off < self.fallback_buf.len() {
+                match Pin::new(&mut self.transport)
+                    .poll_write(cx, &self.fallback_buf[self.fallback_off..])
+                {
+                    Poll::Pending => return DriverStep::Pending,
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return DriverStep::Closed,
+                    Poll::Ready(Ok(n)) => {
+                        self.fallback_off += n;
+                        self.need_flush = true;
+                        if self.fallback_off >= self.fallback_buf.len() {
+                            self.fallback_buf.clear();
+                            self.fallback_off = 0;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if self.batch_idx < self.batch.len() {
+                let remaining_chunks = self.batch.len() - self.batch_idx;
+                let write_res = if remaining_chunks == 1 {
+                    let slice = &self.batch[self.batch_idx][self.batch_off..];
+                    Pin::new(&mut self.transport).poll_write(cx, slice)
+                } else {
+                    let mut slices = [io::IoSlice::new(&[]); WRITER_BATCH_IOV];
+                    let mut count = 0usize;
+                    let mut i = self.batch_idx;
+                    let mut o = self.batch_off;
+                    while i < self.batch.len() && count < slices.len() {
+                        let part = &self.batch[i][o..];
+                        if !part.is_empty() {
+                            slices[count] = io::IoSlice::new(part);
+                            count += 1;
+                        }
+                        i += 1;
+                        o = 0;
+                    }
+                    if count == 0 {
+                        self.batch.clear();
+                        self.batch_idx = 0;
+                        self.batch_off = 0;
+                        continue;
+                    }
+                    Pin::new(&mut self.transport).poll_write_vectored(cx, &slices[..count])
+                };
+                match write_res {
+                    Poll::Pending => return DriverStep::Pending,
+                    Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return DriverStep::Closed,
+                    Poll::Ready(Ok(mut n)) => {
+                        self.need_flush = true;
+                        while n > 0 && self.batch_idx < self.batch.len() {
+                            let rem = self.batch[self.batch_idx].len() - self.batch_off;
+                            if n >= rem {
+                                n -= rem;
+                                self.batch_idx += 1;
+                                self.batch_off = 0;
+                            } else {
+                                self.batch_off += n;
+                                n = 0;
+                            }
+                        }
+                        if self.batch_idx >= self.batch.len() {
+                            self.batch.clear();
+                            self.batch_idx = 0;
+                            self.batch_off = 0;
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // All active write buffers are drained; try to pull the next frame.
+            if refill_rounds >= DRIVER_MAX_WRITE_BATCHES {
+                return DriverStep::HitFairnessCap;
+            }
+            let next_frame = if let Some(ctrl) = self.ctrl_out.pop_front() {
+                Some(ctrl)
+            } else if !self.write_rx_closed {
+                match self.write_rx.poll_recv(cx) {
+                    Poll::Ready(Some(frame)) => Some(frame),
+                    Poll::Ready(None) => {
+                        self.write_rx_closed = true;
+                        None
+                    }
+                    Poll::Pending => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(first) = next_frame {
+                refill_rounds += 1;
+                self.refill_write_queue(first);
+                continue;
+            }
+
+            // Write queue is completely drained: flush transport only now [A5].
+            if self.need_flush {
+                match Pin::new(&mut self.transport).poll_flush(cx) {
+                    Poll::Pending => return DriverStep::Pending,
+                    Poll::Ready(Err(_)) => return DriverStep::Closed,
+                    Poll::Ready(Ok(())) => {
+                        self.need_flush = false;
+                    }
+                }
+            }
+
+            if self.write_rx_closed && self.ctrl_out.is_empty() && !self.need_flush {
+                self.shutting_down = true;
+                continue;
+            }
+
+            return DriverStep::Pending;
+        }
+    }
+
+    fn poll_reads(&mut self, cx: &mut TaskContext<'_>) -> DriverStep {
+        // 1. Drain any backpressured `CMD_PSH` delivery before reading more frames.
+        if let Some((_, ref mut poll_tx, _)) = self.pending_psh {
+            match poll_tx.poll_reserve(cx) {
+                Poll::Pending => return DriverStep::Pending,
+                Poll::Ready(Ok(())) => {
+                    let (stream_id, mut poll_tx, payload) = self.pending_psh.take().unwrap();
+                    if poll_tx.send_item(payload).is_err() {
+                        self.mru_remove(stream_id);
+                        self.shared.remove_stream(stream_id);
+                    }
+                }
+                Poll::Ready(Err(_)) => {
+                    let (stream_id, _, _) = self.pending_psh.take().unwrap();
+                    self.mru_remove(stream_id);
+                    self.shared.remove_stream(stream_id);
+                }
+            }
+        }
+
+        // 2. Drain any backpressured server accept delivery before reading more frames.
+        if self.pending_accept.is_some() {
+            let Some(ref mut accept_tx) = self.accept_tx else {
+                self.pending_accept = None;
+                return DriverStep::Closed;
+            };
+            match accept_tx.poll_reserve(cx) {
+                Poll::Pending => return DriverStep::Pending,
+                Poll::Ready(Ok(())) => {
+                    let item = self.pending_accept.take().unwrap();
+                    if accept_tx.send_item(item).is_err() {
+                        return DriverStep::Closed;
+                    }
+                }
+                Poll::Ready(Err(_)) => {
+                    self.pending_accept = None;
+                    return DriverStep::Closed;
+                }
+            }
+        }
+
+        let mut steps = 0usize;
+        loop {
+            if steps >= DRIVER_MAX_READ_STEPS {
+                return DriverStep::HitFairnessCap;
+            }
+
+            if self.read_buf.len() >= FRAME_HEADER_LEN {
+                let Ok(cmd) = FrameCommand::from_u8(self.read_buf[0]) else {
+                    return DriverStep::Closed;
+                };
+                let stream_id = u32::from_be_bytes([
+                    self.read_buf[1],
+                    self.read_buf[2],
+                    self.read_buf[3],
+                    self.read_buf[4],
+                ]);
+                let len = u16::from_be_bytes([self.read_buf[5], self.read_buf[6]]) as usize;
+                let total = FRAME_HEADER_LEN + len;
+                if self.read_buf.len() >= total {
+                    steps += 1;
+                    self.shared.mark_active();
+                    if cmd == FrameCommand::Waste {
+                        self.read_buf.advance(total);
+                        continue;
+                    }
+                    self.read_buf.advance(FRAME_HEADER_LEN);
+                    let payload = if len > 0 {
+                        self.read_buf.split_to(len).freeze()
+                    } else {
+                        Bytes::new()
+                    };
+
+                    match cmd {
+                        FrameCommand::Waste => {}
+                        FrameCommand::Syn => {
+                            if self.is_client {
+                                continue;
+                            }
+                            let Some(strong_tx) = self.write_tx_weak.upgrade() else {
+                                return DriverStep::Closed;
+                            };
+                            match decode_socks_addr(&payload) {
+                                Ok((target, consumed)) => {
+                                    let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+                                    if consumed < payload.len() {
+                                        let _ = tx.try_send(payload.slice(consumed..));
+                                    }
+                                    self.mru_remove(stream_id);
+                                    self.shared.insert_stream(stream_id, tx);
+
+                                    let stream = AnyTlsStream::new(
+                                        stream_id,
+                                        rx,
+                                        strong_tx,
+                                        Arc::clone(&self.shared),
+                                    );
+
+                                    if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
+                                        self.ctrl_out.push_back(encode_syn_ack_ok(stream_id));
+                                    }
+
+                                    if let Some(ref mut atx) = self.accept_tx {
+                                        let send_res = atx
+                                            .get_ref()
+                                            .expect("accept_tx unreserved")
+                                            .try_send((target, stream));
+                                        match send_res {
+                                            Ok(()) => {}
+                                            Err(mpsc::error::TrySendError::Full(item)) => {
+                                                match atx.poll_reserve(cx) {
+                                                    Poll::Ready(Ok(())) => {
+                                                        if atx.send_item(item).is_err() {
+                                                            return DriverStep::Closed;
+                                                        }
+                                                    }
+                                                    Poll::Pending => {
+                                                        self.pending_accept = Some(item);
+                                                        return DriverStep::Pending;
+                                                    }
+                                                    Poll::Ready(Err(_)) => {
+                                                        return DriverStep::Closed;
+                                                    }
+                                                }
+                                            }
+                                            Err(mpsc::error::TrySendError::Closed(_)) => {
+                                                return DriverStep::Closed;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
+                                        self.ctrl_out.push_back(
+                                            Frame::syn_ack(stream_id, Some(&e.to_string()))
+                                                .encode_bytes(),
+                                        );
+                                    }
+                                    self.ctrl_out.push_back(encode_fin_bytes(stream_id));
+                                }
+                            }
+                        }
+                        FrameCommand::SynAck => {
+                            if let Some(tx) =
+                                self.shared.syn_acks.lock().unwrap().remove(&stream_id)
+                            {
+                                if payload.is_empty() {
+                                    let _ = tx.send(Ok(()));
+                                } else {
+                                    let msg = String::from_utf8_lossy(&payload).into_owned();
+                                    let _ =
+                                        tx.send(Err(anyhow::anyhow!("AnyTLS SYNACK error: {msg}")));
+                                }
+                            }
+                        }
+                        FrameCommand::Psh => {
+                            if payload.is_empty() {
+                                continue;
+                            }
+                            let hit_pos = self
+                                .mru
+                                .iter()
+                                .position(|s| s.as_ref().is_some_and(|(id, _)| *id == stream_id));
+                            if let Some(pos) = hit_pos {
+                                if pos > 0 {
+                                    self.mru[..=pos].rotate_right(1);
+                                }
+                                let try_res = self.mru[0].as_ref().unwrap().1.try_send(payload);
+                                match try_res {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Full(payload)) => {
+                                        let tx = self.mru[0].as_ref().unwrap().1.clone();
+                                        let mut ptx = PollSender::new(tx);
+                                        match ptx.poll_reserve(cx) {
+                                            Poll::Ready(Ok(())) => {
+                                                if ptx.send_item(payload).is_err() {
+                                                    self.mru_remove(stream_id);
+                                                    self.shared.remove_stream(stream_id);
+                                                }
+                                            }
+                                            Poll::Pending => {
+                                                self.pending_psh = Some((stream_id, ptx, payload));
+                                                return DriverStep::Pending;
+                                            }
+                                            Poll::Ready(Err(_)) => {
+                                                self.mru_remove(stream_id);
+                                                self.shared.remove_stream(stream_id);
+                                            }
+                                        }
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                                        self.mru_remove(stream_id);
+                                        self.shared.remove_stream(stream_id);
+                                    }
+                                }
+                            } else {
+                                let tx =
+                                    self.shared.streams.lock().unwrap().get(&stream_id).cloned();
+                                if let Some(tx) = tx {
+                                    match tx.try_send(payload) {
+                                        Ok(()) => {
+                                            self.mru_insert(stream_id, tx);
+                                        }
+                                        Err(mpsc::error::TrySendError::Full(payload)) => {
+                                            self.mru_insert(stream_id, tx.clone());
+                                            let mut ptx = PollSender::new(tx);
+                                            match ptx.poll_reserve(cx) {
+                                                Poll::Ready(Ok(())) => {
+                                                    if ptx.send_item(payload).is_err() {
+                                                        self.mru_remove(stream_id);
+                                                        self.shared.remove_stream(stream_id);
+                                                    }
+                                                }
+                                                Poll::Pending => {
+                                                    self.pending_psh =
+                                                        Some((stream_id, ptx, payload));
+                                                    return DriverStep::Pending;
+                                                }
+                                                Poll::Ready(Err(_)) => {
+                                                    self.mru_remove(stream_id);
+                                                    self.shared.remove_stream(stream_id);
+                                                }
+                                            }
+                                        }
+                                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                                            self.shared.remove_stream(stream_id);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        FrameCommand::Fin => {
+                            self.mru_remove(stream_id);
+                            self.shared.remove_stream(stream_id);
+                        }
+                        FrameCommand::Settings => {
+                            let settings = parse_settings_map(&payload);
+                            if let Some(v) = settings.get("v").and_then(|s| s.parse::<u32>().ok()) {
+                                self.shared.peer_version.store(v, Ordering::Relaxed);
+                            }
+                            if !self.is_client && !self.write_rx_closed {
+                                let server_scheme = self.shared.padding.read().unwrap().clone();
+                                let client_md5 = settings
+                                    .get("padding-md5")
+                                    .map(String::as_str)
+                                    .unwrap_or("");
+                                if client_md5 != server_scheme.md5_hex_str() {
+                                    self.ctrl_out.push_back(
+                                        Frame::update_padding_scheme(&server_scheme).encode_bytes(),
+                                    );
+                                }
+                                let v_str = PROTOCOL_VERSION.to_string();
+                                self.ctrl_out.push_back(
+                                    Frame::server_settings(&[("v", &v_str)]).encode_bytes(),
+                                );
+                            }
+                        }
+                        FrameCommand::ServerSettings => {
+                            let settings = parse_settings_map(&payload);
+                            if let Some(v) = settings.get("v").and_then(|s| s.parse::<u32>().ok()) {
+                                self.shared.peer_version.store(v, Ordering::Relaxed);
+                            }
+                        }
+                        FrameCommand::UpdatePaddingScheme => {
+                            if let Ok(text) = std::str::from_utf8(&payload) {
+                                if let Ok(new_scheme) = PaddingScheme::parse_str(text) {
+                                    *self.shared.padding.write().unwrap() = Arc::new(new_scheme);
+                                }
+                            }
+                        }
+                        FrameCommand::Heartbeat => {
+                            if !self.is_client && !self.write_rx_closed {
+                                self.ctrl_out.push_back(HEARTBEAT_FRAME.clone());
+                            }
+                        }
+                        FrameCommand::Alert => {
+                            let msg = String::from_utf8_lossy(&payload);
+                            crate::log::warn("proxy/anytls", &format!("received alert: {msg}"));
+                            return DriverStep::Closed;
+                        }
+                    }
+                    continue;
+                }
+                let needed = total - self.read_buf.len();
+                if self.read_buf.capacity() - self.read_buf.len() < needed.max(4096) {
+                    self.read_buf.reserve(needed.max(READER_BUF_CAP));
+                }
+            } else if self.read_buf.capacity() - self.read_buf.len() < 4096 {
+                self.read_buf.reserve(READER_BUF_CAP);
+            }
+
+            match poll_read_into_bytes_mut(&mut self.transport, cx, &mut self.read_buf) {
+                Poll::Pending => return DriverStep::Pending,
+                Poll::Ready(Ok(0)) | Poll::Ready(Err(_)) => return DriverStep::Closed,
+                Poll::Ready(Ok(_)) => {
+                    steps += 1;
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> Future for AnyTlsDriver<S> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+        let this = self.get_mut();
+
+        let mut need_rewake = false;
+
+        match this.poll_writes(cx) {
+            DriverStep::Closed => {
+                this.mru = [None, None, None, None];
+                this.pending_psh = None;
+                this.pending_accept = None;
+                this.shared.mark_closed();
+                return Poll::Ready(());
+            }
+            DriverStep::HitFairnessCap => need_rewake = true,
+            DriverStep::Pending => {}
+        }
+
+        match this.poll_reads(cx) {
+            DriverStep::Closed => {
+                this.mru = [None, None, None, None];
+                this.pending_psh = None;
+                this.pending_accept = None;
+                this.shared.mark_closed();
+                return Poll::Ready(());
+            }
+            DriverStep::HitFairnessCap => need_rewake = true,
+            DriverStep::Pending => {}
+        }
+
+        // If the read half enqueued control frames (SYNACK, ServerSettings,
+        // Heartbeat, etc.), drive writes immediately so they are flushed without
+        // waiting for an external wakeup.
+        if !this.ctrl_out.is_empty() {
+            match this.poll_writes(cx) {
+                DriverStep::Closed => {
+                    this.mru = [None, None, None, None];
+                    this.pending_psh = None;
+                    this.pending_accept = None;
+                    this.shared.mark_closed();
+                    return Poll::Ready(());
+                }
+                DriverStep::HitFairnessCap => need_rewake = true,
+                DriverStep::Pending => {}
+            }
+        }
+
+        if need_rewake {
+            cx.waker().wake_by_ref();
+        }
+        Poll::Pending
+    }
+}
+
+impl<S> Drop for AnyTlsDriver<S> {
+    fn drop(&mut self) {
+        self.mru = [None, None, None, None];
+        self.pending_psh = None;
+        self.pending_accept = None;
+        self.shared.mark_closed();
     }
 }
 
@@ -1327,313 +2045,40 @@ impl AnyTlsSession {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (mut reader, mut writer) = tokio::io::split(transport);
-        let (write_tx, mut write_rx) = mpsc::channel::<Bytes>(WRITER_CHANNEL_CAP);
+        let (write_tx, write_rx) = mpsc::channel::<Bytes>(WRITER_CHANNEL_CAP);
         let shared = Arc::new(SessionShared::new(padding));
 
         let (accept_tx, accept_rx) = match accept_pair {
-            Some((tx, rx)) => (Some(tx), Some(rx)),
+            Some((tx, rx)) => (Some(PollSender::new(tx)), Some(rx)),
             None => (None, None),
         };
 
-        // Writer task: applies initial padding rules while `!padding_done`, then
-        // drains pre-framed `Bytes` chunks and writes via `poll_write_vectored`
-        // with zero second copy.
-        let writer_shared = shared.clone();
-        tokio::spawn(async move {
-            let mut pkt_index: usize = 0;
-            let mut padding_done = false;
-            let mut rng = FastRng::from_entropy();
-            let mut batch: Vec<Bytes> = Vec::with_capacity(WRITER_BATCH_IOV);
-            let mut fallback_scratch = Vec::new();
-            let mut waste_scratch = Vec::new();
-
-            while let Some(first_frame) = write_rx.recv().await {
-                batch.clear();
-                let mut batch_bytes = 0usize;
-                let mut frame = first_frame;
-                let mut write_failed = false;
-                writer_shared.mark_active();
-
-                loop {
-                    if padding_done {
-                        batch_bytes += frame.len();
-                        batch.push(frame);
-                    } else {
-                        let scheme = writer_shared.padding.read().unwrap().clone();
-                        if pkt_index >= scheme.stop {
-                            padding_done = true;
-                            batch_bytes += frame.len();
-                            batch.push(frame);
-                        } else {
-                            let cur_idx = pkt_index;
-                            pkt_index += 1;
-                            if pkt_index >= scheme.stop {
-                                padding_done = true;
-                            }
-                            if let Some(elements) = scheme.rules.get(&cur_idx) {
-                                if !batch.is_empty() {
-                                    if write_all_vectored(
-                                        &mut writer,
-                                        &batch,
-                                        &mut fallback_scratch,
-                                    )
-                                    .await
-                                    .is_err()
-                                    {
-                                        write_failed = true;
-                                        break;
-                                    }
-                                    batch.clear();
-                                    batch_bytes = 0;
-                                }
-                                if write_padded_data(
-                                    &mut writer,
-                                    &frame,
-                                    elements,
-                                    &mut rng,
-                                    &mut waste_scratch,
-                                )
-                                .await
-                                .is_err()
-                                {
-                                    write_failed = true;
-                                    break;
-                                }
-                            } else {
-                                batch_bytes += frame.len();
-                                batch.push(frame);
-                            }
-                        }
-                    }
-
-                    if batch_bytes >= WRITER_BATCH_CAP || batch.len() >= WRITER_BATCH_IOV {
-                        break;
-                    }
-                    match write_rx.try_recv() {
-                        Ok(next_frame) => frame = next_frame,
-                        Err(_) => break,
-                    }
-                }
-
-                if !write_failed
-                    && !batch.is_empty()
-                    && write_all_vectored(&mut writer, &batch, &mut fallback_scratch)
-                        .await
-                        .is_err()
-                {
-                    write_failed = true;
-                }
-                if write_failed || writer.flush().await.is_err() {
-                    break;
-                }
-            }
-            let _ = writer.shutdown().await;
-            writer_shared.mark_closed();
-        });
-
-        // Reader task: single 128 KiB `BytesMut` streaming reader demultiplexing
-        // frames with zero extra payload copy.
-        // Holds a WeakSender so dropping AnyTlsSession (and all AnyTlsStreams)
-        // closes write_rx, allowing the writer task to shut down cleanly.
-        let reader_shared = shared.clone();
-        let reader_write_tx = write_tx.downgrade();
-        tokio::spawn(async move {
-            let mut read_buf = BytesMut::with_capacity(READER_BUF_CAP);
-            let mut last_stream: Option<(u32, mpsc::Sender<Bytes>)> = None;
-            loop {
-                let frame = match Frame::read_streaming(&mut reader, &mut read_buf).await {
-                    Ok(Some(f)) => f,
-                    Ok(None) | Err(_) => break,
-                };
-                reader_shared.mark_active();
-
-                match frame.cmd {
-                    FrameCommand::Waste => {
-                        // Padding waste: discard.
-                    }
-                    FrameCommand::Syn => {
-                        if is_client {
-                            continue;
-                        }
-                        let Some(strong_tx) = reader_write_tx.upgrade() else {
-                            break;
-                        };
-                        match decode_socks_addr(&frame.payload) {
-                            Ok((target, consumed)) => {
-                                let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-                                if consumed < frame.payload.len() {
-                                    let _ = tx.try_send(frame.payload.slice(consumed..));
-                                }
-                                if last_stream
-                                    .as_ref()
-                                    .is_some_and(|(id, _)| *id == frame.stream_id)
-                                {
-                                    last_stream = None;
-                                }
-                                reader_shared
-                                    .streams
-                                    .lock()
-                                    .unwrap()
-                                    .insert(frame.stream_id, tx);
-
-                                let stream = AnyTlsStream::new(
-                                    frame.stream_id,
-                                    rx,
-                                    strong_tx.clone(),
-                                    Arc::clone(&reader_shared),
-                                );
-
-                                if reader_shared.peer_version.load(Ordering::Relaxed) >= 2 {
-                                    let _ = strong_tx
-                                        .send(Frame::syn_ack(frame.stream_id, None).encode_bytes())
-                                        .await;
-                                }
-
-                                if let Some(ref atx) = accept_tx {
-                                    if atx.send((target, stream)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                if reader_shared.peer_version.load(Ordering::Relaxed) >= 2 {
-                                    let _ = strong_tx
-                                        .send(
-                                            Frame::syn_ack(frame.stream_id, Some(&e.to_string()))
-                                                .encode_bytes(),
-                                        )
-                                        .await;
-                                }
-                                let _ = strong_tx.send(encode_fin_bytes(frame.stream_id)).await;
-                            }
-                        }
-                    }
-                    FrameCommand::SynAck => {
-                        if let Some(tx) = reader_shared
-                            .syn_acks
-                            .lock()
-                            .unwrap()
-                            .remove(&frame.stream_id)
-                        {
-                            if frame.payload.is_empty() {
-                                let _ = tx.send(Ok(()));
-                            } else {
-                                let msg = String::from_utf8_lossy(&frame.payload).into_owned();
-                                let _ = tx.send(Err(anyhow::anyhow!("AnyTLS SYNACK error: {msg}")));
-                            }
-                        }
-                    }
-                    FrameCommand::Psh => {
-                        if frame.payload.is_empty() {
-                            continue;
-                        }
-                        let cached_hit = last_stream
-                            .as_ref()
-                            .is_some_and(|(id, _)| *id == frame.stream_id);
-                        if cached_hit {
-                            let send_err = {
-                                let (_, tx) = last_stream.as_ref().unwrap();
-                                tx.send(frame.payload).await.is_err()
-                            };
-                            if send_err {
-                                last_stream = None;
-                                reader_shared
-                                    .streams
-                                    .lock()
-                                    .unwrap()
-                                    .remove(&frame.stream_id);
-                            }
-                        } else {
-                            let tx = reader_shared
-                                .streams
-                                .lock()
-                                .unwrap()
-                                .get(&frame.stream_id)
-                                .cloned();
-                            if let Some(tx) = tx {
-                                if tx.send(frame.payload).await.is_err() {
-                                    reader_shared
-                                        .streams
-                                        .lock()
-                                        .unwrap()
-                                        .remove(&frame.stream_id);
-                                } else {
-                                    last_stream = Some((frame.stream_id, tx));
-                                }
-                            }
-                        }
-                    }
-                    FrameCommand::Fin => {
-                        if last_stream
-                            .as_ref()
-                            .is_some_and(|(id, _)| *id == frame.stream_id)
-                        {
-                            last_stream = None;
-                        }
-                        reader_shared
-                            .streams
-                            .lock()
-                            .unwrap()
-                            .remove(&frame.stream_id);
-                    }
-                    FrameCommand::Settings => {
-                        let settings = parse_settings_map(&frame.payload);
-                        if let Some(v) = settings.get("v").and_then(|s| s.parse::<u32>().ok()) {
-                            reader_shared.peer_version.store(v, Ordering::Relaxed);
-                        }
-                        if !is_client {
-                            if let Some(strong_tx) = reader_write_tx.upgrade() {
-                                let server_scheme = reader_shared.padding.read().unwrap().clone();
-                                let client_md5 = settings
-                                    .get("padding-md5")
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                if client_md5 != server_scheme.md5_hex() {
-                                    let _ = strong_tx
-                                        .send(
-                                            Frame::update_padding_scheme(&server_scheme)
-                                                .encode_bytes(),
-                                        )
-                                        .await;
-                                }
-                                let v_str = PROTOCOL_VERSION.to_string();
-                                let _ = strong_tx
-                                    .send(Frame::server_settings(&[("v", &v_str)]).encode_bytes())
-                                    .await;
-                            }
-                        }
-                    }
-                    FrameCommand::ServerSettings => {
-                        let settings = parse_settings_map(&frame.payload);
-                        if let Some(v) = settings.get("v").and_then(|s| s.parse::<u32>().ok()) {
-                            reader_shared.peer_version.store(v, Ordering::Relaxed);
-                        }
-                    }
-                    FrameCommand::UpdatePaddingScheme => {
-                        if let Ok(text) = std::str::from_utf8(&frame.payload) {
-                            if let Ok(new_scheme) = PaddingScheme::parse_str(text) {
-                                *reader_shared.padding.write().unwrap() = Arc::new(new_scheme);
-                            }
-                        }
-                    }
-                    FrameCommand::Heartbeat => {
-                        if !is_client {
-                            if let Some(strong_tx) = reader_write_tx.upgrade() {
-                                let _ = strong_tx.send(Frame::heartbeat().encode_bytes()).await;
-                            }
-                        }
-                    }
-                    FrameCommand::Alert => {
-                        let msg = String::from_utf8_lossy(&frame.payload);
-                        crate::log::warn("proxy/anytls", &format!("received alert: {msg}"));
-                        break;
-                    }
-                }
-            }
-            drop(last_stream);
-            reader_shared.mark_closed();
-        });
+        let driver = AnyTlsDriver {
+            transport,
+            is_client,
+            shared: Arc::clone(&shared),
+            write_tx_weak: write_tx.downgrade(),
+            write_rx,
+            write_rx_closed: false,
+            pkt_index: 0,
+            padding_done: false,
+            rng: FastRng::from_entropy(),
+            ctrl_out: VecDeque::new(),
+            padded_out: VecDeque::new(),
+            batch: Vec::with_capacity(WRITER_BATCH_IOV),
+            batch_idx: 0,
+            batch_off: 0,
+            fallback_buf: Vec::new(),
+            fallback_off: 0,
+            need_flush: false,
+            shutting_down: false,
+            read_buf: BytesMut::with_capacity(READER_BUF_CAP),
+            mru: [None, None, None, None],
+            pending_psh: None,
+            accept_tx,
+            pending_accept: None,
+        };
+        tokio::spawn(driver);
 
         Self {
             is_client,
@@ -1646,9 +2091,13 @@ impl AnyTlsSession {
 
     /// Sends the initial client `CMD_SETTINGS` frame.
     pub async fn send_client_settings(&self) -> Result<()> {
-        let md5 = self.shared.padding.read().unwrap().md5_hex();
+        let scheme = self.shared.padding.read().unwrap().clone();
         let v_str = PROTOCOL_VERSION.to_string();
-        let frame = Frame::settings(&[("v", &v_str), ("client", "xrust"), ("padding-md5", &md5)]);
+        let frame = Frame::settings(&[
+            ("v", &v_str),
+            ("client", "xrust"),
+            ("padding-md5", scheme.md5_hex_str()),
+        ]);
         self.write_tx
             .send(frame.encode_bytes())
             .await
@@ -1658,7 +2107,7 @@ impl AnyTlsSession {
     /// Sends a `CMD_HEARTBEAT` frame to keep the session alive.
     pub async fn send_heartbeat(&self) -> Result<()> {
         self.write_tx
-            .send(Frame::heartbeat().encode_bytes())
+            .send(HEARTBEAT_FRAME.clone())
             .await
             .map_err(|_| anyhow::anyhow!("AnyTLS session closed"))
     }
@@ -1675,9 +2124,7 @@ impl AnyTlsSession {
         impl Drop for PendingStreamGuard<'_> {
             fn drop(&mut self) {
                 if self.armed {
-                    if let Ok(mut streams) = self.shared.streams.lock() {
-                        streams.remove(&self.stream_id);
-                    }
+                    self.shared.remove_stream(self.stream_id);
                     if self.has_syn_ack {
                         if let Ok(mut acks) = self.shared.syn_acks.lock() {
                             acks.remove(&self.stream_id);
@@ -1694,11 +2141,11 @@ impl AnyTlsSession {
         ensure!(!self.is_closed(), "AnyTLS session is closed");
 
         let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let addr_bytes = encode_socks_addr(target)?;
+        let syn_bytes = encode_syn_frame(stream_id, target)?;
 
         let wait_syn_ack = self.shared.peer_version.load(Ordering::Relaxed) >= 2;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-        self.shared.streams.lock().unwrap().insert(stream_id, tx);
+        self.shared.insert_stream(stream_id, tx);
 
         let ack_rx = if wait_syn_ack {
             let (ack_tx, ack_rx) = oneshot::channel();
@@ -1719,12 +2166,7 @@ impl AnyTlsSession {
             armed: true,
         };
 
-        if self
-            .write_tx
-            .send(Frame::syn(stream_id, addr_bytes).encode_bytes())
-            .await
-            .is_err()
-        {
+        if self.write_tx.send(syn_bytes).await.is_err() {
             bail!("AnyTLS session closed before SYN could be sent");
         }
 
@@ -1762,8 +2204,9 @@ impl AnyTlsSession {
     }
 
     /// Returns the number of currently active multiplexed streams.
+    #[inline]
     pub fn active_streams(&self) -> usize {
-        self.shared.streams.lock().unwrap().len()
+        self.shared.active_stream_count.load(Ordering::Relaxed)
     }
 
     /// Returns how long since the last frame was sent or received.
@@ -1883,13 +2326,10 @@ impl PoolInner {
         }
     }
 
-    fn pick_best_session(&self) -> Option<Arc<AnyTlsSession>> {
-        let sessions = self.sessions.lock().unwrap();
-        sessions
-            .iter()
-            .filter(|s| !s.is_closed())
-            .min_by_key(|s| s.active_streams())
-            .cloned()
+    fn pick_best_session_pruning_closed(&self) -> Option<Arc<AnyTlsSession>> {
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|s| !s.is_closed());
+        sessions.iter().min_by_key(|s| s.active_streams()).cloned()
     }
 }
 
@@ -1956,10 +2396,9 @@ impl AnyTlsClientPool {
         Fut: Future<Output = Result<S>>,
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        self.cleanup_idle();
-
-        // Prefer an existing healthy session with the fewest active streams.
-        if let Some(best) = self.inner.pick_best_session() {
+        // Fast path: prune dead sessions and select least-loaded live session
+        // in a single `sessions` lock pass (background reaper handles idle expiry).
+        if let Some(best) = self.inner.pick_best_session_pruning_closed() {
             return Ok(best);
         }
 
@@ -1969,7 +2408,7 @@ impl AnyTlsClientPool {
 
         // Re-check after acquiring the dial gate in case another caller just
         // established a healthy session.
-        if let Some(best) = self.inner.pick_best_session() {
+        if let Some(best) = self.inner.pick_best_session_pruning_closed() {
             return Ok(best);
         }
 
@@ -2497,5 +2936,83 @@ mod tests {
         let mut got = Vec::new();
         stream.read_to_end(&mut got).await.unwrap();
         assert_eq!(got, b"after-empty-psh");
+    }
+
+    #[tokio::test]
+    async fn full_duplex_multiplexed_vectored_write_and_4way_mru() {
+        // Small duplex buffer verifies the single-task driver never deadlocks
+        // when multiple streams read and write concurrently in both directions.
+        let (client_io, server_io) = tokio::io::duplex(4 * 1024);
+        let padding = Arc::new(PaddingScheme::default_scheme());
+        let client = Arc::new(AnyTlsSession::new_client(client_io, Arc::clone(&padding)));
+        let server = AnyTlsSession::new_server(server_io, padding);
+        let mut accept_rx = server.take_accept_rx().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..4 {
+                let (_target, mut stream) = accept_rx.recv().await.unwrap();
+                handlers.push(tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    loop {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        if n == 0 {
+                            break;
+                        }
+                        stream.write_all(&buf[..n]).await.unwrap();
+                    }
+                    stream.shutdown().await.unwrap();
+                }));
+            }
+            for h in handlers {
+                h.await.unwrap();
+            }
+            drop(server);
+        });
+
+        let mut client_tasks = Vec::new();
+        for idx in 0..4u8 {
+            let c = Arc::clone(&client);
+            client_tasks.push(tokio::spawn(async move {
+                let target = Target {
+                    host: Host::Name(format!("s{idx}.example.test")),
+                    port: 443,
+                };
+                let mut stream = c.open_stream(&target).await.unwrap();
+                assert!(stream.is_write_vectored());
+
+                // Exercise `poll_write_vectored` coalescing multiple IoSlices into one frame.
+                let part_a = vec![idx.wrapping_add(1); 12_000];
+                let part_b = vec![idx.wrapping_add(11); 24_000];
+                let mut expected = Vec::with_capacity(part_a.len() + part_b.len());
+                expected.extend_from_slice(&part_a);
+                expected.extend_from_slice(&part_b);
+
+                let mut written = 0usize;
+                while written < expected.len() {
+                    let (s1, s2) = if written < part_a.len() {
+                        (&part_a[written..], &part_b[..])
+                    } else {
+                        (&[][..], &part_b[written - part_a.len()..])
+                    };
+                    let bufs = [io::IoSlice::new(s1), io::IoSlice::new(s2)];
+                    let n = stream.write_vectored(&bufs).await.unwrap();
+                    assert!(n > 0);
+                    written += n;
+                }
+                stream.shutdown().await.unwrap();
+
+                let mut got = Vec::new();
+                stream.read_to_end(&mut got).await.unwrap();
+                assert_eq!(got, expected);
+            }));
+        }
+
+        for t in client_tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(client.active_streams(), 0);
+        drop(client);
+        server_task.await.unwrap();
     }
 }

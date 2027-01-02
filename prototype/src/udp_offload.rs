@@ -18,6 +18,119 @@ pub const DEFAULT_BATCH_SIZE: usize = 32;
 
 const UNSPECIFIED_ADDR: SocketAddr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
 
+/// Maximum total UDP payload bytes for a single GSO `sendmsg(2)` call.
+/// IPv6 header (40) + UDP header (8) = 48 bytes; `65_535 - 48 = 65_487` fits
+/// both IPv4 and IPv6 without triggering `EMSGSIZE`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_GSO_TOTAL_BYTES: usize = 65_487;
+
+/// Computes a 64-byte cache-line-aligned slot stride that avoids exact 4 KiB
+/// multiples to prevent L1d/L2 cache-set aliasing across consecutive batch slots.
+#[inline]
+fn compute_slot_stride(slot_size: usize) -> usize {
+    let slot_size = slot_size.max(1);
+    let mut stride = slot_size.checked_add(63).expect("slot stride overflow") & !63;
+    if stride % 4096 == 0 {
+        stride = stride.checked_add(64).expect("slot stride overflow");
+    }
+    stride
+}
+
+/// Computes the longest leading prefix of `payloads` eligible for scatter-gather
+/// `UDP_SEGMENT` GSO coalescing without altering wire datagram boundaries.
+///
+/// Returns `Some((count, segment_size, total_bytes))` when `count >= 2`,
+/// `payloads[0..count - 1]` all have length `segment_size` (`1..=u16::MAX`),
+/// `payloads[count - 1]` has length `1..=segment_size`, `count <= MAX_GSO_SEGMENTS`,
+/// and `total_bytes <= MAX_GSO_TOTAL_BYTES`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn compute_gso_run(payloads: &[&[u8]]) -> Option<(usize, u16, usize)> {
+    if payloads.len() < 2 {
+        return None;
+    }
+    let seg_len = payloads[0].len();
+    if seg_len == 0 || seg_len > u16::MAX as usize || seg_len > MAX_GSO_TOTAL_BYTES {
+        return None;
+    }
+    let max_count = payloads.len().min(MAX_GSO_SEGMENTS);
+    let mut total_bytes = seg_len;
+    let mut count = 1usize;
+
+    for payload in &payloads[1..max_count] {
+        let len = payload.len();
+        if len == 0 || len > seg_len {
+            break;
+        }
+        if total_bytes + len > MAX_GSO_TOTAL_BYTES {
+            break;
+        }
+        total_bytes += len;
+        count += 1;
+        if len < seg_len {
+            // A shorter trailing segment must terminate the GSO burst.
+            break;
+        }
+    }
+
+    if count >= 2 {
+        Some((count, seg_len as u16, total_bytes))
+    } else {
+        None
+    }
+}
+
+/// Heap-allocated buffer owned by raw pointer rather than `Box<[T]>` so moving
+/// [`RecvBatch`] or [`SendBatch`] by value or taking `&mut self` never retags
+/// or invalidates cached raw pointers in `iovec` / `mmsghdr`.
+struct RawBuf<T> {
+    ptr: std::ptr::NonNull<T>,
+    len: usize,
+}
+
+// SAFETY: `RawBuf<T>` has exclusive ownership of its heap allocation, matching `Box<[T]>`.
+unsafe impl<T: Send> Send for RawBuf<T> {}
+// SAFETY: Shared references only permit shared reads when `T: Sync`.
+unsafe impl<T: Sync> Sync for RawBuf<T> {}
+
+impl<T> RawBuf<T> {
+    fn from_boxed_slice(boxed: Box<[T]>) -> Self {
+        let len = boxed.len();
+        let raw = Box::into_raw(boxed) as *mut T;
+        // SAFETY: `Box::into_raw` is always non-null (even for zero-length slices).
+        let ptr = unsafe { std::ptr::NonNull::new_unchecked(raw) };
+        Self { ptr, len }
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const T {
+        self.ptr.as_ptr()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut T {
+        self.ptr.as_ptr()
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[inline]
+    fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: `self.ptr` points to `self.len` valid elements exclusively owned by `self`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+}
+
+impl<T> Drop for RawBuf<T> {
+    fn drop(&mut self) {
+        let slice = std::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), self.len);
+        // SAFETY: `slice` was produced by `Box::into_raw` with the exact same `len`
+        // and has not been freed yet.
+        unsafe {
+            drop(Box::from_raw(slice));
+        }
+    }
+}
+
 /// Runtime UDP offload capabilities supported by the host kernel.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct UdpOffloadCapabilities {
@@ -153,8 +266,8 @@ pub struct RecvBatch {
     inner: imp::RecvBatchInner,
 }
 
-// SAFETY: On Linux, raw pointers inside `inner` (`_iovs`/`msgs`) only point
-// into owned heap `Box<[_]>` buffers that are never reallocated and are only
+// SAFETY: On Linux, raw pointers inside `inner` (`_iovs`/`msgs_*`) only point
+// into owned heap `RawBuf` buffers that are never reallocated and are only
 // accessed through `&mut self`.
 #[cfg(target_os = "linux")]
 unsafe impl Send for RecvBatch {}
@@ -223,6 +336,7 @@ impl RecvBatch {
         loop {
             socket.readable().await?;
             match self.try_recv_from(socket) {
+                Ok(0) => continue,
                 Ok(n) => return Ok(n),
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
                 Err(err) => return Err(err),
@@ -250,7 +364,7 @@ pub struct SendBatch {
 }
 
 // SAFETY: On Linux, raw pointers inside `inner` (`msgs`/`iovs`) only reference
-// owned heap `Box<[_]>` buffers (or caller packet slices for the duration of a
+// owned heap `RawBuf` buffers (or caller packet slices for the duration of a
 // single `&mut self` syscall) and are only accessed through `&mut self`.
 #[cfg(target_os = "linux")]
 unsafe impl Send for SendBatch {}
@@ -284,6 +398,25 @@ impl SendBatch {
         packets: &[(&[u8], SocketAddr)],
     ) -> io::Result<usize> {
         self.inner.try_send_to(socket, packets)
+    }
+
+    /// Attempts a non-blocking batched send of up to `self.capacity()`
+    /// datagrams to a single destination address `dst`.
+    ///
+    /// On Linux, encodes `dst` once and attempts scatter-gather `UDP_SEGMENT`
+    /// (GSO) coalescing for contiguous equal-length segments, falling back
+    /// per-socket to `sendmmsg(2)` on `EIO`/`EINVAL`/`EOPNOTSUPP`.
+    ///
+    /// Returns the number of datagrams sent (`1..=min(payloads.len(), self.capacity())`),
+    /// `Ok(0)` if `payloads` is empty, or `Err(WouldBlock)` if the socket is not
+    /// currently writable.
+    pub fn try_send_to_same(
+        &mut self,
+        socket: &tokio::net::UdpSocket,
+        dst: SocketAddr,
+        payloads: &[&[u8]],
+    ) -> io::Result<usize> {
+        self.inner.try_send_to_same(socket, dst, payloads)
     }
 
     /// Attempts a non-blocking batched send of up to `self.capacity()`
@@ -385,8 +518,9 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        DEFAULT_GSO_SEGMENT_SIZE, MAX_GSO_SEGMENTS, RecvGroBatch, UNSPECIFIED_ADDR,
-        UdpOffloadCapabilities, UdpOffloadConfig, send_chunked_fallback,
+        DEFAULT_GSO_SEGMENT_SIZE, MAX_GSO_SEGMENTS, RawBuf, RecvGroBatch, UNSPECIFIED_ADDR,
+        UdpOffloadCapabilities, UdpOffloadConfig, compute_gso_run, compute_slot_stride,
+        send_chunked_fallback,
     };
 
     // Linux <linux/udp.h> constants.
@@ -459,7 +593,28 @@ mod imp {
     fn is_gso_unsupported_err(err: &io::Error) -> bool {
         matches!(
             err.raw_os_error(),
-            Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP)
+            Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOSYS)
+        )
+    }
+
+    fn is_gso_local_fallback_err(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(
+                libc::EIO
+                    | libc::EINVAL
+                    | libc::ENOPROTOOPT
+                    | libc::EOPNOTSUPP
+                    | libc::ENOSYS
+                    | libc::EMSGSIZE
+            )
+        )
+    }
+
+    fn is_gso_permanently_unsupported_err(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOSYS)
         )
     }
 
@@ -479,22 +634,24 @@ mod imp {
 
         let max_batch = (segment_size as usize).saturating_mul(MAX_GSO_SEGMENTS);
         let mut total_sent = 0usize;
+        let mut use_gso = true;
         for batch in payload.chunks(max_batch) {
             if batch.len() <= segment_size as usize {
                 total_sent += socket.send_to(batch, dst)?;
                 continue;
             }
-            if GSO_DISABLED.load(Ordering::Relaxed) {
+            if !use_gso || GSO_DISABLED.load(Ordering::Relaxed) {
                 total_sent += send_chunked_fallback(socket, dst, batch, segment_size)?;
                 continue;
             }
             match sendmsg_gso(socket.as_raw_fd(), dst, batch, segment_size) {
                 Ok(n) => total_sent += n,
                 Err(err) if is_gso_unsupported_err(&err) => {
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::EIO)
-                    ) {
+                    use_gso = false;
+                    // Only disable GSO process-wide when the kernel lacks GSO
+                    // support; a per-NIC/per-route EIO or EINVAL must not poison
+                    // healthy interfaces.
+                    if is_gso_permanently_unsupported_err(&err) {
                         GSO_DISABLED.store(true, Ordering::Relaxed);
                     }
                     total_sent += send_chunked_fallback(socket, dst, batch, segment_size)?;
@@ -511,8 +668,8 @@ mod imp {
         payload: &[u8],
         segment_size: u16,
     ) -> io::Result<usize> {
-        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
-        let addr_len = socket_addr_to_storage(dst, &mut storage);
+        let mut storage: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::uninit();
+        let addr_len = unsafe { socket_addr_to_storage_raw(dst, storage.as_mut_ptr()) };
 
         let mut iov = libc::iovec {
             iov_base: payload.as_ptr() as *mut libc::c_void,
@@ -526,10 +683,10 @@ mod imp {
         let mut cmsg_buf = CmsgBuf::<64> { bytes: [0u8; 64] };
 
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-        msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
+        msg.msg_name = storage.as_mut_ptr().cast();
         msg.msg_namelen = addr_len;
         msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iovlen = 1 as _;
         msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() }.cast();
         msg.msg_controllen = cmsg_space as _;
 
@@ -555,8 +712,63 @@ mod imp {
         }
     }
 
+    /// Non-blocking scatter-gather `sendmsg(2)` with `UDP_SEGMENT` cmsg.
+    ///
+    /// # Safety
+    /// `storage_ptr` must be valid for reads of `addr_len` bytes, and `iovs_ptr`
+    /// must point to `iov_len` initialized `libc::iovec` entries whose buffers
+    /// remain valid for the duration of this call.
+    unsafe fn sendmsg_gso_iov_nonblock(
+        socket: &tokio::net::UdpSocket,
+        storage_ptr: *const libc::sockaddr_storage,
+        addr_len: libc::socklen_t,
+        iovs_ptr: *mut libc::iovec,
+        iov_len: usize,
+        segment_size: u16,
+    ) -> io::Result<usize> {
+        let cmsg_space = unsafe { libc::CMSG_SPACE(mem::size_of::<u16>() as u32) } as usize;
+        if cmsg_space > 64 {
+            return Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+        }
+        let mut cmsg_buf = CmsgBuf::<64> { bytes: [0u8; 64] };
+
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_name = storage_ptr as *mut libc::c_void;
+        msg.msg_namelen = addr_len;
+        msg.msg_iov = iovs_ptr;
+        msg.msg_iovlen = iov_len as _;
+        msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() }.cast();
+        msg.msg_controllen = cmsg_space as _;
+
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if cmsg.is_null() {
+                return Err(io::Error::from_raw_os_error(libc::ENOPROTOOPT));
+            }
+            (*cmsg).cmsg_level = SOL_UDP;
+            (*cmsg).cmsg_type = UDP_SEGMENT;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<u16>() as u32) as _;
+            ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>(), segment_size);
+        }
+
+        let fd = socket.as_raw_fd();
+        socket.try_io(tokio::io::Interest::WRITABLE, || {
+            loop {
+                let ret = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT as _) };
+                if ret >= 0 {
+                    return Ok(ret as usize);
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+        })
+    }
+
     pub fn recv_gro_batch(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<RecvGroBatch> {
-        let mut storage: libc::sockaddr_storage = unsafe { mem::zeroed() };
+        let mut storage: MaybeUninit<libc::sockaddr_storage> = MaybeUninit::uninit();
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr().cast(),
             iov_len: buf.len(),
@@ -564,10 +776,10 @@ mod imp {
         let mut cmsg_buf = CmsgBuf::<128> { bytes: [0u8; 128] };
 
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
-        msg.msg_name = (&mut storage as *mut libc::sockaddr_storage).cast();
+        msg.msg_name = storage.as_mut_ptr().cast();
         msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
-        msg.msg_iovlen = 1;
+        msg.msg_iovlen = 1 as _;
         msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() }.cast();
         msg.msg_controllen = 128 as _;
 
@@ -594,7 +806,7 @@ mod imp {
             }
         }
 
-        let peer = storage_to_socket_addr(&storage)?;
+        let peer = unsafe { storage_to_socket_addr(storage.as_ptr(), msg.msg_namelen as usize) }?;
         Ok(RecvGroBatch {
             bytes,
             segment_size,
@@ -602,9 +814,14 @@ mod imp {
         })
     }
 
-    fn socket_addr_to_storage(
+    /// Writes `addr` into `storage` and returns its `socklen_t`.
+    ///
+    /// # Safety
+    /// `storage` must be properly aligned and valid for writes of
+    /// `size_of::<libc::sockaddr_storage>()` bytes.
+    unsafe fn socket_addr_to_storage_raw(
         addr: SocketAddr,
-        storage: &mut libc::sockaddr_storage,
+        storage: *mut libc::sockaddr_storage,
     ) -> libc::socklen_t {
         match addr {
             SocketAddr::V4(v4) => {
@@ -617,7 +834,7 @@ mod imp {
                     sin_zero: [0; 8],
                 };
                 unsafe {
-                    ptr::write((storage as *mut libc::sockaddr_storage).cast(), sa);
+                    ptr::write(storage.cast::<libc::sockaddr_in>(), sa);
                 }
                 mem::size_of::<libc::sockaddr_in>() as libc::socklen_t
             }
@@ -632,20 +849,41 @@ mod imp {
                     sin6_scope_id: v6.scope_id(),
                 };
                 unsafe {
-                    ptr::write((storage as *mut libc::sockaddr_storage).cast(), sa);
+                    ptr::write(storage.cast::<libc::sockaddr_in6>(), sa);
                 }
                 mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t
             }
         }
     }
 
-    fn storage_to_socket_addr(storage: &libc::sockaddr_storage) -> io::Result<SocketAddr> {
-        match storage.ss_family as libc::c_int {
+    /// Parses a kernel-written `sockaddr_storage` with explicit `namelen` validation.
+    ///
+    /// # Safety
+    /// `storage` must be valid for reads of at least `namelen` initialized bytes
+    /// (up to `size_of::<libc::sockaddr_storage>()`).
+    unsafe fn storage_to_socket_addr(
+        storage: *const libc::sockaddr_storage,
+        namelen: usize,
+    ) -> io::Result<SocketAddr> {
+        if namelen < mem::size_of::<libc::sa_family_t>() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated socket address family in recvmsg",
+            ));
+        }
+        let family = unsafe { ptr::addr_of!((*storage).ss_family).read() } as libc::c_int;
+        match family {
             libc::AF_INET => {
+                if namelen < mem::size_of::<libc::sockaddr_in>() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated AF_INET socket address in recvmsg",
+                    ));
+                }
                 let mut sa: MaybeUninit<libc::sockaddr_in> = MaybeUninit::uninit();
                 let sa = unsafe {
                     ptr::copy_nonoverlapping(
-                        (storage as *const libc::sockaddr_storage).cast::<u8>(),
+                        storage.cast::<u8>(),
                         sa.as_mut_ptr().cast::<u8>(),
                         mem::size_of::<libc::sockaddr_in>(),
                     );
@@ -656,10 +894,16 @@ mod imp {
                 Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)))
             }
             libc::AF_INET6 => {
+                if namelen < mem::size_of::<libc::sockaddr_in6>() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated AF_INET6 socket address in recvmsg",
+                    ));
+                }
                 let mut sa: MaybeUninit<libc::sockaddr_in6> = MaybeUninit::uninit();
                 let sa = unsafe {
                     ptr::copy_nonoverlapping(
-                        (storage as *const libc::sockaddr_storage).cast::<u8>(),
+                        storage.cast::<u8>(),
                         sa.as_mut_ptr().cast::<u8>(),
                         mem::size_of::<libc::sockaddr_in6>(),
                     );
@@ -681,69 +925,114 @@ mod imp {
         }
     }
 
+    #[derive(Clone, Copy)]
+    struct RecvMeta {
+        slot: usize,
+        len: usize,
+        addr: SocketAddr,
+    }
+
     pub(super) struct RecvBatchInner {
-        msgs: Box<[libc::mmsghdr]>,
-        _iovs: Box<[libc::iovec]>,
-        storages: Box<[libc::sockaddr_storage]>,
-        buf: Box<[u8]>,
-        addrs: Box<[SocketAddr]>,
+        // Drop order: header slices -> `_iovs` -> backing `RawBuf`s (`storages`, `buf`).
+        msgs_unconnected: Box<[libc::mmsghdr]>,
+        msgs_connected: Box<[libc::mmsghdr]>,
+        _iovs: RawBuf<libc::iovec>,
+        storages: RawBuf<MaybeUninit<libc::sockaddr_storage>>,
+        buf: RawBuf<MaybeUninit<u8>>,
+        meta: Box<[RecvMeta]>,
         slot_size: usize,
+        slot_stride: usize,
         capacity: usize,
         count: usize,
-        dirty_count: usize,
-        connected_mode: bool,
+        dirty_unconnected: usize,
+        dirty_connected: usize,
     }
 
     impl RecvBatchInner {
         pub(super) fn new(batch_size: usize, slot_size: usize) -> Self {
             let capacity = batch_size.clamp(1, libc::c_uint::MAX as usize);
             let slot_size = slot_size.max(1);
+            let slot_stride = compute_slot_stride(slot_size);
             let total_bytes = capacity
-                .checked_mul(slot_size)
+                .checked_mul(slot_stride)
                 .expect("RecvBatch buffer size overflow");
 
-            let mut buf = vec![0u8; total_bytes].into_boxed_slice();
-            let mut storages: Box<[libc::sockaddr_storage]> = (0..capacity)
+            let mut buf = RawBuf::from_boxed_slice(Box::new_uninit_slice(total_bytes));
+            let mut storages = RawBuf::from_boxed_slice(Box::new_uninit_slice(capacity));
+            let mut iovs = RawBuf::from_boxed_slice(
+                (0..capacity)
+                    .map(|_| unsafe { mem::zeroed::<libc::iovec>() })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
+            let mut msgs_unconnected: Box<[libc::mmsghdr]> = (0..capacity)
                 .map(|_| unsafe { mem::zeroed() })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
-            let mut iovs: Box<[libc::iovec]> = (0..capacity)
+            let mut msgs_connected: Box<[libc::mmsghdr]> = (0..capacity)
                 .map(|_| unsafe { mem::zeroed() })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
-            let mut msgs: Box<[libc::mmsghdr]> = (0..capacity)
-                .map(|_| unsafe { mem::zeroed() })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            let addrs = vec![UNSPECIFIED_ADDR; capacity].into_boxed_slice();
+            let meta = vec![
+                RecvMeta {
+                    slot: 0,
+                    len: 0,
+                    addr: UNSPECIFIED_ADDR,
+                };
+                capacity
+            ]
+            .into_boxed_slice();
 
+            let buf_ptr = buf.as_mut_ptr();
+            let storages_ptr = storages.as_mut_ptr();
+            let iovs_ptr = iovs.as_mut_ptr();
             let storage_len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
             for i in 0..capacity {
-                iovs[i].iov_base = unsafe { buf.as_mut_ptr().add(i * slot_size) }.cast();
-                iovs[i].iov_len = slot_size;
+                // SAFETY: `i < capacity`; `buf` has `capacity * slot_stride` elements,
+                // `storages` and `iovs` have `capacity` elements, and all three are
+                // owned by `RawBuf` so moving `self` never invalidates these pointers.
+                unsafe {
+                    let iov = iovs_ptr.add(i);
+                    iov.write(libc::iovec {
+                        iov_base: buf_ptr.add(i * slot_stride).cast(),
+                        iov_len: slot_size,
+                    });
 
-                let hdr = &mut msgs[i].msg_hdr;
-                hdr.msg_name = unsafe { storages.as_mut_ptr().add(i) }.cast();
-                hdr.msg_namelen = storage_len;
-                hdr.msg_iov = unsafe { iovs.as_mut_ptr().add(i) };
-                hdr.msg_iovlen = 1 as _;
-                hdr.msg_control = ptr::null_mut();
-                hdr.msg_controllen = 0 as _;
-                hdr.msg_flags = 0;
-                msgs[i].msg_len = 0;
+                    let hdr_unconn = &mut msgs_unconnected[i].msg_hdr;
+                    hdr_unconn.msg_name = storages_ptr.add(i).cast();
+                    hdr_unconn.msg_namelen = storage_len;
+                    hdr_unconn.msg_iov = iov;
+                    hdr_unconn.msg_iovlen = 1 as _;
+                    hdr_unconn.msg_control = ptr::null_mut();
+                    hdr_unconn.msg_controllen = 0 as _;
+                    hdr_unconn.msg_flags = 0;
+                    msgs_unconnected[i].msg_len = 0;
+
+                    let hdr_conn = &mut msgs_connected[i].msg_hdr;
+                    hdr_conn.msg_name = ptr::null_mut();
+                    hdr_conn.msg_namelen = 0;
+                    hdr_conn.msg_iov = iov;
+                    hdr_conn.msg_iovlen = 1 as _;
+                    hdr_conn.msg_control = ptr::null_mut();
+                    hdr_conn.msg_controllen = 0 as _;
+                    hdr_conn.msg_flags = 0;
+                    msgs_connected[i].msg_len = 0;
+                }
             }
 
             Self {
-                msgs,
+                msgs_unconnected,
+                msgs_connected,
                 _iovs: iovs,
                 storages,
                 buf,
-                addrs,
+                meta,
                 slot_size,
+                slot_stride,
                 capacity,
                 count: 0,
-                dirty_count: 0,
-                connected_mode: false,
+                dirty_unconnected: 0,
+                dirty_connected: 0,
             }
         }
 
@@ -764,81 +1053,123 @@ mod imp {
                 "packet index {index} out of bounds for batch len {}",
                 self.count
             );
-            let start = index * self.slot_size;
-            let len = (self.msgs[index].msg_len as usize).min(self.slot_size);
-            &self.buf[start..start + len]
+            let meta = self.meta[index];
+            let start = meta.slot * self.slot_stride;
+            // SAFETY: `recvmmsg` wrote `meta.len <= self.slot_size <= self.slot_stride`
+            // initialized bytes into `self.buf[start..start + meta.len]`.
+            unsafe {
+                std::slice::from_raw_parts(self.buf.as_ptr().add(start).cast::<u8>(), meta.len)
+            }
         }
 
         #[inline]
         pub(super) fn packet(&self, index: usize) -> (&[u8], SocketAddr) {
-            (self.payload(index), self.addrs[index])
+            assert!(
+                index < self.count,
+                "packet index {index} out of bounds for batch len {}",
+                self.count
+            );
+            let meta = self.meta[index];
+            let start = meta.slot * self.slot_stride;
+            // SAFETY: `recvmmsg` wrote `meta.len <= self.slot_size <= self.slot_stride`
+            // initialized bytes into `self.buf[start..start + meta.len]`.
+            let payload = unsafe {
+                std::slice::from_raw_parts(self.buf.as_ptr().add(start).cast::<u8>(), meta.len)
+            };
+            (payload, meta.addr)
         }
 
         pub(super) fn try_recv_from(
             &mut self,
             socket: &tokio::net::UdpSocket,
         ) -> io::Result<usize> {
-            let storage_len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            if self.connected_mode {
-                for i in 0..self.capacity {
-                    let hdr = &mut self.msgs[i].msg_hdr;
-                    hdr.msg_name = unsafe { self.storages.as_mut_ptr().add(i) }.cast();
-                    hdr.msg_namelen = storage_len;
-                    hdr.msg_flags = 0;
-                    self.msgs[i].msg_len = 0;
+            if self.dirty_unconnected > 0 {
+                let storage_len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                for mmsg in &mut self.msgs_unconnected[..self.dirty_unconnected] {
+                    mmsg.msg_hdr.msg_namelen = storage_len;
+                    mmsg.msg_hdr.msg_flags = 0;
+                    mmsg.msg_len = 0;
                 }
-                self.connected_mode = false;
-                self.dirty_count = 0;
-            } else if self.dirty_count > 0 {
-                for i in 0..self.dirty_count {
-                    let hdr = &mut self.msgs[i].msg_hdr;
-                    hdr.msg_namelen = storage_len;
-                    hdr.msg_flags = 0;
-                    self.msgs[i].msg_len = 0;
-                }
-                self.dirty_count = 0;
+                self.dirty_unconnected = 0;
             }
             self.count = 0;
 
-            let n = self.recvmmsg_raw(socket)?;
-            self.dirty_count = n;
+            let n =
+                match Self::recvmmsg_raw(socket, self.msgs_unconnected.as_mut_ptr(), self.capacity)
+                {
+                    Ok(n) => n.min(self.capacity),
+                    Err(err) => {
+                        if err.kind() != io::ErrorKind::WouldBlock {
+                            self.dirty_unconnected = self.capacity;
+                        }
+                        return Err(err);
+                    }
+                };
+            self.dirty_unconnected = n;
+
+            let mut valid = 0usize;
             for i in 0..n {
-                self.addrs[i] = storage_to_socket_addr(&self.storages[i])?;
+                let namelen = self.msgs_unconnected[i].msg_hdr.msg_namelen as usize;
+                let Ok(addr) = (unsafe {
+                    storage_to_socket_addr(
+                        self.storages
+                            .as_ptr()
+                            .add(i)
+                            .cast::<libc::sockaddr_storage>(),
+                        namelen,
+                    )
+                }) else {
+                    continue;
+                };
+                let len = (self.msgs_unconnected[i].msg_len as usize).min(self.slot_size);
+                self.meta[valid] = RecvMeta { slot: i, len, addr };
+                valid += 1;
             }
-            self.count = n;
-            Ok(n)
+            self.count = valid;
+            Ok(valid)
         }
 
         pub(super) fn try_recv(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
-            if !self.connected_mode {
-                for i in 0..self.capacity {
-                    let hdr = &mut self.msgs[i].msg_hdr;
-                    hdr.msg_name = ptr::null_mut();
-                    hdr.msg_namelen = 0;
-                    hdr.msg_flags = 0;
-                    self.msgs[i].msg_len = 0;
+            if self.dirty_connected > 0 {
+                for mmsg in &mut self.msgs_connected[..self.dirty_connected] {
+                    mmsg.msg_hdr.msg_flags = 0;
+                    mmsg.msg_len = 0;
                 }
-                self.connected_mode = true;
-                self.dirty_count = 0;
-            } else if self.dirty_count > 0 {
-                for i in 0..self.dirty_count {
-                    self.msgs[i].msg_hdr.msg_flags = 0;
-                    self.msgs[i].msg_len = 0;
-                }
-                self.dirty_count = 0;
+                self.dirty_connected = 0;
             }
             self.count = 0;
 
-            let n = self.recvmmsg_raw(socket)?;
-            self.dirty_count = n;
+            let n =
+                match Self::recvmmsg_raw(socket, self.msgs_connected.as_mut_ptr(), self.capacity) {
+                    Ok(n) => n.min(self.capacity),
+                    Err(err) => {
+                        if err.kind() != io::ErrorKind::WouldBlock {
+                            self.dirty_connected = self.capacity;
+                        }
+                        return Err(err);
+                    }
+                };
+            self.dirty_connected = n;
+
+            for i in 0..n {
+                let len = (self.msgs_connected[i].msg_len as usize).min(self.slot_size);
+                self.meta[i] = RecvMeta {
+                    slot: i,
+                    len,
+                    addr: UNSPECIFIED_ADDR,
+                };
+            }
             self.count = n;
             Ok(n)
         }
 
-        fn recvmmsg_raw(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
+        fn recvmmsg_raw(
+            socket: &tokio::net::UdpSocket,
+            msgs_ptr: *mut libc::mmsghdr,
+            capacity: usize,
+        ) -> io::Result<usize> {
             let fd = socket.as_raw_fd();
-            let cap = self.capacity as libc::c_uint;
-            let msgs_ptr = self.msgs.as_mut_ptr();
+            let cap = capacity as libc::c_uint;
             socket.try_io(tokio::io::Interest::READABLE, || {
                 loop {
                     let ret = unsafe {
@@ -861,38 +1192,46 @@ mod imp {
     }
 
     pub(super) struct SendBatchInner {
+        // Drop order: `msgs` -> backing `RawBuf`s (`iovs`, `storages`).
         msgs: Box<[libc::mmsghdr]>,
-        iovs: Box<[libc::iovec]>,
-        storages: Box<[libc::sockaddr_storage]>,
+        iovs: RawBuf<libc::iovec>,
+        storages: RawBuf<MaybeUninit<libc::sockaddr_storage>>,
         capacity: usize,
+        gso_failed_fds: [RawFd; 4],
+        gso_failed_next: usize,
     }
 
     impl SendBatchInner {
         pub(super) fn new(batch_size: usize) -> Self {
             let capacity = batch_size.clamp(1, libc::c_uint::MAX as usize);
-            let mut storages: Box<[libc::sockaddr_storage]> = (0..capacity)
-                .map(|_| unsafe { mem::zeroed() })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
-            let mut iovs: Box<[libc::iovec]> = (0..capacity)
-                .map(|_| unsafe { mem::zeroed() })
-                .collect::<Vec<_>>()
-                .into_boxed_slice();
+            let mut storages = RawBuf::from_boxed_slice(Box::new_uninit_slice(capacity));
+            let mut iovs = RawBuf::from_boxed_slice(
+                (0..capacity)
+                    .map(|_| unsafe { mem::zeroed::<libc::iovec>() })
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+            );
             let mut msgs: Box<[libc::mmsghdr]> = (0..capacity)
                 .map(|_| unsafe { mem::zeroed() })
                 .collect::<Vec<_>>()
                 .into_boxed_slice();
 
+            let storages_ptr = storages.as_mut_ptr();
+            let iovs_ptr = iovs.as_mut_ptr();
             for i in 0..capacity {
-                let hdr = &mut msgs[i].msg_hdr;
-                hdr.msg_name = unsafe { storages.as_mut_ptr().add(i) }.cast();
-                hdr.msg_namelen = 0;
-                hdr.msg_iov = unsafe { iovs.as_mut_ptr().add(i) };
-                hdr.msg_iovlen = 1 as _;
-                hdr.msg_control = ptr::null_mut();
-                hdr.msg_controllen = 0 as _;
-                hdr.msg_flags = 0;
-                msgs[i].msg_len = 0;
+                // SAFETY: `i < capacity`; `storages` and `iovs` are `RawBuf`-owned
+                // heap allocations so moving `self` never invalidates these pointers.
+                unsafe {
+                    let hdr = &mut msgs[i].msg_hdr;
+                    hdr.msg_name = storages_ptr.add(i).cast();
+                    hdr.msg_namelen = 0;
+                    hdr.msg_iov = iovs_ptr.add(i);
+                    hdr.msg_iovlen = 1 as _;
+                    hdr.msg_control = ptr::null_mut();
+                    hdr.msg_controllen = 0 as _;
+                    hdr.msg_flags = 0;
+                    msgs[i].msg_len = 0;
+                }
             }
 
             Self {
@@ -900,12 +1239,26 @@ mod imp {
                 iovs,
                 storages,
                 capacity,
+                gso_failed_fds: [-1; 4],
+                gso_failed_next: 0,
             }
         }
 
         #[inline]
         pub(super) fn capacity(&self) -> usize {
             self.capacity
+        }
+
+        #[inline]
+        fn is_gso_failed_fd(&self, fd: RawFd) -> bool {
+            self.gso_failed_fds.contains(&fd)
+        }
+
+        fn record_gso_failed_fd(&mut self, fd: RawFd) {
+            if !self.gso_failed_fds.contains(&fd) {
+                self.gso_failed_fds[self.gso_failed_next] = fd;
+                self.gso_failed_next = (self.gso_failed_next + 1) % self.gso_failed_fds.len();
+            }
         }
 
         pub(super) fn try_send_to(
@@ -918,12 +1271,110 @@ mod imp {
                 return Ok(0);
             }
 
+            let iovs_ptr = self.iovs.as_mut_ptr();
+            let storages_ptr = self.storages.as_mut_ptr();
+            let mut prev: Option<(SocketAddr, *mut libc::c_void, libc::socklen_t)> = None;
+
             for (i, &(payload, dst)) in packets.iter().take(n).enumerate() {
-                self.iovs[i].iov_base = payload.as_ptr() as *mut libc::c_void;
-                self.iovs[i].iov_len = payload.len();
-                let addr_len = socket_addr_to_storage(dst, &mut self.storages[i]);
+                unsafe {
+                    iovs_ptr.add(i).write(libc::iovec {
+                        iov_base: payload.as_ptr() as *mut libc::c_void,
+                        iov_len: payload.len(),
+                    });
+                }
+                let (name_ptr, addr_len) = match prev {
+                    Some((prev_dst, prev_ptr, prev_len)) if prev_dst == dst => (prev_ptr, prev_len),
+                    _ => {
+                        let slot_ptr =
+                            unsafe { storages_ptr.add(i).cast::<libc::sockaddr_storage>() };
+                        let len = unsafe { socket_addr_to_storage_raw(dst, slot_ptr) };
+                        let ptr = slot_ptr.cast::<libc::c_void>();
+                        prev = Some((dst, ptr, len));
+                        (ptr, len)
+                    }
+                };
                 let hdr = &mut self.msgs[i].msg_hdr;
-                hdr.msg_name = (&mut self.storages[i] as *mut libc::sockaddr_storage).cast();
+                hdr.msg_name = name_ptr;
+                hdr.msg_namelen = addr_len;
+                hdr.msg_flags = 0;
+                self.msgs[i].msg_len = 0;
+            }
+
+            self.sendmmsg_raw(socket, n)
+        }
+
+        pub(super) fn try_send_to_same(
+            &mut self,
+            socket: &tokio::net::UdpSocket,
+            dst: SocketAddr,
+            payloads: &[&[u8]],
+        ) -> io::Result<usize> {
+            let n = payloads.len().min(self.capacity);
+            if n == 0 {
+                return Ok(0);
+            }
+
+            let storage0_ptr = self.storages.as_mut_ptr().cast::<libc::sockaddr_storage>();
+            let addr_len = unsafe { socket_addr_to_storage_raw(dst, storage0_ptr) };
+            let iovs_ptr = self.iovs.as_mut_ptr();
+            for (i, &payload) in payloads.iter().take(n).enumerate() {
+                unsafe {
+                    iovs_ptr.add(i).write(libc::iovec {
+                        iov_base: payload.as_ptr() as *mut libc::c_void,
+                        iov_len: payload.len(),
+                    });
+                }
+            }
+
+            let fd = socket.as_raw_fd();
+            if n >= 2
+                && super::capabilities().gso
+                && !GSO_DISABLED.load(Ordering::Relaxed)
+                && !self.is_gso_failed_fd(fd)
+            {
+                if let Some((gso_len, seg_size, total_bytes)) = compute_gso_run(&payloads[..n]) {
+                    match unsafe {
+                        sendmsg_gso_iov_nonblock(
+                            socket,
+                            storage0_ptr,
+                            addr_len,
+                            iovs_ptr,
+                            gso_len,
+                            seg_size,
+                        )
+                    } {
+                        Ok(bytes_sent) => {
+                            if bytes_sent >= total_bytes {
+                                return Ok(gso_len);
+                            }
+                            let mut acc = 0usize;
+                            let mut sent_pkts = 0usize;
+                            for payload in &payloads[..gso_len] {
+                                acc += payload.len();
+                                if acc <= bytes_sent {
+                                    sent_pkts += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            return Ok(sent_pkts.max(1));
+                        }
+                        Err(err) if is_gso_local_fallback_err(&err) => {
+                            if is_gso_permanently_unsupported_err(&err) {
+                                GSO_DISABLED.store(true, Ordering::Relaxed);
+                            }
+                            self.record_gso_failed_fd(fd);
+                            // Fall through to `sendmmsg` below.
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
+            }
+
+            let name_ptr = self.storages.as_mut_ptr().cast::<libc::c_void>();
+            for i in 0..n {
+                let hdr = &mut self.msgs[i].msg_hdr;
+                hdr.msg_name = name_ptr;
                 hdr.msg_namelen = addr_len;
                 hdr.msg_flags = 0;
                 self.msgs[i].msg_len = 0;
@@ -942,9 +1393,14 @@ mod imp {
                 return Ok(0);
             }
 
+            let iovs_ptr = self.iovs.as_mut_ptr();
             for (i, &payload) in packets.iter().take(n).enumerate() {
-                self.iovs[i].iov_base = payload.as_ptr() as *mut libc::c_void;
-                self.iovs[i].iov_len = payload.len();
+                unsafe {
+                    iovs_ptr.add(i).write(libc::iovec {
+                        iov_base: payload.as_ptr() as *mut libc::c_void,
+                        iov_len: payload.len(),
+                    });
+                }
                 let hdr = &mut self.msgs[i].msg_hdr;
                 hdr.msg_name = ptr::null_mut();
                 hdr.msg_namelen = 0;
@@ -987,12 +1443,36 @@ mod imp {
 #[cfg(not(target_os = "linux"))]
 mod imp {
     use std::io;
+    use std::mem::MaybeUninit;
     use std::net::{SocketAddr, UdpSocket};
 
     use super::{
-        RecvGroBatch, UNSPECIFIED_ADDR, UdpOffloadCapabilities, UdpOffloadConfig,
-        send_chunked_fallback,
+        RawBuf, RecvGroBatch, UNSPECIFIED_ADDR, UdpOffloadCapabilities, UdpOffloadConfig,
+        compute_slot_stride, send_chunked_fallback,
     };
+
+    struct UninitSliceBuf<'a> {
+        buf: &'a mut [MaybeUninit<u8>],
+        written: usize,
+    }
+
+    unsafe impl bytes::BufMut for UninitSliceBuf<'_> {
+        #[inline]
+        fn remaining_mut(&self) -> usize {
+            self.buf.len() - self.written
+        }
+
+        #[inline]
+        unsafe fn advance_mut(&mut self, cnt: usize) {
+            debug_assert!(cnt <= self.remaining_mut());
+            self.written += cnt;
+        }
+
+        #[inline]
+        fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
+            bytes::buf::UninitSlice::uninit(&mut self.buf[self.written..])
+        }
+    }
 
     pub fn probe_capabilities() -> UdpOffloadCapabilities {
         UdpOffloadCapabilities::default()
@@ -1024,10 +1504,11 @@ mod imp {
     }
 
     pub(super) struct RecvBatchInner {
-        buf: Box<[u8]>,
+        buf: RawBuf<MaybeUninit<u8>>,
         lens: Box<[usize]>,
         addrs: Box<[SocketAddr]>,
         slot_size: usize,
+        slot_stride: usize,
         capacity: usize,
         count: usize,
     }
@@ -1036,14 +1517,16 @@ mod imp {
         pub(super) fn new(batch_size: usize, slot_size: usize) -> Self {
             let capacity = batch_size.max(1);
             let slot_size = slot_size.max(1);
+            let slot_stride = compute_slot_stride(slot_size);
             let total_bytes = capacity
-                .checked_mul(slot_size)
+                .checked_mul(slot_stride)
                 .expect("RecvBatch buffer size overflow");
             Self {
-                buf: vec![0u8; total_bytes].into_boxed_slice(),
+                buf: RawBuf::from_boxed_slice(Box::new_uninit_slice(total_bytes)),
                 lens: vec![0usize; capacity].into_boxed_slice(),
                 addrs: vec![UNSPECIFIED_ADDR; capacity].into_boxed_slice(),
                 slot_size,
+                slot_stride,
                 capacity,
                 count: 0,
             }
@@ -1066,9 +1549,11 @@ mod imp {
                 "packet index {index} out of bounds for batch len {}",
                 self.count
             );
-            let start = index * self.slot_size;
+            let start = index * self.slot_stride;
             let len = self.lens[index];
-            &self.buf[start..start + len]
+            // SAFETY: `try_recv_buf(_from)` initialized `len <= self.slot_size <= self.slot_stride`
+            // bytes at `self.buf[start..start + len]`.
+            unsafe { std::slice::from_raw_parts(self.buf.as_ptr().add(start).cast::<u8>(), len) }
         }
 
         #[inline]
@@ -1081,12 +1566,17 @@ mod imp {
             socket: &tokio::net::UdpSocket,
         ) -> io::Result<usize> {
             self.count = 0;
+            let slot_size = self.slot_size;
+            let slot_stride = self.slot_stride;
             for i in 0..self.capacity {
-                let start = i * self.slot_size;
-                let slot = &mut self.buf[start..start + self.slot_size];
-                match socket.try_recv_from(slot) {
+                let start = i * slot_stride;
+                let mut slot = UninitSliceBuf {
+                    buf: &mut self.buf.as_mut_slice()[start..start + slot_size],
+                    written: 0,
+                };
+                match socket.try_recv_buf_from(&mut slot) {
                     Ok((len, addr)) => {
-                        self.lens[i] = len;
+                        self.lens[i] = len.min(slot_size);
                         self.addrs[i] = addr;
                         self.count = i + 1;
                     }
@@ -1103,12 +1593,17 @@ mod imp {
 
         pub(super) fn try_recv(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
             self.count = 0;
+            let slot_size = self.slot_size;
+            let slot_stride = self.slot_stride;
             for i in 0..self.capacity {
-                let start = i * self.slot_size;
-                let slot = &mut self.buf[start..start + self.slot_size];
-                match socket.try_recv(slot) {
+                let start = i * slot_stride;
+                let mut slot = UninitSliceBuf {
+                    buf: &mut self.buf.as_mut_slice()[start..start + slot_size],
+                    written: 0,
+                };
+                match socket.try_recv_buf(&mut slot) {
                     Ok(len) => {
-                        self.lens[i] = len;
+                        self.lens[i] = len.min(slot_size);
                         self.count = i + 1;
                     }
                     Err(err) => {
@@ -1150,6 +1645,31 @@ mod imp {
             }
             let mut sent = 0usize;
             for &(payload, dst) in &packets[..n] {
+                match socket.try_send_to(payload, dst) {
+                    Ok(_) => sent += 1,
+                    Err(err) => {
+                        if sent > 0 {
+                            return Ok(sent);
+                        }
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(sent)
+        }
+
+        pub(super) fn try_send_to_same(
+            &mut self,
+            socket: &tokio::net::UdpSocket,
+            dst: SocketAddr,
+            payloads: &[&[u8]],
+        ) -> io::Result<usize> {
+            let n = payloads.len().min(self.capacity);
+            if n == 0 {
+                return Ok(0);
+            }
+            let mut sent = 0usize;
+            for &payload in &payloads[..n] {
                 match socket.try_send_to(payload, dst) {
                     Ok(_) => sent += 1,
                     Err(err) => {
@@ -1406,6 +1926,149 @@ mod tests {
         .expect("timed out waiting for mode-switch datagram")?;
         assert_eq!(n, 1);
         assert_eq!(recv_batch.packet(0), (extra.as_slice(), tx2_addr));
+        Ok(())
+    }
+
+    #[test]
+    fn slot_stride_aligns_and_avoids_4k_aliasing() {
+        assert_eq!(compute_slot_stride(1), 64);
+        assert_eq!(compute_slot_stride(64), 64);
+        assert_eq!(compute_slot_stride(65), 128);
+        assert_eq!(compute_slot_stride(2048), 2048);
+        assert_eq!(compute_slot_stride(4096), 4160);
+        assert_eq!(compute_slot_stride(65_535), 65_600);
+        assert_eq!(compute_slot_stride(65_536), 65_600);
+        for &size in &[1usize, 63, 64, 1500, 2048, 4096, 8192, 65_535, 65_536] {
+            let stride = compute_slot_stride(size);
+            assert!(stride >= size);
+            assert_eq!(stride % 64, 0);
+            assert_ne!(stride % 4096, 0);
+        }
+    }
+
+    #[test]
+    fn compute_gso_run_respects_boundaries_and_caps() {
+        let b1200 = [1u8; 1200];
+        let b500 = [2u8; 500];
+        let b0: [u8; 0] = [];
+        let b1400 = [3u8; 1400];
+
+        assert_eq!(compute_gso_run(&[]), None);
+        assert_eq!(compute_gso_run(&[&b1200]), None);
+        assert_eq!(compute_gso_run(&[&b0, &b0]), None);
+        assert_eq!(compute_gso_run(&[&b1200, &b0]), None);
+        assert_eq!(compute_gso_run(&[&b500, &b1200]), None);
+        assert_eq!(compute_gso_run(&[&b1200, &b1200]), Some((2, 1200, 2400)));
+        assert_eq!(
+            compute_gso_run(&[&b1200, &b1200, &b500, &b1200]),
+            Some((3, 1200, 2900))
+        );
+        assert_eq!(
+            compute_gso_run(&[&b1200, &b500, &b500]),
+            Some((2, 1200, 1700))
+        );
+
+        let many_1000 = vec![&b1200[..1000]; MAX_GSO_SEGMENTS + 8];
+        assert_eq!(
+            compute_gso_run(&many_1000),
+            Some((MAX_GSO_SEGMENTS, 1000, MAX_GSO_SEGMENTS * 1000))
+        );
+
+        let many_1400 = vec![&b1400[..]; MAX_GSO_SEGMENTS];
+        assert_eq!(compute_gso_run(&many_1400), Some((46, 1400, 46 * 1400)));
+    }
+
+    #[tokio::test]
+    async fn send_batch_try_send_to_same_and_cached_destinations_roundtrip() -> io::Result<()> {
+        let rx1 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let rx2 = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let tx = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let rx1_addr = rx1.local_addr()?;
+        let rx2_addr = rx2.local_addr()?;
+        let tx_addr = tx.local_addr()?;
+
+        // Move SendBatch and RecvBatch by value into spawned tasks to verify
+        // pointer stability with RawBuf backing.
+        let mut send_batch = SendBatch::new(DEFAULT_BATCH_SIZE);
+        assert_eq!(send_batch.try_send_to_same(&tx, rx1_addr, &[])?, 0);
+
+        let uniform_payloads: Vec<Vec<u8>> = (0..10)
+            .map(|i| {
+                let mut v = vec![0x40u8.wrapping_add(i as u8); 1200];
+                v[0] = i as u8;
+                v
+            })
+            .collect();
+        let tail_payload = vec![0x99u8; 321];
+        let mut all_same: Vec<&[u8]> = uniform_payloads.iter().map(Vec::as_slice).collect();
+        all_same.push(tail_payload.as_slice());
+
+        let mut offset = 0usize;
+        while offset < all_same.len() {
+            tx.writable().await?;
+            match send_batch.try_send_to_same(&tx, rx1_addr, &all_same[offset..]) {
+                Ok(sent) => {
+                    assert!(sent >= 1);
+                    offset += sent;
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        let recv_batch = RecvBatch::new(DEFAULT_BATCH_SIZE, 2048);
+        let rx1_task = tokio::spawn(async move {
+            let mut batch = recv_batch;
+            let mut got = Vec::new();
+            while got.len() < 11 {
+                let n = batch.recv_from(&rx1).await?;
+                for i in 0..n {
+                    let (data, peer) = batch.packet(i);
+                    assert_eq!(peer, tx_addr);
+                    got.push(data.to_vec());
+                }
+            }
+            Ok::<_, io::Error>((got, batch))
+        });
+
+        let (got_same, mut recv_batch) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), rx1_task)
+                .await
+                .expect("timed out waiting for try_send_to_same burst")
+                .unwrap()?;
+        let mut expected_same = uniform_payloads;
+        expected_same.push(tail_payload);
+        assert_eq!(got_same, expected_same);
+
+        // Verify consecutive duplicate destination caching in try_send_to routes
+        // every packet to its exact intended receiver.
+        let rx_a = tokio::net::UdpSocket::bind("127.0.0.1:0").await?;
+        let rx_a_addr = rx_a.local_addr()?;
+        let items: Vec<(&[u8], SocketAddr)> = vec![
+            (b"a1", rx_a_addr),
+            (b"a2", rx_a_addr),
+            (b"b1", rx2_addr),
+            (b"b2", rx2_addr),
+            (b"a3", rx_a_addr),
+        ];
+        send_batch.send_all_to(&tx, &items).await?;
+
+        let mut got_a = Vec::new();
+        while got_a.len() < 3 {
+            let n = recv_batch.recv_from(&rx_a).await?;
+            for i in 0..n {
+                got_a.push(recv_batch.payload(i).to_vec());
+            }
+        }
+        let mut got_b = Vec::new();
+        while got_b.len() < 2 {
+            let n = recv_batch.recv_from(&rx2).await?;
+            for i in 0..n {
+                got_b.push(recv_batch.payload(i).to_vec());
+            }
+        }
+        assert_eq!(got_a, vec![b"a1".to_vec(), b"a2".to_vec(), b"a3".to_vec()]);
+        assert_eq!(got_b, vec![b"b1".to_vec(), b"b2".to_vec()]);
         Ok(())
     }
 }
