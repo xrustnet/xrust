@@ -136,6 +136,10 @@ pub(crate) async fn relay_with_config(
     }
     let brutal = inbound_cfg.and_then(|c| c.brutal);
     if preface.protocol == wire::PROTO_H2MUX {
+        // Vision wraps the carrier, so finish it before padding or HTTP/2 framing.
+        if let Some(id) = vision.take() {
+            timeout(HANDSHAKE, crate::vless::vision_first(&mut writer, id, &[])).await??;
+        }
         let max_frame_size = inbound_cfg.map_or(0, |c| c.h2mux_max_read_frame_size);
         let ctx = Arc::new(context);
         let first = Arc::new(Semaphore::new(1));
