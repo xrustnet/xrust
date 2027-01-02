@@ -1427,6 +1427,25 @@ pub fn started() {
     }
 }
 
+/// Emit a multi-line startup diagnostics report (e.g. `xrust doctor`) to the
+/// active error log sink or stdout so it is visible in `docker logs` and
+/// `journalctl` regardless of `loglevel`.
+pub fn write_startup_report(text: &str) {
+    let sink = {
+        let guard = logger_read();
+        guard
+            .as_ref()
+            .map(|logger| (logger.global.error.clone(), logger.global.mask))
+    };
+    match sink {
+        Some((sink, mask)) if !matches!(sink, Sink::Disabled) => {
+            let masked = mask_text(text, mask);
+            sink.enqueue_line(masked.into_owned());
+        }
+        _ => enqueue_cmd(LogCommand::WriteStdout(text.to_owned())),
+    }
+}
+
 #[allow(dead_code)]
 pub fn dns_log_enabled() -> bool {
     logger_read().as_ref().is_some_and(|logger| logger.dns_log)

@@ -1084,6 +1084,21 @@ const XRUST_PROBE_DEFENSE_SCHEMA = {
     },
 };
 
+const XRUST_DOCTOR_SCHEMA = {
+    title: 'Startup Doctor Diagnostics (XRUST)',
+    description: 'Run xrust startup doctor diagnostics on boot (enabled by default). Set to false or { "enabled": false } to disable.',
+    anyOf: [
+        { type: 'boolean', default: true },
+        {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                enabled: { type: 'boolean', default: true, description: 'Enable startup doctor diagnostics (default: true).' },
+            },
+        },
+    ],
+};
+
 const XRUST_IO_URING_SCHEMA = {
     title: 'Linux io_uring Relay Settings (XRUST)',
     description: 'XRUST Linux io_uring zero-copy / registered-buffer TCP relay settings.',
@@ -1304,6 +1319,9 @@ function patchXraySchema(schema) {
                 if (!rootDef.properties[topKey]) {
                     rootDef.properties[topKey] = XRUST_PROBE_DEFENSE_SCHEMA;
                 }
+            }
+            if (!rootDef.properties.doctor) {
+                rootDef.properties.doctor = XRUST_DOCTOR_SCHEMA;
             }
             for (const topKey of ['language', 'lang']) {
                 if (!rootDef.properties[topKey]) {
@@ -2360,6 +2378,19 @@ ${PATCH_MARKER_START}
         return null;
     }
 
+    function validateDoctor(doc, prefix) {
+        if (doc === undefined || doc === null) return null;
+        if (typeof doc === 'boolean') return null;
+        if (!isPlainObject(doc)) return prefix + ' must be a boolean or object';
+        for (const k of Object.keys(doc)) {
+            if (k !== 'enabled') return 'unknown field "' + prefix + '.' + k + '"';
+        }
+        if (doc.enabled !== undefined && typeof doc.enabled !== 'boolean') {
+            return prefix + '.enabled must be a boolean';
+        }
+        return null;
+    }
+
     function validateProbeDefense(pd, prefix) {
         if (pd === undefined || pd === null) return null;
         if (!isPlainObject(pd)) return prefix + ' must be an object';
@@ -2448,6 +2479,11 @@ ${PATCH_MARKER_START}
                 if (pdErr) return pdErr;
                 delete cfg[pdKey];
             }
+        }
+        if (cfg.doctor !== undefined && cfg.doctor !== null) {
+            const docErr = validateDoctor(cfg.doctor, 'xrust: doctor');
+            if (docErr) return docErr;
+            delete cfg.doctor;
         }
         for (const topKey of ['autoRedirect', 'auto_redirect', 'ioUring', 'io_uring', 'autoRoute', 'auto_route']) {
             if (cfg[topKey] !== undefined && cfg[topKey] !== null) {
