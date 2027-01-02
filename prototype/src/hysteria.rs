@@ -568,6 +568,7 @@ pub(crate) fn put_padding(buf: &mut BytesMut, min: usize, max: usize) {
 /// An authenticated connection.
 struct Session {
     client: Client,
+    id: Uuid,
     route: u16,
     peer: SocketAddr,
     listener: SocketAddr,
@@ -581,7 +582,7 @@ impl Session {
         Flow {
             inbound: &self.inbound.tag,
             email: &self.client.user.email,
-            id: Uuid::parse_str(&self.client.auth).unwrap_or(Uuid::nil()),
+            id: self.id,
             route: self.route,
             peer: self.peer,
             listener: self.listener,
@@ -715,8 +716,10 @@ async fn connection(
     else {
         return Ok(());
     };
+    let id = Uuid::parse_str(&client.auth).unwrap_or(Uuid::nil());
     let session = Arc::new(Session {
         client,
+        id,
         route,
         peer,
         listener,
@@ -956,7 +959,7 @@ async fn tcp_stream(
         put_padding(buf, 128, 1024);
         buf.split().freeze()
     });
-    send.write_all(&response).await?;
+    send.write_chunk(response).await?;
 
     let mut receive = PrefixedRecvStream {
         prefix: early,
@@ -1017,15 +1020,16 @@ pub(crate) struct Datagram {
     pub data: Bytes,
 }
 
-/// A datagram whose address is still raw bytes, so that a session can compare
-/// it with the last one before parsing.
+/// A datagram whose address is still raw bytes inside `body[..addr_len]`, so
+/// that a session can compare it with the last one before parsing and avoid
+/// `Bytes::split_to` atomic refcount churn and redundant UTF-8 validation.
 pub(crate) struct RawDatagram {
     pub session: u32,
     pub packet: u16,
     pub fragment: u8,
     pub count: u8,
-    pub address: Bytes,
-    pub data: Bytes,
+    pub addr_len: usize,
+    pub body: Bytes,
 }
 
 impl RawDatagram {
@@ -1042,16 +1046,31 @@ impl RawDatagram {
         if length == 0 || length > MAX_ADDRESS || input.len() <= length {
             return None;
         }
-        let address = input.split_to(length);
-        std::str::from_utf8(&address).ok()?;
         Some(Self {
             session,
             packet,
             fragment,
             count,
-            address,
-            data: input,
+            addr_len: length,
+            body: input,
         })
+    }
+
+    #[inline]
+    pub fn address_bytes(&self) -> &[u8] {
+        &self.body[..self.addr_len]
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn payload_bytes(&self) -> &[u8] {
+        &self.body[self.addr_len..]
+    }
+
+    #[inline]
+    pub fn into_payload(mut self) -> Bytes {
+        self.body.advance(self.addr_len);
+        self.body
     }
 }
 
@@ -1059,7 +1078,7 @@ impl RawDatagram {
 /// or returns `None` when it does not fit in `limit`.
 pub(crate) fn encode_whole(
     session: u32,
-    address: &str,
+    address: &[u8],
     data: &[u8],
     limit: usize,
 ) -> Option<Bytes> {
@@ -1073,7 +1092,7 @@ pub(crate) fn encode_whole(
         out.put_u8(0);
         out.put_u8(1);
         put_varint(out, address.len() as u64);
-        out.put_slice(address.as_bytes());
+        out.put_slice(address);
         out.put_slice(data);
         out.split().freeze()
     }))
@@ -1085,7 +1104,7 @@ pub(crate) fn encode_whole(
 pub(crate) struct FragmentEncoder<'a> {
     session: u32,
     packet_id: u16,
-    address: &'a str,
+    address: &'a [u8],
     data: &'a [u8],
     header_size: usize,
     chunk_size: usize,
@@ -1097,7 +1116,7 @@ impl<'a> FragmentEncoder<'a> {
     pub(crate) fn new(
         session: u32,
         packet_id: u16,
-        address: &'a str,
+        address: &'a [u8],
         data: &'a [u8],
         limit: usize,
     ) -> Self {
@@ -1164,7 +1183,7 @@ impl Iterator for FragmentEncoder<'_> {
             out.put_u8(index as u8);
             out.put_u8(self.count as u8);
             put_varint(out, self.address.len() as u64);
-            out.put_slice(self.address.as_bytes());
+            out.put_slice(self.address);
             out.put_slice(slice);
             out.split().freeze()
         }))
@@ -1183,7 +1202,7 @@ pub(crate) fn encode_fragments_into(
     limit: usize,
     out: &mut impl FnMut(Bytes),
 ) {
-    for part in FragmentEncoder::new(session, packet_id, address, data, limit) {
+    for part in FragmentEncoder::new(session, packet_id, address.as_bytes(), data, limit) {
         out(part);
     }
 }
@@ -1191,13 +1210,14 @@ pub(crate) fn encode_fragments_into(
 impl Datagram {
     pub fn parse(input: Bytes) -> Option<Self> {
         let raw = RawDatagram::parse(input)?;
+        let address = std::str::from_utf8(raw.address_bytes()).ok()?.to_owned();
         Some(Self {
             session: raw.session,
             packet: raw.packet,
             fragment: raw.fragment,
             count: raw.count,
-            address: String::from_utf8(raw.address.to_vec()).ok()?,
-            data: raw.data,
+            address,
+            data: raw.into_payload(),
         })
     }
 
@@ -1258,28 +1278,36 @@ const MAX_DEFRAG_PARTIALS: usize = 256;
 const DEFRAG_TTL: Duration = Duration::from_secs(5);
 const DEFRAG_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePaddedAtomicUsize(AtomicUsize);
+
+#[repr(align(64))]
+#[derive(Default)]
+struct CachePaddedAtomicU64(AtomicU64);
+
 /// Shared by every UDP session of one Hysteria inbound. It bounds both the
 /// bytes held by unfinished fragments and the number of active partial
 /// packets, so one authenticated connection cannot multiply the old 1 MiB
 /// per-session cap by `MAX_UDP_SESSIONS` and exhaust memory.
 #[derive(Default)]
 struct DefragBudget {
-    bytes: AtomicUsize,
-    partials: AtomicUsize,
-    dropped: AtomicU64,
+    bytes: CachePaddedAtomicUsize,
+    partials: CachePaddedAtomicUsize,
+    dropped: CachePaddedAtomicU64,
 }
 
 impl DefragBudget {
     fn note_drop(&self) {
-        self.dropped.fetch_add(1, Relaxed);
+        self.dropped.0.fetch_add(1, Relaxed);
     }
 
     fn take_dropped(&self) -> u64 {
-        self.dropped.swap(0, Relaxed)
+        self.dropped.0.swap(0, Relaxed)
     }
 
     fn try_start(&self) -> bool {
-        let mut cur = self.partials.load(Relaxed);
+        let mut cur = self.partials.0.load(Relaxed);
         loop {
             if cur >= MAX_DEFRAG_PARTIALS {
                 self.note_drop();
@@ -1287,6 +1315,7 @@ impl DefragBudget {
             }
             match self
                 .partials
+                .0
                 .compare_exchange_weak(cur, cur + 1, AcqRel, Relaxed)
             {
                 Ok(_) => return true,
@@ -1296,11 +1325,12 @@ impl DefragBudget {
     }
 
     fn release_partial(&self) {
-        let mut cur = self.partials.load(Relaxed);
+        let mut cur = self.partials.0.load(Relaxed);
         loop {
             let next = cur.saturating_sub(1);
             match self
                 .partials
+                .0
                 .compare_exchange_weak(cur, next, AcqRel, Relaxed)
             {
                 Ok(_) => return,
@@ -1313,14 +1343,18 @@ impl DefragBudget {
         if bytes == 0 {
             return true;
         }
-        let mut cur = self.bytes.load(Relaxed);
+        let mut cur = self.bytes.0.load(Relaxed);
         loop {
             let next = cur.saturating_add(bytes);
             if next > MAX_DEFRAG_TOTAL_BYTES {
                 self.note_drop();
                 return false;
             }
-            match self.bytes.compare_exchange_weak(cur, next, AcqRel, Relaxed) {
+            match self
+                .bytes
+                .0
+                .compare_exchange_weak(cur, next, AcqRel, Relaxed)
+            {
                 Ok(_) => return true,
                 Err(actual) => cur = actual,
             }
@@ -1331,10 +1365,14 @@ impl DefragBudget {
         if bytes == 0 {
             return;
         }
-        let mut cur = self.bytes.load(Relaxed);
+        let mut cur = self.bytes.0.load(Relaxed);
         loop {
             let next = cur.saturating_sub(bytes);
-            match self.bytes.compare_exchange_weak(cur, next, AcqRel, Relaxed) {
+            match self
+                .bytes
+                .0
+                .compare_exchange_weak(cur, next, AcqRel, Relaxed)
+            {
                 Ok(_) => return,
                 Err(actual) => cur = actual,
             }
@@ -1344,16 +1382,168 @@ impl DefragBudget {
     #[cfg(test)]
     fn usage(&self) -> (usize, usize) {
         (
-            self.bytes.load(std::sync::atomic::Ordering::Acquire),
-            self.partials.load(std::sync::atomic::Ordering::Acquire),
+            self.bytes.0.load(std::sync::atomic::Ordering::Acquire),
+            self.partials.0.load(std::sync::atomic::Ordering::Acquire),
         )
+    }
+}
+
+const INLINE_FRAG_CAP: usize = 4;
+
+/// Fragment slot storage: uses an inline 4-slot array for typical small
+/// fragment counts (2..=4) with zero heap allocation, spilling to a reusable
+/// `Vec` only when `count > 4`.
+struct FragParts {
+    inline: [Option<Bytes>; INLINE_FRAG_CAP],
+    heap: Vec<Option<Bytes>>,
+    len: usize,
+}
+
+impl Default for FragParts {
+    fn default() -> Self {
+        Self {
+            inline: [None, None, None, None],
+            heap: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl FragParts {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn capacity(&self) -> usize {
+        self.heap.capacity().max(INLINE_FRAG_CAP)
+    }
+
+    fn clear_and_trim(&mut self) {
+        if self.len <= INLINE_FRAG_CAP {
+            for slot in &mut self.inline[..self.len] {
+                *slot = None;
+            }
+        }
+        self.heap.clear();
+        if self.heap.capacity() > 64 {
+            self.heap.shrink_to(16);
+        }
+        self.len = 0;
+    }
+
+    fn reset_len(&mut self, count: usize) {
+        self.clear_and_trim();
+        self.len = count;
+        if count > INLINE_FRAG_CAP {
+            self.heap.resize(count, None);
+        }
+    }
+
+    #[inline]
+    fn slot_mut(&mut self, index: usize) -> &mut Option<Bytes> {
+        if self.len <= INLINE_FRAG_CAP {
+            &mut self.inline[index]
+        } else {
+            &mut self.heap[index]
+        }
+    }
+
+    fn assemble_and_clear(&mut self, total: usize) -> Bytes {
+        let len = self.len;
+        let out = if len <= INLINE_FRAG_CAP {
+            let bytes = quic::with_tx_slab(total, |buf| {
+                for slot in &mut self.inline[..len] {
+                    if let Some(part) = slot.take() {
+                        buf.put_slice(&part);
+                    }
+                }
+                buf.split().freeze()
+            });
+            self.len = 0;
+            bytes
+        } else {
+            let bytes = quic::with_tx_slab(total, |buf| {
+                for part in self.heap.drain(..) {
+                    if let Some(part) = part {
+                        buf.put_slice(&part);
+                    }
+                }
+                buf.split().freeze()
+            });
+            if self.heap.capacity() > 64 {
+                self.heap.shrink_to(16);
+            }
+            self.len = 0;
+            bytes
+        };
+        out
+    }
+
+    fn take_completed(&mut self, total: usize) -> CompletedFragments {
+        let len = self.len;
+        self.len = 0;
+        if len <= INLINE_FRAG_CAP {
+            let inline = std::mem::take(&mut self.inline);
+            CompletedFragments {
+                kind: CompletedKind::Inline(inline, len),
+                total,
+            }
+        } else {
+            let heap = std::mem::take(&mut self.heap);
+            CompletedFragments {
+                kind: CompletedKind::Heap(heap),
+                total,
+            }
+        }
+    }
+}
+
+enum CompletedKind {
+    Whole(Bytes),
+    Inline([Option<Bytes>; INLINE_FRAG_CAP], usize),
+    Heap(Vec<Option<Bytes>>),
+}
+
+/// Completed fragment set detached from a [`Defragmenter`] so reassembly into
+/// the thread-local TX slab can run outside any session-table mutex.
+pub(crate) struct CompletedFragments {
+    kind: CompletedKind,
+    total: usize,
+}
+
+impl CompletedFragments {
+    pub(crate) fn assemble(self) -> Bytes {
+        match self.kind {
+            CompletedKind::Whole(bytes) => bytes,
+            CompletedKind::Inline(parts, len) => quic::with_tx_slab(self.total, |buf| {
+                for part in parts.into_iter().take(len).flatten() {
+                    buf.put_slice(&part);
+                }
+                buf.split().freeze()
+            }),
+            CompletedKind::Heap(parts) => quic::with_tx_slab(self.total, |buf| {
+                for part in parts.into_iter().flatten() {
+                    buf.put_slice(&part);
+                }
+                buf.split().freeze()
+            }),
+        }
     }
 }
 
 /// Collects the fragments of one packet at a time, as Xray does.
 pub(crate) struct Defragmenter {
     packet: u16,
-    parts: Vec<Option<Bytes>>,
+    parts: FragParts,
+    received: usize,
     bytes: usize,
     started: Option<tokio::time::Instant>,
     budget: Arc<DefragBudget>,
@@ -1369,17 +1559,17 @@ impl Defragmenter {
     fn new(budget: Arc<DefragBudget>) -> Self {
         Self {
             packet: 0,
-            parts: Vec::new(),
+            parts: FragParts::default(),
+            received: 0,
             bytes: 0,
             started: None,
             budget,
         }
     }
 
-    fn trim_parts_capacity(&mut self) {
-        if self.parts.capacity() > 64 {
-            self.parts.shrink_to(16);
-        }
+    #[inline]
+    pub(crate) fn has_partial(&self) -> bool {
+        self.started.is_some()
     }
 
     fn reset(&mut self) {
@@ -1387,20 +1577,27 @@ impl Defragmenter {
             self.budget.release_partial();
         }
         self.budget.shrink(self.bytes);
-        self.parts.clear();
-        self.trim_parts_capacity();
+        self.parts.clear_and_trim();
+        self.received = 0;
         self.bytes = 0;
         self.started = None;
     }
 
     /// Drops a partial packet after [`DEFRAG_TTL`] even if no further fragment
     /// for it arrives. Called before every datagram and by the periodic sweep.
-    fn expire(&mut self, now: tokio::time::Instant) {
+    pub(crate) fn expire(&mut self, now: tokio::time::Instant) {
         if self
             .started
             .is_some_and(|started| now.saturating_duration_since(started) >= DEFRAG_TTL)
         {
             self.reset();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn expire_if_active(&mut self, now: tokio::time::Instant) {
+        if self.started.is_some() {
+            self.expire(now);
         }
     }
 
@@ -1433,6 +1630,66 @@ impl Defragmenter {
         self.push_part_at(packet, fragment, count, data, tokio::time::Instant::now())
     }
 
+    /// Inserts one fragment; returns `Some(total)` once all fragments are present.
+    fn insert_fragment_at(
+        &mut self,
+        packet: u16,
+        fragment: u8,
+        count: u8,
+        data: Bytes,
+        now: tokio::time::Instant,
+    ) -> Option<usize> {
+        self.expire(now);
+        if fragment >= count {
+            return None;
+        }
+        let stale = self
+            .started
+            .is_none_or(|started| now.saturating_duration_since(started) >= DEFRAG_TTL);
+        if stale || packet != self.packet || self.parts.len() != usize::from(count) {
+            self.reset();
+            if !self.budget.try_start() {
+                return None;
+            }
+            self.packet = packet;
+            self.parts.reset_len(usize::from(count));
+            self.received = 0;
+            self.started = Some(now);
+        }
+        let index = usize::from(fragment);
+        let slot = self.parts.slot_mut(index);
+        let was_empty = slot.is_none();
+        let old = slot.as_ref().map_or(0, Bytes::len);
+        let new_bytes = self.bytes.saturating_sub(old).saturating_add(data.len());
+        if new_bytes > MAX_DEFRAG_BYTES {
+            self.budget.note_drop();
+            self.reset();
+            return None;
+        }
+        if new_bytes > self.bytes {
+            if !self.budget.try_grow(new_bytes - self.bytes) {
+                return None;
+            }
+        } else if new_bytes < self.bytes {
+            self.budget.shrink(self.bytes - new_bytes);
+        }
+        self.bytes = new_bytes;
+        *self.parts.slot_mut(index) = Some(data);
+        if was_empty {
+            self.received += 1;
+        }
+        if self.received < self.parts.len() {
+            return None;
+        }
+        let total = self.bytes;
+        self.budget.shrink(total);
+        self.budget.release_partial();
+        self.received = 0;
+        self.bytes = 0;
+        self.started = None;
+        Some(total)
+    }
+
     /// Like [`Self::push_part`], reusing a caller-supplied timestamp across a burst.
     fn push_part_at(
         &mut self,
@@ -1448,54 +1705,31 @@ impl Defragmenter {
             }
             return Some(data);
         }
-        self.expire(now);
-        if fragment >= count {
-            return None;
-        }
-        let stale = self
-            .started
-            .is_none_or(|started| now.saturating_duration_since(started) >= DEFRAG_TTL);
-        if stale || packet != self.packet || self.parts.len() != usize::from(count) {
-            self.reset();
-            if !self.budget.try_start() {
-                return None;
+        let total = self.insert_fragment_at(packet, fragment, count, data, now)?;
+        Some(self.parts.assemble_and_clear(total))
+    }
+
+    /// Like [`Self::push_part_at`], but detaches completed fragments so the caller
+    /// can drop any outer mutex before allocating and copying into the TX slab.
+    pub(crate) fn push_part_detached_at(
+        &mut self,
+        packet: u16,
+        fragment: u8,
+        count: u8,
+        data: Bytes,
+        now: tokio::time::Instant,
+    ) -> Option<CompletedFragments> {
+        if count <= 1 {
+            if self.started.is_some() {
+                self.expire(now);
             }
-            self.packet = packet;
-            self.parts.clear();
-            self.parts.resize(usize::from(count), None);
-            self.started = Some(now);
+            return Some(CompletedFragments {
+                total: data.len(),
+                kind: CompletedKind::Whole(data),
+            });
         }
-        let index = usize::from(fragment);
-        let old = self.parts[index].as_ref().map_or(0, Bytes::len);
-        let new_bytes = self.bytes.saturating_sub(old).saturating_add(data.len());
-        if new_bytes > MAX_DEFRAG_BYTES {
-            self.budget.note_drop();
-            self.reset();
-            return None;
-        }
-        if new_bytes > self.bytes {
-            if !self.budget.try_grow(new_bytes - self.bytes) {
-                return None;
-            }
-        } else if new_bytes < self.bytes {
-            self.budget.shrink(self.bytes - new_bytes);
-        }
-        self.bytes = new_bytes;
-        self.parts[index] = Some(data);
-        if self.parts.iter().any(Option::is_none) {
-            return None;
-        }
-        let total = self.bytes;
-        let mut data = BytesMut::with_capacity(total);
-        for part in self.parts.drain(..) {
-            data.put_slice(&part.unwrap());
-        }
-        self.trim_parts_capacity();
-        self.budget.shrink(total);
-        self.budget.release_partial();
-        self.bytes = 0;
-        self.started = None;
-        Some(data.freeze())
+        let total = self.insert_fragment_at(packet, fragment, count, data, now)?;
+        Some(self.parts.take_completed(total))
     }
 }
 
@@ -1546,7 +1780,7 @@ const UDP_BURST_LIMIT: usize = 32;
 
 /// Non-blocking pop of an already-buffered QUIC datagram for burst draining.
 #[inline]
-fn try_read_datagram(
+pub(crate) fn try_read_datagram(
     connection: &quinn::Connection,
 ) -> Option<std::result::Result<Bytes, quinn::ConnectionError>> {
     let mut fut = std::pin::pin!(connection.read_datagram());
@@ -1557,9 +1791,69 @@ fn try_read_datagram(
     }
 }
 
+#[inline]
+fn dispatch_uplink(uplink: &mut Uplink, datagram: RawDatagram, now: tokio::time::Instant) {
+    let Uplink {
+        packets,
+        direct,
+        fragments,
+        activity,
+        last,
+    } = uplink;
+    let addr_hit = last
+        .as_ref()
+        .is_some_and(|(raw, _)| raw.as_ref() == datagram.address_bytes());
+    if datagram.count <= 1 {
+        fragments.expire_if_active(now);
+        let target = if addr_hit {
+            &last.as_ref().unwrap().1
+        } else {
+            let Some(t) = cached_target(last, datagram.address_bytes()) else {
+                return;
+            };
+            t
+        };
+        let data = datagram.into_payload();
+        activity.touch_at(now);
+        if !direct.try_send(target, &data) {
+            let target = target.clone();
+            direct.queue();
+            // Zero-copy: pass the QUIC datagram's `Bytes` payload directly.
+            if packets.try_send(Packet { target, data }).is_err() {
+                direct.unqueue();
+            }
+        }
+    } else {
+        let fallback_addr = (!addr_hit).then(|| Box::<[u8]>::from(datagram.address_bytes()));
+        let (packet, fragment, count) = (datagram.packet, datagram.fragment, datagram.count);
+        let payload = datagram.into_payload();
+        if let Some(data) = fragments.push_part_at(packet, fragment, count, payload, now) {
+            let target = if let Some(raw_addr) = fallback_addr {
+                let Ok(s) = std::str::from_utf8(&raw_addr) else {
+                    return;
+                };
+                let Ok(t) = parse_target(s) else {
+                    return;
+                };
+                *last = Some((raw_addr, t));
+                &last.as_ref().unwrap().1
+            } else {
+                &last.as_ref().unwrap().1
+            };
+            activity.touch_at(now);
+            if !direct.try_send(target, &data) {
+                let target = target.clone();
+                direct.queue();
+                if packets.try_send(Packet { target, data }).is_err() {
+                    direct.unqueue();
+                }
+            }
+        }
+    }
+}
+
 async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) -> Result<()> {
     let mut sessions = quic::FastIntMap::<u32, Uplink>::default();
-    let mut mru: Option<(u32, Uplink)> = None;
     let mut relays = JoinSet::new();
     let mut sweep = tokio::time::interval(DEFRAG_SWEEP_INTERVAL);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1568,17 +1862,11 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
         let first = tokio::select! {
             data = connection.read_datagram() => data?,
             Some(_) = relays.join_next() => {
-                if mru.as_ref().is_some_and(|(_, u)| u.packets.is_closed()) {
-                    mru = None;
-                }
                 sessions.retain(|_, uplink| !uplink.packets.is_closed());
                 continue;
             }
             _ = sweep.tick() => {
                 let now = tokio::time::Instant::now();
-                if let Some((_, uplink)) = mru.as_mut() {
-                    uplink.fragments.expire(now);
-                }
                 for uplink in sessions.values_mut() {
                     uplink.fragments.expire(now);
                 }
@@ -1601,96 +1889,58 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
         while let Some(data) = next.take() {
             if let Some(datagram) = RawDatagram::parse(data) {
                 let session_id = datagram.session;
-                let mru_hit = mru
-                    .as_ref()
-                    .is_some_and(|(id, uplink)| *id == session_id && !uplink.packets.is_closed());
-                if !mru_hit {
-                    if let Some((prev_id, prev_uplink)) = mru.take()
-                        && !prev_uplink.packets.is_closed()
-                    {
-                        sessions.insert(prev_id, prev_uplink);
+                let closed = match sessions.get_mut(&session_id) {
+                    Some(uplink) if !uplink.packets.is_closed() => {
+                        dispatch_uplink(uplink, datagram, now);
+                        None
                     }
-                    let existing = sessions
-                        .remove(&session_id)
-                        .filter(|uplink| !uplink.packets.is_closed());
-                    if let Some(uplink) = existing {
-                        mru = Some((session_id, uplink));
-                    } else {
-                        if sessions.len() >= MAX_UDP_SESSIONS {
-                            sessions.retain(|_, uplink| !uplink.packets.is_closed());
-                        }
-                        if sessions.len() < MAX_UDP_SESSIONS {
-                            // Packets go straight to the relay; the session task only
-                            // carries replies and watches the idle time.
-                            let (packets, input) = mpsc::channel(64);
-                            let direct = Arc::new(udp::Direct::default());
-                            let activity = Arc::new(Activity::new());
-                            let defrag = session.inbound.defrag.clone();
-                            let (connection, session, id) =
-                                (connection.clone(), session.clone(), session_id);
-                            let relay_activity = activity.clone();
-                            let relay_direct = direct.clone();
-                            relays.spawn(async move {
-                                if let Err(error) = udp_session(
-                                    connection,
-                                    session,
-                                    id,
-                                    input,
-                                    relay_activity,
-                                    relay_direct,
-                                )
-                                .await
-                                {
-                                    crate::log::emit(
-                                        crate::log::session_level(&error),
-                                        "proxy/hysteria/inbound",
-                                        &format!("UDP session closed: {error:#}"),
-                                    );
-                                }
-                            });
-                            mru = Some((
-                                session_id,
-                                Uplink {
-                                    packets,
-                                    direct,
-                                    fragments: Defragmenter::new(defrag),
-                                    activity,
-                                    last: None,
-                                },
-                            ));
-                        }
+                    Some(_) => Some((true, datagram)),
+                    None => Some((false, datagram)),
+                };
+                if let Some((was_closed, datagram)) = closed {
+                    if was_closed {
+                        sessions.remove(&session_id);
                     }
-                }
-                if let Some((id, uplink)) = mru.as_mut()
-                    && *id == session_id
-                {
-                    let RawDatagram {
-                        packet,
-                        fragment,
-                        count,
-                        address,
-                        data,
-                        ..
-                    } = datagram;
-                    let Uplink {
-                        packets,
-                        direct,
-                        fragments,
-                        activity,
-                        last,
-                    } = uplink;
-                    if let Some(data) = fragments.push_part_at(packet, fragment, count, data, now)
-                        && let Some(target) = cached_target(last, &address)
-                    {
-                        activity.touch_at(now);
-                        if !direct.try_send(target, &data) {
-                            let target = target.clone();
-                            direct.queue();
-                            // Zero-copy: pass the QUIC datagram's `Bytes` payload directly.
-                            if packets.try_send(Packet { target, data }).is_err() {
-                                direct.unqueue();
+                    if sessions.len() >= MAX_UDP_SESSIONS {
+                        sessions.retain(|_, uplink| !uplink.packets.is_closed());
+                    }
+                    if sessions.len() < MAX_UDP_SESSIONS {
+                        // Packets go straight to the relay; the session task only
+                        // carries replies and watches the idle time.
+                        let (packets, input) = mpsc::channel(64);
+                        let direct = Arc::new(udp::Direct::default());
+                        let activity = Arc::new(Activity::new());
+                        let defrag = session.inbound.defrag.clone();
+                        let (connection, session, id) =
+                            (connection.clone(), session.clone(), session_id);
+                        let relay_activity = activity.clone();
+                        let relay_direct = direct.clone();
+                        relays.spawn(async move {
+                            if let Err(error) = udp_session(
+                                connection,
+                                session,
+                                id,
+                                input,
+                                relay_activity,
+                                relay_direct,
+                            )
+                            .await
+                            {
+                                crate::log::emit(
+                                    crate::log::session_level(&error),
+                                    "proxy/hysteria/inbound",
+                                    &format!("UDP session closed: {error:#}"),
+                                );
                             }
-                        }
+                        });
+                        let uplink = sessions.entry(session_id).or_insert_with(|| Uplink {
+                            packets,
+                            direct,
+                            fragments: Defragmenter::new(defrag),
+                            activity,
+                            last: None,
+                        });
+                        dispatch_uplink(uplink, datagram, now);
                     }
                 }
             }
@@ -1707,28 +1957,109 @@ async fn udp_sessions(connection: &quinn::Connection, session: &Arc<Session>) ->
     }
 }
 
-/// Stack buffer for lock-free `ip:port` / `[ipv6]:port` formatting on UDP replies.
-/// Maximum IPv6 socket address is 53 bytes (`[ffff:...:255.255.255.255]:65535`).
-struct StackAddrBuf {
+#[inline]
+fn push_u8_dec(buf: &mut [u8; 64], pos: &mut usize, v: u8) {
+    if v >= 100 {
+        buf[*pos] = b'0' + (v / 100);
+        buf[*pos + 1] = b'0' + ((v / 10) % 10);
+        buf[*pos + 2] = b'0' + (v % 10);
+        *pos += 3;
+    } else if v >= 10 {
+        buf[*pos] = b'0' + (v / 10);
+        buf[*pos + 1] = b'0' + (v % 10);
+        *pos += 2;
+    } else {
+        buf[*pos] = b'0' + v;
+        *pos += 1;
+    }
+}
+
+#[inline]
+pub(crate) fn format_u16_dec(mut v: u16, out: &mut [u8; 5]) -> usize {
+    let mut tmp = [0u8; 5];
+    let mut n = 0usize;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in 0..n {
+        out[i] = tmp[n - 1 - i];
+    }
+    n
+}
+
+#[inline]
+fn push_u16_dec(buf: &mut [u8; 64], pos: &mut usize, v: u16) {
+    let mut tmp = [0u8; 5];
+    let n = format_u16_dec(v, &mut tmp);
+    buf[*pos..*pos + n].copy_from_slice(&tmp[..n]);
+    *pos += n;
+}
+
+/// Stack buffer for lock-free `ip:port` / `[ipv6]:port` formatting on UDP replies
+/// and outbound sends. Maximum IPv6 socket address is 53 bytes
+/// (`[ffff:...:255.255.255.255]:65535`).
+pub(crate) struct StackAddrBuf {
     buf: [u8; 64],
     len: usize,
 }
 
 impl StackAddrBuf {
     #[inline]
-    fn format_socket(ip: IpAddr, port: u16) -> Self {
-        use std::fmt::Write;
+    pub(crate) fn format_socket(ip: IpAddr, port: u16) -> Self {
         let mut out = Self {
             buf: [0u8; 64],
             len: 0,
         };
-        let _ = write!(&mut out, "{}", SocketAddr::new(ip, port));
+        match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, c, d] = v4.octets();
+                let mut pos = 0usize;
+                push_u8_dec(&mut out.buf, &mut pos, a);
+                out.buf[pos] = b'.';
+                pos += 1;
+                push_u8_dec(&mut out.buf, &mut pos, b);
+                out.buf[pos] = b'.';
+                pos += 1;
+                push_u8_dec(&mut out.buf, &mut pos, c);
+                out.buf[pos] = b'.';
+                pos += 1;
+                push_u8_dec(&mut out.buf, &mut pos, d);
+                out.buf[pos] = b':';
+                pos += 1;
+                push_u16_dec(&mut out.buf, &mut pos, port);
+                out.len = pos;
+            }
+            IpAddr::V6(v6) => {
+                use std::fmt::Write;
+                out.buf[0] = b'[';
+                out.len = 1;
+                let _ = write!(&mut out, "{v6}");
+                let mut pos = out.len;
+                out.buf[pos] = b']';
+                pos += 1;
+                out.buf[pos] = b':';
+                pos += 1;
+                push_u16_dec(&mut out.buf, &mut pos, port);
+                out.len = pos;
+            }
+        }
         out
     }
 
     #[inline]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.buf[..self.len]).expect("ASCII socket address")
+        std::str::from_utf8(self.as_bytes()).expect("ASCII socket address")
     }
 }
 
@@ -1752,6 +2083,9 @@ pub(crate) struct Replies {
     connection: quinn::Connection,
     id: u32,
     activity: Arc<Activity>,
+    /// Cached `connection.max_datagram_size()` (`0` = uninitialized), refreshed
+    /// only when `send_datagram_wait` returns `SendDatagramError::TooLarge`.
+    cached_limit: AtomicUsize,
     /// Packet ids of fragmented replies (1..=u16::MAX, wrapping past 0).
     next_packet: AtomicU16,
     /// Last formatted `Host::Name` source address; `Host::Ip` is formatted
@@ -1782,18 +2116,58 @@ impl Replies {
         }
     }
 
+    #[inline]
+    fn current_limit(&self) -> Option<usize> {
+        let cached = self.cached_limit.load(Relaxed);
+        if cached != 0 {
+            return Some(cached);
+        }
+        self.refresh_limit()
+    }
+
+    #[cold]
+    fn refresh_limit(&self) -> Option<usize> {
+        let limit = self.connection.max_datagram_size()?;
+        if limit > 0 {
+            self.cached_limit.store(limit, Relaxed);
+        }
+        Some(limit)
+    }
+
+    async fn send_with_limit(
+        &self,
+        address: &[u8],
+        data: &[u8],
+        limit: usize,
+    ) -> std::result::Result<(), quinn::SendDatagramError> {
+        if let Some(whole) = encode_whole(self.id, address, data, limit) {
+            return self.connection.send_datagram_wait(whole).await;
+        }
+        // Packet ids belong only to fragmented replies. Allocate one and send
+        // every fragment under the same gate, including queue backpressure.
+        send_fragmented(
+            &self.fragment_gate,
+            || {
+                let next = self.alloc_packet_id();
+                FragmentEncoder::new(self.id, next, address, data, limit)
+            },
+            |part| self.connection.send_datagram_wait(part),
+        )
+        .await
+    }
+
     /// Err ends the session: the connection is gone.
     pub(crate) async fn send(&self, reply: Packet) -> Result<(), ()> {
         self.activity.touch();
-        let Some(limit) = self.connection.max_datagram_size() else {
+        let Some(limit) = self.current_limit() else {
             return Ok(());
         };
         let stack_addr;
         let cached_addr;
-        let address: &str = match &reply.target.host {
+        let address: &[u8] = match &reply.target.host {
             Host::Ip(ip) => {
                 stack_addr = StackAddrBuf::format_socket(*ip, reply.target.port);
-                stack_addr.as_str()
+                stack_addr.as_bytes()
             }
             Host::Name(_) => {
                 cached_addr = {
@@ -1809,50 +2183,43 @@ impl Replies {
                     }
                     cache.as_ref().expect("reply address").1.clone()
                 };
-                &cached_addr
+                cached_addr.as_bytes()
             }
         };
-        if let Some(whole) = encode_whole(self.id, address, &reply.data, limit) {
-            return self.queue(whole).await;
+        match self.send_with_limit(address, &reply.data, limit).await {
+            Ok(()) => Ok(()),
+            Err(quinn::SendDatagramError::TooLarge) => {
+                let Some(refreshed) = self.refresh_limit() else {
+                    return Ok(());
+                };
+                let retry = self.send_with_limit(address, &reply.data, refreshed).await;
+                if retry.is_err() {
+                    self.failed.notify_one();
+                }
+                retry.map_err(drop)
+            }
+            Err(_) => {
+                // A stored permit: the session sees it even if not waiting yet.
+                self.failed.notify_one();
+                Err(())
+            }
         }
-        // Packet ids belong only to fragmented replies. Allocate one and send
-        // every fragment under the same gate, including queue backpressure.
-        send_fragmented(
-            &self.fragment_gate,
-            || {
-                let next = self.alloc_packet_id();
-                FragmentEncoder::new(self.id, next, address, &reply.data, limit)
-            },
-            |part| self.queue(part),
-        )
-        .await
-    }
-
-    /// Queues a datagram, waiting for room; a failure ends the session (a
-    /// lost connection also ends it through `closed()`).
-    async fn queue(&self, datagram: Bytes) -> Result<(), ()> {
-        let result = self.connection.send_datagram_wait(datagram).await;
-        if result.is_err() {
-            // A stored permit: the session sees it even if not waiting yet.
-            self.failed.notify_one();
-        }
-        result.map_err(drop)
     }
 }
 
 /// Sends one fragmented reply while holding the session's fragment gate.
 /// `prepare` runs under the gate too, so packet-id allocation order matches
 /// the order in which complete replies reach the connection.
-async fn send_fragmented<I, P, F, Fut>(
+async fn send_fragmented<I, P, F, Fut, E>(
     gate: &tokio::sync::Mutex<()>,
     prepare: P,
     mut queue: F,
-) -> Result<(), ()>
+) -> std::result::Result<(), E>
 where
     I: IntoIterator<Item = Bytes>,
     P: FnOnce() -> I,
     F: FnMut(Bytes) -> Fut,
-    Fut: Future<Output = Result<(), ()>>,
+    Fut: Future<Output = std::result::Result<(), E>>,
 {
     let _gate = gate.lock().await;
     for part in prepare() {
@@ -1877,10 +2244,12 @@ async fn udp_session(
     };
     // Idle time counts traffic in both directions, as Go's InterConn does.
     let idle = session.inbound.udp_idle;
+    let initial_limit = connection.max_datagram_size().unwrap_or(0);
     let replies = Arc::new(Replies {
         connection,
         id,
         activity: activity.clone(),
+        cached_limit: AtomicUsize::new(initial_limit),
         next_packet: AtomicU16::new(0),
         domain_cache: Default::default(),
         fragment_gate: tokio::sync::Mutex::new(()),
@@ -2313,13 +2682,13 @@ mod tests {
         };
         let wire = datagram.encode();
         assert_eq!(
-            encode_whole(5, "example.com:443", b"payload", wire.len()).unwrap(),
+            encode_whole(5, b"example.com:443", b"payload", wire.len()).unwrap(),
             wire
         );
-        assert!(encode_whole(5, "example.com:443", b"payload", wire.len() - 1).is_none());
+        assert!(encode_whole(5, b"example.com:443", b"payload", wire.len() - 1).is_none());
         let raw = RawDatagram::parse(wire).unwrap();
-        assert_eq!(&raw.address[..], b"example.com:443");
-        assert_eq!(&raw.data[..], b"payload");
+        assert_eq!(raw.address_bytes(), b"example.com:443");
+        assert_eq!(raw.payload_bytes(), b"payload");
     }
 
     #[test]
@@ -2407,7 +2776,7 @@ mod tests {
                 datagram.packet,
                 datagram.fragment,
                 datagram.count,
-                datagram.data,
+                datagram.into_payload(),
             ) {
                 whole.push(data);
             }
@@ -2798,6 +3167,9 @@ mod tests {
     #[test]
     fn stack_addr_buf_matches_target_authority() {
         let cases: &[SocketAddr] = &[
+            "0.0.0.0:0".parse().unwrap(),
+            "1.2.3.4:80".parse().unwrap(),
+            "10.20.30.40:443".parse().unwrap(),
             "192.0.2.1:53".parse().unwrap(),
             "255.255.255.255:65535".parse().unwrap(),
             "[::1]:443".parse().unwrap(),
