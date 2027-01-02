@@ -14,11 +14,12 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail, ensure};
 use regex::Regex;
 use serde::Deserialize;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
 use crate::backend::{Backend, Tunnel, dial};
+use crate::egress::Egress;
 use crate::hints::{HintCache, HintCacheReadGuard};
 use crate::routing::{Host, Router, StringList, Target};
 use crate::tls_stream::TlsStream;
@@ -673,9 +674,20 @@ impl Observer {
             Self::Burst(burst) => burst.status_at(tag, now),
             Self::Both {
                 observatory, burst, ..
-            } => observatory
-                .status_at(tag, now)
-                .or_else(|| burst.status_at(tag, now)),
+            } => match (observatory.status_at(tag, now), burst.status_at(tag, now)) {
+                (Some(mut ordinary), Some(samples)) => {
+                    // An empty window is not a failed probe. A reactive eviction
+                    // remains authoritative even if every sample has expired.
+                    if samples.health_ping.is_none_or(|hp| hp.all > 0) {
+                        ordinary.alive &= samples.alive;
+                        ordinary.health_ping = samples.health_ping;
+                    } else if burst.reactive.is_evicted(tag) {
+                        ordinary.alive = false;
+                    }
+                    Some(ordinary)
+                }
+                (ordinary, samples) => ordinary.or(samples),
+            },
         }
     }
 
@@ -813,11 +825,10 @@ impl Observer {
             } => {
                 let (obs_alive, obs_evicted, obs_spiking, in_obs) =
                     observatory.candidate_state_at(tag, now, check_dead);
-                let need_burst_status = check_dead && obs_alive.is_none();
                 let (burst_alive, burst_evicted, burst_spiking, in_burst) =
-                    burst.candidate_state_at(tag, now, need_burst_status);
+                    burst.candidate_state_at(tag, now, check_dead && obs_alive.is_none());
                 CandidateFlags {
-                    dead: obs_alive.or(burst_alive) == Some(false),
+                    dead: obs_alive.or(burst_alive) == Some(false) || (check_dead && burst_evicted),
                     evicted: (in_obs && obs_evicted) || (in_burst && burst_evicted),
                     spiking: (in_obs && obs_spiking) || (in_burst && burst_spiking),
                 }
@@ -1052,7 +1063,7 @@ impl LeastLoad {
                 continue;
             }
             if let Some(max_rtt) = self.max_rtt
-                && health.delay >= max_rtt
+                && health.health_ping.map_or(health.delay, |hp| hp.average) >= max_rtt
             {
                 continue;
             }
@@ -2691,45 +2702,107 @@ async fn probe(
     method: &str,
     probe_timeout: Duration,
 ) -> Result<Duration> {
+    let egress = match tag {
+        Some(tag) => router.egress(tag).context("outbound unavailable")?,
+        None => Arc::new(Egress::Direct(Default::default())),
+    };
+    probe_egress(
+        router,
+        &egress,
+        url,
+        ProbeKind::Health(method),
+        probe_timeout,
+    )
+    .await
+}
+
+pub(crate) enum ProbeKind<'a> {
+    Health(&'a str),
+    Clash,
+}
+
+async fn check_clash_status(stream: impl tokio::io::AsyncRead + Unpin) -> Result<()> {
+    let mut line = Vec::new();
+    BufReader::new(stream.take(8192))
+        .read_until(b'\n', &mut line)
+        .await?;
+    let line = line
+        .strip_suffix(b"\r\n")
+        .context("incomplete HTTP status line")?;
+    let status = line
+        .strip_prefix(b"HTTP/1.1 ")
+        .or_else(|| line.strip_prefix(b"HTTP/1.0 "))
+        .context("invalid HTTP version")?;
+    let [b'2' | b'3', b'0'..=b'9', b'0'..=b'9', b' ', reason @ ..] = status else {
+        bail!("expected HTTP 2xx or 3xx status");
+    };
+    ensure!(
+        reason
+            .iter()
+            .all(|&b| matches!(b, b'\t' | 0x20..=0x7e | 0x80..=0xff)),
+        "invalid HTTP reason phrase"
+    );
+    Ok(())
+}
+
+pub(crate) async fn probe_egress(
+    router: &Router,
+    egress: &Egress,
+    url: &str,
+    kind: ProbeKind<'_>,
+    probe_timeout: Duration,
+) -> Result<Duration> {
+    let method = match kind {
+        ProbeKind::Health(method) => method,
+        ProbeKind::Clash => "GET",
+    };
     let uri: http::Uri = url.parse().context("invalid probeUrl")?;
     let secure = uri.scheme_str() == Some("https");
-    let name = uri.host().context("probeUrl without a host")?.to_owned();
+    let host = uri.host().context("probeUrl without a host")?;
+    let name = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let authority = uri.authority().context("probeUrl without authority")?;
+    ensure!(
+        !authority.as_str().contains('@'),
+        "unexpected userinfo in probe URL"
+    );
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
     let path = uri.path_and_query().map_or("/", |path| path.as_str());
     let target = Target {
         host: name
             .parse()
             .map(Host::Ip)
-            .unwrap_or_else(|_| Host::Name(name.clone())),
+            .unwrap_or_else(|_| Host::Name(name.to_owned())),
         port,
     };
     let started = Instant::now();
     timeout(probe_timeout, async {
-        let egress = match tag {
-            Some(tag) => router.egress(tag).context("outbound unavailable")?,
-            None => Arc::new(crate::egress::Egress::Direct(Default::default())),
-        };
-        let addresses = match egress.as_ref() {
-            crate::egress::Egress::Direct(direct) => {
-                direct.addresses(router, &target, false).await?
-            }
+        let addresses = match egress {
+            Egress::Direct(direct) => direct.addresses(router, &target, false).await?,
             _ => Vec::new(),
         };
-        let stream = dial(router, &egress, &target, &addresses).await?;
+        let stream = dial(router, egress, &target, &addresses).await?;
         let mut stream: Box<dyn Tunnel> = if secure {
             let tls = probe_tls_config()?;
-            let name = rustls::pki_types::ServerName::try_from(name.clone())?;
+            let name = rustls::pki_types::ServerName::try_from(name.to_owned())?;
             Box::new(TlsStream::connect(stream, tls, name).await?)
         } else {
             stream
         };
         let request =
-            format!("{method} {path} HTTP/1.1\r\nHost: {name}\r\nConnection: close\r\n\r\n");
+            format!("{method} {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: close\r\n\r\n");
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
-        let mut status = [0; 5];
-        stream.read_exact(&mut status).await?;
-        ensure!(&status == b"HTTP/", "probe answer is not HTTP");
+        match kind {
+            ProbeKind::Clash => check_clash_status(&mut stream).await?,
+            ProbeKind::Health(_) => {
+                let mut status = [0; 5];
+                stream.read_exact(&mut status).await?;
+                ensure!(&status == b"HTTP/", "probe answer is not HTTP");
+            }
+        }
         Ok::<_, anyhow::Error>(started.elapsed())
     })
     .await?
@@ -2738,6 +2811,30 @@ async fn probe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn clash_requires_a_complete_bounded_success_status() {
+        for line in ["HTTP/1.1 204 No Content\r\n", "HTTP/1.0 302 Found\r\n"] {
+            check_clash_status(line.as_bytes()).await.unwrap();
+        }
+        for line in [
+            "HTTP/",
+            "HTTP/1.1 200 OK",
+            "HTTP/1.1 200 OK\n",
+            "HTTP/1.1 2000 OK\r\n",
+            "HTTP/1.1 2xx OK\r\n",
+            "HTTP/1.1 403 Forbidden\r\n",
+            "HTTP/1.1 500 Error\r\n",
+            "HTTP/1.1 200 a\0b\r\n",
+        ] {
+            assert!(
+                check_clash_status(line.as_bytes()).await.is_err(),
+                "{line:?}"
+            );
+        }
+        let long = format!("HTTP/1.1 200 {}\r\n", "x".repeat(8192));
+        assert!(check_clash_status(long.as_bytes()).await.is_err());
+    }
 
     fn balancer(strategy: &str, fallback: &str) -> Balancer {
         let config = serde_json::from_value(serde_json::json!({
@@ -2800,6 +2897,57 @@ mod tests {
                 .replace_rtts(burst.epoch, rtts);
         }
         Observer::Burst(burst)
+    }
+
+    #[test]
+    fn overlapping_observers_keep_ping_but_apply_burst_tolerance_and_either_eviction() {
+        let Observer::Observatory(ordinary) = observed(&[("x-1", Some(10)), ("x-2", Some(50))])
+        else {
+            unreachable!()
+        };
+        let sample = |fail, ms| OutboundHealth {
+            alive: true,
+            delay: Duration::from_millis(ms),
+            health_ping: Some(HealthStats {
+                all: 4,
+                fail,
+                average: Duration::from_millis(ms),
+                deviation: Duration::ZERO,
+            }),
+        };
+        let Observer::Burst(burst) =
+            burst_observed(&[("x-1", sample(2, 20)), ("x-2", sample(0, 100))])
+        else {
+            unreachable!()
+        };
+        let both = Observer::both(ordinary, burst);
+        let ping = balancer("leastPing", "other");
+        assert_eq!(ping.pick(Some(&both), None).as_deref(), Some("x-1"));
+        let health = both.status("x-1").unwrap();
+        assert_eq!(health.delay, Duration::from_millis(10));
+        assert_eq!(health.health_ping.unwrap().fail, 2);
+        let mut load = balancer("leastLoad", "other");
+        let Strategy::LeastLoad(settings) = &mut load.strategy else {
+            unreachable!()
+        };
+        settings.tolerance = 0.25;
+        assert_eq!(load.pick(Some(&both), None).as_deref(), Some("x-2"));
+        let expired = Instant::now() + Duration::from_secs(601);
+        assert!(both.status_at("x-1", expired).unwrap().alive);
+        assert!(!both.candidate_flags_at("x-1", expired, true).dead);
+        let Observer::Both {
+            observatory, burst, ..
+        } = &both
+        else {
+            unreachable!()
+        };
+        burst.record("x-1".into(), None);
+        assert!(!both.status("x-1").unwrap().alive);
+        assert!(both.candidate_flags_at("x-1", Instant::now(), true).dead);
+        assert_eq!(ping.pick(Some(&both), None).as_deref(), Some("x-2"));
+        observatory.record("x-2".into(), Err(anyhow::anyhow!("failed probe")));
+        assert!(!both.status("x-2").unwrap().alive);
+        assert_eq!(ping.pick(Some(&both), None).as_deref(), Some("other"));
     }
 
     #[test]

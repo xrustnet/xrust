@@ -764,9 +764,10 @@ pub async fn run_cli() -> Result<()> {
     }
     if config.api_mode.enable_clash_rest() {
         let clash_cfg = config.clash_api.clone().unwrap_or_default();
-        let clash_state = Arc::new(api_clash::ClashApiState::new(Some(
-            config.state.stats.metrics.clone(),
-        )));
+        let clash_state = Arc::new(
+            api_clash::ClashApiState::new(Some(config.state.stats.metrics.clone()))
+                .with_backend(&config.backend),
+        );
         config.backend.set_clash_api(Some(clash_state.clone()));
         let backend = config.backend.clone();
         let shutdown = shutdown_rx.clone();
