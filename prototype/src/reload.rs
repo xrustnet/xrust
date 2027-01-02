@@ -35,11 +35,13 @@ struct VlessBindKey {
     addresses: Vec<SocketAddr>,
     unix: Option<(PathBuf, Option<u32>)>,
     is_h3: bool,
-    tfo: bool,
+    h3_mask: String,
+    tfo: i32,
     v6only: bool,
     mark: i32,
     interface: String,
     congestion: String,
+    custom_sockopt: Vec<crate::config::CustomSockoptConfig>,
 }
 
 impl VlessBindKey {
@@ -48,11 +50,13 @@ impl VlessBindKey {
             addresses: inbound.addresses.clone(),
             unix: inbound.unix.as_ref().map(|u| (u.path.clone(), u.mode)),
             is_h3: matches!(inbound.transport, Transport::Http3 { .. }),
-            tfo: inbound.socket_options.tcp_fast_open_enabled(),
+            h3_mask: inbound.transport.h3_mask_key(),
+            tfo: inbound.socket_options.tcp_fast_open.max(0),
             v6only: inbound.socket_options.v6only,
             mark: inbound.socket_options.mark,
             interface: inbound.socket_options.interface.clone(),
             congestion: inbound.socket_options.tcp_congestion().to_owned(),
+            custom_sockopt: inbound.socket_options.custom_sockopt.clone(),
         }
     }
 }
@@ -60,22 +64,24 @@ impl VlessBindKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct LocalBindKey {
     addresses: Vec<SocketAddr>,
-    tfo: bool,
+    tfo: i32,
     v6only: bool,
     mark: i32,
     interface: String,
     congestion: String,
+    custom_sockopt: Vec<crate::config::CustomSockoptConfig>,
 }
 
 impl LocalBindKey {
     fn from_inbound(inbound: &crate::client::Inbound) -> Self {
         Self {
             addresses: inbound.addresses.clone(),
-            tfo: inbound.socket_options.tcp_fast_open_enabled(),
+            tfo: inbound.socket_options.tcp_fast_open.max(0),
             v6only: inbound.socket_options.v6only,
             mark: inbound.socket_options.mark,
             interface: inbound.socket_options.interface.clone(),
             congestion: inbound.socket_options.tcp_congestion().to_owned(),
+            custom_sockopt: inbound.socket_options.custom_sockopt.clone(),
         }
     }
 }
@@ -104,6 +110,33 @@ enum RunningKind {
     },
     WireGuard(Arc<crate::wireguard::Inbound>),
     Tun(Arc<crate::tun::Inbound>),
+    Tuic(Arc<crate::tuic::TuicInbound>),
+    ShadowQuic(Arc<crate::shadowquic::ShadowQuicInbound>),
+    AnyTls {
+        tag: String,
+        addr: SocketAddr,
+        inbound: Arc<crate::anytls::AnyTlsInbound>,
+    },
+    ShadowTls {
+        tag: String,
+        addr: SocketAddr,
+        inbound: Arc<crate::shadowtls::ShadowTlsInbound>,
+    },
+    Naive {
+        tag: String,
+        addr: SocketAddr,
+        inbound: Arc<crate::naive::NaiveInbound>,
+    },
+    Mieru {
+        tag: String,
+        addr: SocketAddr,
+        inbound: Arc<crate::mieru::MieruInbound>,
+    },
+    Masque {
+        addr: SocketAddr,
+        config: crate::masque::MasqueInboundConfig,
+        inbound: Mutex<Option<crate::masque::MasqueInbound>>,
+    },
     ReverseBridge,
 }
 
@@ -195,47 +228,6 @@ async fn stop_many_accepting(items: Vec<RunningInbound>) -> Vec<quinn::Endpoint>
         .collect()
 }
 
-struct RunningMasque {
-    addr: SocketAddr,
-    fingerprint: String,
-    endpoint: quinn::Endpoint,
-    shutdown_tx: watch::Sender<bool>,
-    task: Option<tokio::task::JoinHandle<Result<()>>>,
-}
-
-impl RunningMasque {
-    fn signal(&self) {
-        let _ = self.shutdown_tx.send(true);
-    }
-
-    async fn stop(mut self) {
-        self.signal();
-        self.endpoint.close(0u32.into(), b"reload");
-        if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.endpoint.wait_idle()).await;
-    }
-
-    async fn stop_accepting(mut self) -> quinn::Endpoint {
-        self.signal();
-        if let Some(mut task) = self.task.take()
-            && tokio::time::timeout(Duration::from_secs(2), &mut task)
-                .await
-                .is_err()
-        {
-            task.abort();
-            let _ = task.await;
-        }
-        self.endpoint
-    }
-}
-
 struct ManagedTask {
     shutdown_tx: watch::Sender<bool>,
     handle: tokio::task::JoinHandle<()>,
@@ -259,6 +251,11 @@ struct OptionalSubsystems {
     observatory: Option<ManagedTask>,
     srs_updater: Option<ManagedTask>,
     metrics: Option<(SocketAddr, ManagedTask)>,
+    auto_redirect: Option<(
+        crate::tproxy::AutoRedirectConfig,
+        crate::tproxy::NftablesRedirect,
+    )>,
+    io_uring: Option<crate::io_uring_copy::IoUringConfig>,
 }
 
 impl OptionalSubsystems {
@@ -272,15 +269,38 @@ impl OptionalSubsystems {
         if let Some((_, task)) = self.metrics.take() {
             task.stop().await;
         }
+        if let Some((_, mut redirect)) = self.auto_redirect.take()
+            && let Err(err) = redirect.cleanup()
+        {
+            crate::log::warn("tproxy", &format!("auto_redirect cleanup failed: {err:#}"));
+        }
     }
+}
+
+fn same_auto_redirect_config(
+    a: &crate::tproxy::AutoRedirectConfig,
+    b: &crate::tproxy::AutoRedirectConfig,
+) -> bool {
+    a.enabled == b.enabled
+        && a.mode == b.mode
+        && a.tproxy_port == b.tproxy_port
+        && a.fwmark == b.fwmark
+        && a.route_table == b.route_table
+        && a.bypass_mark == b.bypass_mark
+        && a.table_name == b.table_name
+        && a.enable_ipv6 == b.enable_ipv6
+        && a.enable_udp == b.enable_udp
+        && a.dns_hijack_port == b.dns_hijack_port
+        && a.bypass_cidrs == b.bypass_cidrs
+        && a.interfaces == b.interfaces
+        && a.exclude_uids == b.exclude_uids
 }
 
 #[derive(Default)]
 struct InboundManager {
     shutting_down: bool,
     running: HashMap<String, RunningInbound>,
-    masque: HashMap<String, RunningMasque>,
-    /// Raw config of dokodemo/wireguard inbounds as last applied by a reload, so an
+    /// Raw config of dokodemo/wireguard/etc. inbounds as last applied by a reload, so an
     /// unchanged one is not torn down (and its UDP peers dropped) by every reload.
     fingerprints: HashMap<String, String>,
     subsystems: OptionalSubsystems,
@@ -304,6 +324,7 @@ pub struct ConfigReloader {
     backend: Arc<Backend>,
     cert_reloader: Arc<CertReloader>,
     inbounds: tokio::sync::Mutex<InboundManager>,
+    disk_reload_lock: tokio::sync::Mutex<()>,
     last_mtimes: Mutex<Vec<(PathBuf, Option<SystemTime>)>>,
     observatory_traffic: Option<Arc<crate::state::Traffic>>,
     observatory_refresh: Option<Arc<tokio::sync::Notify>>,
@@ -323,6 +344,7 @@ impl ConfigReloader {
             backend,
             cert_reloader,
             inbounds: tokio::sync::Mutex::new(InboundManager::default()),
+            disk_reload_lock: tokio::sync::Mutex::new(()),
             last_mtimes: Mutex::new(initial_mtimes),
             observatory_traffic: None,
             observatory_refresh: None,
@@ -390,6 +412,56 @@ impl ConfigReloader {
         }
     }
 
+    fn sync_auto_redirect(
+        &self,
+        mgr: &mut InboundManager,
+        desired: Option<crate::tproxy::AutoRedirectConfig>,
+    ) {
+        let desired = desired.filter(|cfg| cfg.enabled);
+        let unchanged = match (mgr.subsystems.auto_redirect.as_ref(), desired.as_ref()) {
+            (None, None) => true,
+            (Some((cur, _)), Some(des)) => same_auto_redirect_config(cur, des),
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        if let Some((_, mut old)) = mgr.subsystems.auto_redirect.take()
+            && let Err(err) = old.cleanup()
+        {
+            crate::log::warn("tproxy", &format!("auto_redirect cleanup failed: {err:#}"));
+        }
+        if let Some(cfg) = desired {
+            match crate::tproxy::NftablesRedirect::new(cfg.clone()) {
+                Ok(mut redirect) => match redirect.apply() {
+                    Ok(()) => {
+                        crate::log::info(
+                            "tproxy",
+                            &format!(
+                                "auto_redirect nftables rules applied (table={}, port={})",
+                                redirect.config().table_name,
+                                redirect.config().tproxy_port
+                            ),
+                        );
+                        mgr.subsystems.auto_redirect = Some((cfg, redirect));
+                    }
+                    Err(err) => {
+                        crate::log::warn(
+                            "tproxy",
+                            &format!("auto_redirect setup skipped/failed: {err:#}"),
+                        );
+                    }
+                },
+                Err(err) => {
+                    crate::log::warn(
+                        "tproxy",
+                        &format!("invalid auto_redirect configuration: {err:#}"),
+                    );
+                }
+            }
+        }
+    }
+
     async fn sync_metrics(
         &self,
         mgr: &mut InboundManager,
@@ -409,9 +481,45 @@ impl ConfigReloader {
         if same_port && let Some((_, task)) = mgr.subsystems.metrics.take() {
             task.stop().await;
         }
-        let listener = TcpListener::bind(new_addr)
-            .await
-            .with_context(|| format!("bind metrics listener {new_addr}"))?;
+        let listener = match TcpListener::bind(new_addr).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                if same_port && let Some(old_addr) = current {
+                    match TcpListener::bind(old_addr).await {
+                        Ok(restored) => {
+                            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+                            let registry = self.state.stats.metrics.clone();
+                            let handle = tokio::spawn(async move {
+                                if let Err(serve_err) =
+                                    crate::metrics::serve(restored, registry, shutdown_rx).await
+                                {
+                                    crate::log::warn(
+                                        "metrics",
+                                        &format!("metrics server exited: {serve_err:#}"),
+                                    );
+                                }
+                            });
+                            mgr.subsystems.metrics = Some((
+                                old_addr,
+                                ManagedTask {
+                                    shutdown_tx,
+                                    handle,
+                                },
+                            ));
+                        }
+                        Err(restore_err) => {
+                            crate::log::error(
+                                "metrics",
+                                &format!(
+                                    "failed to restore previous metrics listener {old_addr} after bind error: {restore_err:#}"
+                                ),
+                            );
+                        }
+                    }
+                }
+                return Err(err).with_context(|| format!("bind metrics listener {new_addr}"));
+            }
+        };
         let bound_addr = listener.local_addr().unwrap_or(new_addr);
         if !same_port && let Some((_, task)) = mgr.subsystems.metrics.take() {
             task.stop().await;
@@ -461,8 +569,43 @@ impl ConfigReloader {
     /// Starts all initial inbounds from `config` under the `InboundManager` so
     /// subsequent hot-reloads can diff, live-update, or gracefully drain them.
     pub async fn start_initial(&self, config: &mut Config) -> Result<()> {
+        crate::api_clash::register_backend(Arc::downgrade(&self.backend));
         let mut mgr = self.inbounds.lock().await;
         mgr.ensure_active()?;
+        mgr.subsystems.io_uring = Some(config.io_uring.clone());
+        let mut anytls_tags = std::mem::take(&mut config.anytls_tags).into_iter();
+        let mut shadowtls_tags = std::mem::take(&mut config.shadowtls_tags).into_iter();
+        let mut mieru_tags = std::mem::take(&mut config.mieru_tags).into_iter();
+        let anytls_inbounds: Vec<ParsedInbound> = std::mem::take(&mut config.anytls)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cfg)| {
+                let tag = anytls_tags.next().unwrap_or_else(|| {
+                    format!("{}anytls-{idx}", crate::state::INTERNAL_TAG_PREFIX)
+                });
+                ParsedInbound::AnyTls(tag, cfg)
+            })
+            .collect();
+        let shadowtls_inbounds: Vec<ParsedInbound> = std::mem::take(&mut config.shadowtls)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cfg)| {
+                let tag = shadowtls_tags.next().unwrap_or_else(|| {
+                    format!("{}shadowtls-{idx}", crate::state::INTERNAL_TAG_PREFIX)
+                });
+                ParsedInbound::ShadowTls(tag, cfg)
+            })
+            .collect();
+        let mieru_inbounds: Vec<ParsedInbound> = std::mem::take(&mut config.mieru)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, cfg)| {
+                let tag = mieru_tags
+                    .next()
+                    .unwrap_or_else(|| format!("{}mieru-{idx}", crate::state::INTERNAL_TAG_PREFIX));
+                ParsedInbound::Mieru(tag, cfg)
+            })
+            .collect();
         let mut prepared = Vec::new();
         for inbound in std::mem::take(&mut config.inbounds)
             .into_iter()
@@ -497,34 +640,43 @@ impl ConfigReloader {
                     .into_iter()
                     .map(ParsedInbound::Tun),
             )
+            .chain(
+                std::mem::take(&mut config.tuic)
+                    .into_iter()
+                    .map(ParsedInbound::Tuic),
+            )
+            .chain(
+                std::mem::take(&mut config.shadowquic)
+                    .into_iter()
+                    .map(ParsedInbound::ShadowQuic),
+            )
+            .chain(anytls_inbounds)
+            .chain(shadowtls_inbounds)
+            .chain(
+                std::mem::take(&mut config.naive)
+                    .into_iter()
+                    .map(ParsedInbound::Naive),
+            )
+            .chain(mieru_inbounds)
+            .chain(
+                std::mem::take(&mut config.masque)
+                    .into_iter()
+                    .map(ParsedInbound::Masque),
+            )
         {
             let tag = inbound.tag().to_owned();
             anyhow::ensure!(!mgr.running.contains_key(&tag), "inbound already exists");
-            let kind = RunningKind::new(inbound);
+            let kind = RunningKind::new(inbound)?;
             let sockets = kind.prepare()?;
             prepared.push((tag, kind, sockets));
-        }
-        let mut prepared_masque = Vec::new();
-        for inbound in std::mem::take(&mut config.masque) {
-            let tag = inbound.config.tag.clone();
-            anyhow::ensure!(
-                !mgr.running.contains_key(&tag) && !mgr.masque.contains_key(&tag),
-                "inbound already exists"
-            );
-            let addr = inbound.listen_addr()?;
-            let fingerprint = serde_json::to_string(&inbound.config).unwrap_or_default();
-            let endpoint = inbound.bind_endpoint()?;
-            prepared_masque.push((tag, addr, fingerprint, inbound, endpoint));
         }
         for (tag, kind, sockets) in prepared {
             self.start_bound(&mut mgr, tag, kind, sockets);
         }
-        for (tag, addr, fingerprint, inbound, endpoint) in prepared_masque {
-            self.start_masque_bound(&mut mgr, tag, addr, fingerprint, inbound, endpoint);
-        }
         for bridge in std::mem::take(&mut config.reverse_bridges) {
             self.start_reverse_bridge(&mut mgr, bridge);
         }
+        self.sync_auto_redirect(&mut mgr, config.auto_redirect.take());
         self.sync_observatory(&mut mgr).await;
         self.sync_srs_updater(&mut mgr).await;
         self.sync_metrics(&mut mgr, config.metrics_listen.take())
@@ -560,20 +712,8 @@ impl ConfigReloader {
         mgr.shutting_down = true;
         mgr.subsystems.stop_all().await;
         let drained: Vec<RunningInbound> = mgr.running.drain().map(|(_, v)| v).collect();
-        let drained_masque: Vec<RunningMasque> = mgr.masque.drain().map(|(_, v)| v).collect();
         drop(mgr);
-        let mut endpoints = stop_many_accepting(drained).await;
-        for m in &drained_masque {
-            m.signal();
-        }
-        let masque_endpoints = futures_util::future::join_all(
-            drained_masque
-                .into_iter()
-                .map(RunningMasque::stop_accepting),
-        )
-        .await;
-        endpoints.extend(masque_endpoints);
-        endpoints
+        stop_many_accepting(drained).await
     }
 
     /// Starts an inbound received through `HandlerService.AddInbound`.
@@ -597,6 +737,7 @@ impl ConfigReloader {
         }
         let raw_fingerprint = fingerprint.to_string();
         let settings_print = settings_fingerprint(&fingerprint);
+        let certs_stamp = cert_files_stamp(&fingerprint);
         let parsed = config::parse_inbound(value, &[])?;
         let mut mgr = self.inbounds.lock().await;
         mgr.ensure_active()?;
@@ -615,12 +756,51 @@ impl ConfigReloader {
             ParsedInbound::Local(_) | ParsedInbound::Dokodemo(_) | ParsedInbound::Tun(_)
         );
         let print = match &parsed {
-            ParsedInbound::Shadowsocks(_) | ParsedInbound::Hysteria(_) => Some(settings_print),
-            ParsedInbound::Wireguard(_) | ParsedInbound::Dokodemo(_) => Some(raw_fingerprint),
+            ParsedInbound::Shadowsocks(_) => Some(settings_print),
+            ParsedInbound::Hysteria(_) => Some(format!("{settings_print}{certs_stamp}")),
+            ParsedInbound::Tuic(_) | ParsedInbound::ShadowQuic(_) | ParsedInbound::Masque(_) => {
+                Some(format!("{raw_fingerprint}{certs_stamp}"))
+            }
+            ParsedInbound::Wireguard(_)
+            | ParsedInbound::Dokodemo(_)
+            | ParsedInbound::AnyTls(..)
+            | ParsedInbound::ShadowTls(..)
+            | ParsedInbound::Naive(_)
+            | ParsedInbound::Mieru(..) => Some(raw_fingerprint),
             _ => None,
         };
-        let kind = RunningKind::new(parsed);
-        let sockets = kind.prepare()?;
+        let vless_portals: Vec<String> = match &parsed {
+            ParsedInbound::Vless(vless) => vless
+                .users
+                .read()
+                .unwrap()
+                .values()
+                .filter_map(|u| u.reverse_tag.clone())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let kind = RunningKind::new(parsed)?;
+        if !vless_portals.is_empty()
+            && let Backend::Native(router) = self.backend.as_ref()
+        {
+            for portal_tag in &vless_portals {
+                if let Err(err) = router.add_vless_portal(portal_tag) {
+                    router.prune_vless_portals(&self.state);
+                    return Err(err);
+                }
+            }
+        }
+        let sockets = match kind.prepare() {
+            Ok(sockets) => sockets,
+            Err(err) => {
+                if !vless_portals.is_empty()
+                    && let Backend::Native(router) = self.backend.as_ref()
+                {
+                    router.prune_vless_portals(&self.state);
+                }
+                return Err(err);
+            }
+        };
         if is_local && let Backend::Native(router) = self.backend.as_ref() {
             router.insert_local(tag.clone());
         }
@@ -643,10 +823,6 @@ impl ConfigReloader {
             }
             self.remove_state_tag(tag);
             running.stop().await;
-            return true;
-        }
-        if let Some(masque) = mgr.masque.remove(tag) {
-            masque.stop().await;
             return true;
         }
         false
@@ -681,33 +857,19 @@ impl ConfigReloader {
                 }
             }
             for tag in dead_tags {
-                mgr.running.remove(&tag);
-            }
-            let mut dead_masque = Vec::new();
-            for (tag, running) in &mut mgr.masque {
-                if running.task.as_ref().is_some_and(|t| t.is_finished()) {
-                    let context = format!(
-                        "masque inbound '{}' unexpectedly exited",
-                        crate::state::display_tag(tag)
-                    );
-                    if let Some(task) = running.task.take() {
-                        let err = match task.await {
-                            Ok(Ok(())) => anyhow::anyhow!(context),
-                            Ok(Err(error)) => error.context(context),
-                            Err(error) => anyhow::Error::new(error).context(context),
-                        };
-                        crate::log::error("inbound", &format!("{err:#}"));
-                        last_error = Some(err);
+                if let Some(running) = mgr.running.remove(&tag) {
+                    for endpoint in running.endpoints {
+                        endpoint.close(0u32.into(), b"inbound exited");
                     }
-                    dead_masque.push(tag.clone());
                 }
-            }
-            for tag in dead_masque {
-                mgr.masque.remove(&tag);
+                mgr.fingerprints.remove(&tag);
+                if let Backend::Native(router) = self.backend.as_ref() {
+                    router.remove_local(&tag);
+                }
+                self.remove_state_tag(&tag);
             }
             if let Some(err) = last_error
                 && mgr.running.is_empty()
-                && mgr.masque.is_empty()
             {
                 return err;
             }
@@ -738,6 +900,9 @@ impl ConfigReloader {
 
     /// Reloads from explicit config file paths.
     pub async fn reload_from_paths(self: &Arc<Self>, paths: &[String]) -> Result<ReloadSummary> {
+        // Serialize disk reads and mtime updates so a slower concurrent reload
+        // cannot overwrite newer config with stale reads.
+        let _disk_guard = self.disk_reload_lock.lock().await;
         // Snapshot BEFORE reading: a write that lands after the read must still look changed.
         let paths_for_stat = paths.to_vec();
         let snapshot = tokio::task::spawn_blocking(move || snapshot_watch_mtimes(&paths_for_stat))
@@ -845,7 +1010,7 @@ impl ConfigReloader {
         let backend = self.backend.clone();
         let allowed_internal = dynamic_tags.clone();
         let state = self.state.clone();
-        let (parsed, prepared_log, prepared_router, new_prints) =
+        let (mut parsed, prepared_log, prepared_router, new_prints) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let mut parsed: ReloadConfig =
                     config::parse_reload_parts_allowing(value, &allowed_internal)?;
@@ -918,6 +1083,12 @@ impl ConfigReloader {
             .chain(parsed.hysteria.iter().map(|i| i.tag.as_str()))
             .chain(parsed.wireguard.iter().map(|i| i.tag.as_str()))
             .chain(parsed.tun.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.tuic.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.shadowquic.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.anytls.iter().map(|(tag, _)| tag.as_str()))
+            .chain(parsed.shadowtls.iter().map(|(tag, _)| tag.as_str()))
+            .chain(parsed.naive.iter().map(|i| i.tag.as_str()))
+            .chain(parsed.mieru.iter().map(|(tag, _)| tag.as_str()))
             .chain(parsed.masque.iter().map(|i| i.config.tag.as_str()))
             .chain(parsed.reverse_bridges.iter().map(|b| b.tag.as_str()))
         {
@@ -940,16 +1111,18 @@ impl ConfigReloader {
             })
             .map(|(tag, _)| tag.clone())
             .collect();
-        let mut releasing = HashMap::new();
+        let mut releasing: Vec<(listeners::Address, bool, String)> = Vec::new();
         for tag in &tags_to_stop {
+            let v6only = mgr.running[tag].kind.v6only();
             for address in mgr.running[tag].kind.addresses() {
-                releasing.insert(address, tag.clone());
+                releasing.push((address, v6only, tag.clone()));
             }
         }
 
         let mut live = Vec::new();
         let mut replacements = HashMap::new();
-        let mut claimed = HashSet::new();
+        let mut replacement_tombstone_keys: HashMap<String, HashSet<uuid::Uuid>> = HashMap::new();
+        let mut claimed: Vec<(listeners::Address, bool)> = Vec::new();
         let mut deferred = Vec::new();
         let mut conflicts = HashSet::new();
         let inbounds = parsed
@@ -966,7 +1139,29 @@ impl ConfigReloader {
             )
             .chain(parsed.hysteria.into_iter().map(ParsedInbound::Hysteria))
             .chain(parsed.wireguard.into_iter().map(ParsedInbound::Wireguard))
-            .chain(parsed.tun.into_iter().map(ParsedInbound::Tun));
+            .chain(parsed.tun.into_iter().map(ParsedInbound::Tun))
+            .chain(parsed.tuic.into_iter().map(ParsedInbound::Tuic))
+            .chain(parsed.shadowquic.into_iter().map(ParsedInbound::ShadowQuic))
+            .chain(
+                parsed
+                    .anytls
+                    .into_iter()
+                    .map(|(tag, cfg)| ParsedInbound::AnyTls(tag, cfg)),
+            )
+            .chain(
+                parsed
+                    .shadowtls
+                    .into_iter()
+                    .map(|(tag, cfg)| ParsedInbound::ShadowTls(tag, cfg)),
+            )
+            .chain(parsed.naive.into_iter().map(ParsedInbound::Naive))
+            .chain(
+                parsed
+                    .mieru
+                    .into_iter()
+                    .map(|(tag, cfg)| ParsedInbound::Mieru(tag, cfg)),
+            )
+            .chain(parsed.masque.into_iter().map(ParsedInbound::Masque));
 
         for inbound in inbounds {
             let tag = inbound.tag().to_owned();
@@ -974,21 +1169,55 @@ impl ConfigReloader {
                 live.push(inbound);
                 continue;
             }
-            let kind = RunningKind::new(inbound);
+            let kind = RunningKind::new(inbound)?;
+            match &kind {
+                RunningKind::Vless { config_users, .. } => {
+                    replacement_tombstone_keys.insert(tag.clone(), config_users.clone());
+                }
+                RunningKind::Shadowsocks { inbound, .. } => {
+                    replacement_tombstone_keys.insert(
+                        tag.clone(),
+                        shadowsocks_config_tombstone_keys(&inbound.users),
+                    );
+                }
+                RunningKind::Hysteria { inbound, .. } => {
+                    replacement_tombstone_keys
+                        .insert(tag.clone(), hysteria_config_tombstone_keys(&inbound.users));
+                }
+                _ => {}
+            }
+            let v6only = kind.v6only();
             let mut sockets = Sockets::default();
             for address in kind.addresses() {
                 anyhow::ensure!(
-                    claimed.insert(address.clone()),
+                    !claimed.iter().any(|(other, other_v6)| {
+                        addresses_overlap(&address, v6only, other, *other_v6)
+                    }),
                     "duplicate listener address {address:?}"
                 );
-                if let Some(owner) = releasing.get(&address) {
-                    conflicts.insert(owner.clone());
+                claimed.push((address.clone(), v6only));
+                let matching_owners: Vec<String> = releasing
+                    .iter()
+                    .filter(|(rel_addr, rel_v6, _)| {
+                        addresses_overlap(&address, v6only, rel_addr, *rel_v6)
+                    })
+                    .map(|(_, _, owner)| owner.clone())
+                    .collect();
+                if !matching_owners.is_empty() {
+                    conflicts.extend(matching_owners);
                     deferred.push((tag.clone(), address));
                 } else {
                     kind.bind(&mut sockets, address).with_context(|| {
                         let name = match &kind {
                             RunningKind::Hysteria { .. } => "Hysteria ",
                             RunningKind::Shadowsocks { .. } => "Shadowsocks ",
+                            RunningKind::Masque { .. } => "MASQUE ",
+                            RunningKind::Tuic(_) => "TUIC ",
+                            RunningKind::ShadowQuic(_) => "ShadowQUIC ",
+                            RunningKind::AnyTls { .. } => "AnyTLS ",
+                            RunningKind::ShadowTls { .. } => "ShadowTLS ",
+                            RunningKind::Naive { .. } => "Naive ",
+                            RunningKind::Mieru { .. } => "Mieru ",
                             _ => "",
                         };
                         format!(
@@ -998,7 +1227,6 @@ impl ConfigReloader {
                     })?;
                 }
             }
-            kind.prepare_tun(&mut sockets)?;
             replacements.insert(tag, (kind, sockets));
         }
 
@@ -1024,10 +1252,20 @@ impl ConfigReloader {
         for (tag, old) in stopped {
             if !desired_tags.contains(&tag) {
                 summary.inbounds_removed += 1;
-            } else if let Some((new, _)) = replacements.get(&tag)
-                && !self.state.removed_inbounds.read().unwrap().contains(&tag)
-            {
-                carry_users(&old, new, &self.state.stats);
+            } else if let Some((new, _)) = replacements.get(&tag) {
+                if self.state.removed_inbounds.read().unwrap().contains(&tag) {
+                    self.state.removed_users.write().unwrap().remove(&tag);
+                } else {
+                    let removed_users = self
+                        .state
+                        .removed_users
+                        .read()
+                        .unwrap()
+                        .get(&tag)
+                        .cloned()
+                        .unwrap_or_default();
+                    carry_users(&old, new, &self.state.stats, &removed_users);
+                }
             }
             self.remove_state_tag(&tag);
         }
@@ -1048,11 +1286,39 @@ impl ConfigReloader {
 
         parsed.policy.apply(&self.state.stats);
         self.state.stats.load_sampler.reconfigure(&parsed.hints);
+        crate::probe_defense::configure_global(parsed.probe_defense);
+        if let Some(prev_io_uring) = mgr.subsystems.io_uring.as_ref()
+            && *prev_io_uring != parsed.io_uring
+        {
+            crate::log::warn(
+                "app/reload",
+                "ioUring configuration changed on hot-reload; a process restart is required for ioUring changes to take effect",
+            );
+        }
+        mgr.subsystems.io_uring = Some(parsed.io_uring);
 
         if let (Backend::Native(router), Some(prouter)) = (self.backend.as_ref(), prepared_router) {
             router.set_hints_enabled(parsed.client_hints);
             router.apply_reload(prouter);
         }
+        if let Some(clash) = self.backend.clash_api() {
+            clash.refresh_from_backend(&self.backend);
+            if let Some(new_pg) = parsed.proxy_groups.take() {
+                if let Backend::Native(router) = self.backend.as_ref()
+                    && let Some(old_pg) = router.proxy_groups()
+                {
+                    for group in old_pg.list_groups() {
+                        if group.kind == crate::proxy_groups::ProxyGroupType::Select
+                            && let Some(selected) = clash.selected_proxy(&group.name).or(group.now)
+                        {
+                            let _ = new_pg.select(&group.name, &selected);
+                        }
+                    }
+                }
+                clash.set_proxy_groups(Some(new_pg));
+            }
+        }
+        self.sync_auto_redirect(mgr, parsed.auto_redirect.take());
         self.sync_observatory(mgr).await;
         self.sync_srs_updater(mgr).await;
         if let Err(err) = self.sync_metrics(mgr, parsed.metrics_listen).await {
@@ -1106,6 +1372,7 @@ impl ConfigReloader {
                     let mut updated = inbound;
                     updated.users = existing_users.clone();
                     register_vless_tls(&self.cert_reloader, &updated);
+                    activate_vless_acme(&updated);
                     if let Some(ptr) = vless_tls_ptr(&updated) {
                         newly_constructed_tls.insert(ptr);
                     }
@@ -1136,13 +1403,33 @@ impl ConfigReloader {
                     },
                     ParsedInbound::Shadowsocks(inbound),
                 ) => {
+                    let was_removed = self.state.removed_inbounds.read().unwrap().contains(&tag);
+                    if was_removed {
+                        old.users.write().unwrap().clear();
+                        config_users.clear();
+                        self.state.removed_users.write().unwrap().remove(&tag);
+                    }
                     if !dynamic_tags.contains(&tag) {
+                        let removed_users = self
+                            .state
+                            .removed_users
+                            .read()
+                            .unwrap()
+                            .get(&tag)
+                            .cloned()
+                            .unwrap_or_default();
+                        let tombstone_keys = shadowsocks_config_tombstone_keys(&inbound.users);
                         sync_shadowsocks_users(
                             &old.users,
                             &inbound.users,
                             &self.state.stats,
                             config_users,
+                            &removed_users,
                         );
+                        self.state.prune_removed_users(&tag, &tombstone_keys);
+                    }
+                    if was_removed {
+                        self.state.removed_inbounds.write().unwrap().remove(&tag);
                     }
                 }
                 (
@@ -1152,87 +1439,60 @@ impl ConfigReloader {
                     },
                     ParsedInbound::Hysteria(inbound),
                 ) => {
+                    let was_removed = self.state.removed_inbounds.read().unwrap().contains(&tag);
+                    if was_removed {
+                        old.users.write().unwrap().clear();
+                        config_users.clear();
+                        self.state.removed_users.write().unwrap().remove(&tag);
+                    }
                     if !dynamic_tags.contains(&tag) {
+                        let removed_users = self
+                            .state
+                            .removed_users
+                            .read()
+                            .unwrap()
+                            .get(&tag)
+                            .cloned()
+                            .unwrap_or_default();
+                        let tombstone_keys = hysteria_config_tombstone_keys(&inbound.users);
                         sync_hysteria_users(
                             &old.users,
                             &inbound.users,
                             &self.state.stats,
                             config_users,
+                            &removed_users,
                         );
+                        self.state.prune_removed_users(&tag, &tombstone_keys);
+                    }
+                    if was_removed {
+                        self.state.removed_inbounds.write().unwrap().remove(&tag);
                     }
                 }
                 (RunningKind::Dokodemo(_), ParsedInbound::Dokodemo(_)) => {}
                 (RunningKind::WireGuard(_), ParsedInbound::Wireguard(_))
-                | (RunningKind::Tun(_), ParsedInbound::Tun(_)) => continue,
+                | (RunningKind::Tun(_), ParsedInbound::Tun(_))
+                | (RunningKind::Tuic(_), ParsedInbound::Tuic(_))
+                | (RunningKind::ShadowQuic(_), ParsedInbound::ShadowQuic(_))
+                | (RunningKind::AnyTls { .. }, ParsedInbound::AnyTls(..))
+                | (RunningKind::ShadowTls { .. }, ParsedInbound::ShadowTls(..))
+                | (RunningKind::Naive { .. }, ParsedInbound::Naive(_))
+                | (RunningKind::Mieru { .. }, ParsedInbound::Mieru(..))
+                | (RunningKind::Masque { .. }, ParsedInbound::Masque(_)) => continue,
                 _ => unreachable!("retained inbound changed protocol"),
             }
             summary.inbounds_updated += 1;
         }
         for (tag, (kind, sockets)) in replacements {
-            if let RunningKind::Vless {
-                ref live,
-                ref config_users,
-                ..
-            } = kind
+            if let Some(tombstone_keys) = replacement_tombstone_keys.get(&tag) {
+                self.state.prune_removed_users(&tag, tombstone_keys);
+            }
+            if let RunningKind::Vless { ref live, .. } = kind
+                && let Some(ptr) = vless_tls_ptr(&live.read().unwrap())
             {
-                self.state.prune_removed_users(&tag, config_users);
-                if let Some(ptr) = vless_tls_ptr(&live.read().unwrap()) {
-                    newly_constructed_tls.insert(ptr);
-                }
+                newly_constructed_tls.insert(ptr);
             }
             self.start_bound(mgr, tag, kind, sockets);
             summary.inbounds_added += 1;
-        }
-
-        // Apply MASQUE inbounds (diff, stop removed/changed, bind and start new/updated).
-        let mut desired_masque: HashMap<
-            String,
-            (crate::masque::MasqueInbound, SocketAddr, String),
-        > = HashMap::new();
-        for inbound in parsed.masque {
-            let tag = inbound.config.tag.clone();
-            let addr = inbound.listen_addr()?;
-            let fingerprint = serde_json::to_string(&inbound.config).unwrap_or_default();
-            desired_masque.insert(tag, (inbound, addr, fingerprint));
-        }
-        let masque_to_stop: Vec<String> = mgr
-            .masque
-            .iter()
-            .filter(|(tag, running)| {
-                desired_masque
-                    .get(*tag)
-                    .is_none_or(|(_, addr, fp)| *addr != running.addr || *fp != running.fingerprint)
-            })
-            .map(|(tag, _)| tag.clone())
-            .collect();
-        let mut replaced_masque_tags = HashSet::new();
-        for tag in masque_to_stop {
-            if let Some(old) = mgr.masque.remove(&tag) {
-                old.stop().await;
-                if desired_masque.contains_key(&tag) {
-                    replaced_masque_tags.insert(tag);
-                } else {
-                    summary.inbounds_removed += 1;
-                }
-            }
-        }
-        for (tag, (inbound, addr, fingerprint)) in desired_masque {
-            if mgr.masque.contains_key(&tag) {
-                continue;
-            }
-            let endpoint = inbound.bind_endpoint().with_context(|| {
-                format!(
-                    "prepare MASQUE inbound '{}'",
-                    crate::state::display_tag(&tag)
-                )
-            })?;
-            let was_replaced = replaced_masque_tags.contains(&tag);
-            self.start_masque_bound(mgr, tag, addr, fingerprint, inbound, endpoint);
-            if was_replaced {
-                summary.inbounds_updated += 1;
-            } else {
-                summary.inbounds_added += 1;
-            }
         }
 
         // Apply reverse bridges.
@@ -1279,36 +1539,6 @@ impl ConfigReloader {
         self.state.shadowsocks.write().unwrap().remove(tag);
         self.state.ss2022.write().unwrap().remove(tag);
         self.state.hysteria.write().unwrap().remove(tag);
-    }
-
-    fn start_masque_bound(
-        &self,
-        mgr: &mut InboundManager,
-        tag: String,
-        addr: SocketAddr,
-        fingerprint: String,
-        inbound: crate::masque::MasqueInbound,
-        endpoint: quinn::Endpoint,
-    ) {
-        self.state.removed_inbounds.write().unwrap().remove(&tag);
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let traffic = self.state.stats.clone();
-        let endpoint_for_serve = endpoint.clone();
-        let task = tokio::spawn(async move {
-            inbound
-                .serve_bound(endpoint_for_serve, traffic, shutdown_rx)
-                .await
-        });
-        mgr.masque.insert(
-            tag,
-            RunningMasque {
-                addr,
-                fingerprint,
-                endpoint,
-                shutdown_tx,
-                task: Some(task),
-            },
-        );
     }
 
     fn start_reverse_bridge(&self, mgr: &mut InboundManager, bridge: crate::reverse::Bridge) {
@@ -1507,12 +1737,41 @@ fn register_vless_tls(cert_reloader: &CertReloader, inbound: &Inbound) {
     }
 }
 
+fn activate_vless_acme(inbound: &Inbound) {
+    match &inbound.transport {
+        Transport::Tls { tls, .. }
+        | Transport::WebSocketTls { tls, .. }
+        | Transport::HttpUpgradeTls { tls, .. } => {
+            crate::config::activate_acme_for_acceptor(tls);
+        }
+        _ => {}
+    }
+}
+
 fn vless_tls_ptr(inbound: &Inbound) -> Option<usize> {
     match &inbound.transport {
         Transport::Tls { tls, .. }
         | Transport::WebSocketTls { tls, .. }
         | Transport::HttpUpgradeTls { tls, .. } => Some(Arc::as_ptr(tls) as usize),
         _ => None,
+    }
+}
+
+fn addresses_overlap(
+    a: &listeners::Address,
+    a_v6only: bool,
+    b: &listeners::Address,
+    b_v6only: bool,
+) -> bool {
+    use listeners::Address;
+    match (a, b) {
+        (Address::Tcp(sa), Address::Tcp(sb)) | (Address::Udp(sa), Address::Udp(sb)) => {
+            crate::config::socket_addrs_overlap(*sa, a_v6only, *sb, b_v6only)
+        }
+        (Address::Unix(pa), Address::Unix(pb)) => pa == pb,
+        (Address::TunName(na), Address::TunName(nb)) => !na.is_empty() && na == nb,
+        (Address::TunFd(fa), Address::TunFd(fb)) => fa == fb,
+        _ => false,
     }
 }
 
@@ -1549,13 +1808,121 @@ fn will_recreate_running(
             .tun
             .iter()
             .any(|i| i.tag == tag && i.bind_key() == inbound.bind_key()),
-        RunningKind::Dokodemo(_) | RunningKind::WireGuard(_) => !unchanged_udp.contains(tag),
+        RunningKind::Dokodemo(_)
+        | RunningKind::WireGuard(_)
+        | RunningKind::Tuic(_)
+        | RunningKind::ShadowQuic(_)
+        | RunningKind::AnyTls { .. }
+        | RunningKind::ShadowTls { .. }
+        | RunningKind::Naive { .. }
+        | RunningKind::Mieru { .. }
+        | RunningKind::Masque { .. } => !unchanged_udp.contains(tag),
         RunningKind::ReverseBridge => true,
     }
 }
 
-/// Never cancel sessions or change the old account tables during preparation.
-fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traffic) {
+fn forget_vless_limits(stats: &crate::state::Traffic, user: &crate::state::User) {
+    let key = if user.email.is_empty() {
+        user.id.to_string()
+    } else {
+        user.email.clone()
+    };
+    stats.shaper.remove_user(&key);
+    stats.user_limiter.remove_user(&key);
+}
+
+fn is_shadowsocks_tombstoned(
+    key: &uuid::Uuid,
+    client: &crate::shadowsocks::Client,
+    removed_users: &HashSet<uuid::Uuid>,
+) -> bool {
+    removed_users.contains(key)
+        || (!client.user.email.is_empty()
+            && removed_users.contains(&crate::state::removed_email_key(&client.user.email)))
+}
+
+fn shadowsocks_config_tombstone_keys(users: &crate::shadowsocks::Users) -> HashSet<uuid::Uuid> {
+    let guard = users.read().unwrap();
+    let mut keys = HashSet::with_capacity(guard.len() * 2);
+    for (id, client) in guard.iter() {
+        keys.insert(*id);
+        if !client.user.email.is_empty() {
+            keys.insert(crate::state::removed_email_key(&client.user.email));
+        }
+    }
+    keys
+}
+
+fn is_hysteria_tombstoned(
+    key: &str,
+    client: &crate::hysteria::Client,
+    removed_users: &HashSet<uuid::Uuid>,
+) -> bool {
+    (!client.user.email.is_empty()
+        && removed_users.contains(&crate::state::removed_email_key(&client.user.email)))
+        || uuid::Uuid::parse_str(key)
+            .ok()
+            .is_some_and(|id| removed_users.contains(&crate::state::user_key(id)))
+}
+
+fn hysteria_config_tombstone_keys(users: &crate::hysteria::Users) -> HashSet<uuid::Uuid> {
+    let guard = users.read().unwrap();
+    let mut keys = HashSet::with_capacity(guard.len() * 2);
+    for (auth_key, client) in guard.iter() {
+        if !client.user.email.is_empty() {
+            keys.insert(crate::state::removed_email_key(&client.user.email));
+        }
+        if let Ok(id) = uuid::Uuid::parse_str(auth_key) {
+            keys.insert(crate::state::user_key(id));
+        }
+    }
+    keys
+}
+
+fn configure_shadowsocks_shaper(
+    stats: &crate::state::Traffic,
+    client: &crate::shadowsocks::Client,
+) {
+    let shaper_key = if !client.user.email.is_empty() {
+        Some(client.user.email.clone())
+    } else if !client.id().is_nil() {
+        Some(client.id().to_string())
+    } else {
+        None
+    };
+    if let Some(shaper_key) = shaper_key {
+        stats
+            .shaper
+            .configure_user(&shaper_key, client.user.level, client.user.speed_limit);
+    }
+}
+
+fn configure_hysteria_shaper(stats: &crate::state::Traffic, client: &crate::hysteria::Client) {
+    let shaper_key = if !client.user.email.is_empty() {
+        Some(client.user.email.clone())
+    } else if let Ok(id) = uuid::Uuid::parse_str(&client.auth)
+        && !id.is_nil()
+    {
+        Some(id.to_string())
+    } else {
+        None
+    };
+    if let Some(shaper_key) = shaper_key {
+        stats
+            .shaper
+            .configure_user(&shaper_key, client.user.level, client.user.speed_limit);
+    }
+}
+
+/// Reconciles live and dynamic accounts across a listener recreate:
+/// strips tombstoned users, preserves `UserSignal` for unchanged credentials,
+/// and cancels + cleans up limits for dropped or credential-changed users.
+fn carry_users(
+    old: &RunningKind,
+    new: &RunningKind,
+    stats: &crate::state::Traffic,
+    removed_users: &HashSet<uuid::Uuid>,
+) {
     match (old, new) {
         (
             RunningKind::Vless {
@@ -1563,12 +1930,54 @@ fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traff
                 config_users,
                 ..
             },
-            RunningKind::Vless { users: next, .. },
+            new,
         ) => {
-            let mut next = next.write().unwrap();
-            for (id, user) in users.read().unwrap().iter() {
-                if (user.is_dynamic() || !config_users.contains(id)) && !next.contains_key(id) {
-                    next.insert(*id, user.clone());
+            if let RunningKind::Vless { users: next, .. } = new {
+                let mut next = next.write().unwrap();
+                next.retain(|id, _| !removed_users.contains(id));
+                for (id, old_user) in users.read().unwrap().iter() {
+                    if let Some(new_user) = next.get(id).cloned() {
+                        if !old_user.is_dynamic()
+                            && old_user.id == new_user.id
+                            && old_user.email == new_user.email
+                            && old_user.vision == new_user.vision
+                            && old_user.reverse_tag == new_user.reverse_tag
+                        {
+                            let mut preserved = old_user.clone();
+                            if preserved.level != new_user.level
+                                || preserved.speed_limit != new_user.speed_limit
+                            {
+                                preserved.level = new_user.level;
+                                preserved.speed_limit = new_user.speed_limit;
+                                let shaper_key = if new_user.email.is_empty() {
+                                    new_user.id.to_string()
+                                } else {
+                                    new_user.email.clone()
+                                };
+                                stats.shaper.configure_user(
+                                    &shaper_key,
+                                    new_user.level,
+                                    new_user.speed_limit,
+                                );
+                            }
+                            next.insert(*id, preserved);
+                        } else {
+                            old_user.cancel();
+                            forget_vless_limits(stats, old_user);
+                        }
+                    } else if (old_user.is_dynamic() || !config_users.contains(id))
+                        && !removed_users.contains(id)
+                    {
+                        next.insert(*id, old_user.clone());
+                    } else {
+                        old_user.cancel();
+                        forget_vless_limits(stats, old_user);
+                    }
+                }
+            } else {
+                for old_user in users.read().unwrap().values() {
+                    old_user.cancel();
+                    forget_vless_limits(stats, old_user);
                 }
             }
         }
@@ -1577,12 +1986,42 @@ fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traff
                 inbound,
                 config_users,
             },
-            RunningKind::Hysteria { inbound: next, .. },
+            new,
         ) => {
-            let mut next = next.users.write().unwrap();
-            for (id, client) in inbound.users.read().unwrap().iter() {
-                if !config_users.contains(id) && !next.contains_key(id) {
-                    next.insert(id.clone(), client.clone());
+            if let RunningKind::Hysteria { inbound: next, .. } = new {
+                let mut next = next.users.write().unwrap();
+                next.retain(|id, client| !is_hysteria_tombstoned(id, client, removed_users));
+                for (id, old_client) in inbound.users.read().unwrap().iter() {
+                    if let Some(new_client) = next.get(id).cloned() {
+                        if old_client.user.email == new_client.user.email
+                            && old_client.auth == new_client.auth
+                        {
+                            let mut preserved = old_client.clone();
+                            if preserved.user.level != new_client.user.level
+                                || preserved.user.speed_limit != new_client.user.speed_limit
+                            {
+                                preserved.user.level = new_client.user.level;
+                                preserved.user.speed_limit = new_client.user.speed_limit;
+                                configure_hysteria_shaper(stats, &preserved);
+                            }
+                            next.insert(id.clone(), preserved);
+                        } else {
+                            old_client.user.cancel();
+                            forget_hysteria_limits(stats, old_client);
+                        }
+                    } else if !config_users.contains(id)
+                        && !is_hysteria_tombstoned(id, old_client, removed_users)
+                    {
+                        next.insert(id.clone(), old_client.clone());
+                    } else {
+                        old_client.user.cancel();
+                        forget_hysteria_limits(stats, old_client);
+                    }
+                }
+            } else {
+                for old_client in inbound.users.read().unwrap().values() {
+                    old_client.user.cancel();
+                    forget_hysteria_limits(stats, old_client);
                 }
             }
         }
@@ -1611,6 +2050,9 @@ fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traff
                     .is_none_or(|modern| modern.info().supports_user_management())
             });
             let mut next_users = compatible.map(|next| next.users.write().unwrap());
+            if let Some(next) = &mut next_users {
+                next.retain(|id, client| !is_shadowsocks_tombstoned(id, client, removed_users));
+            }
             let users = inbound.users.read().unwrap();
             if compatible.is_none() && !users.is_empty() {
                 crate::log::warn(
@@ -1622,14 +2064,31 @@ fn carry_users(old: &RunningKind, new: &RunningKind, stats: &crate::state::Traff
                 );
             }
             for (id, client) in users.iter() {
-                if let Some(next) = &mut next_users
-                    && match next.get(id) {
-                        Some(replacement) => same_shadowsocks_credentials(client, replacement),
-                        None => accepts_dynamic && !config_users.contains(id),
+                if let Some(next) = &mut next_users {
+                    if let Some(replacement) = next.get(id).cloned() {
+                        if same_shadowsocks_credentials(client, &replacement) {
+                            let mut preserved = client.clone();
+                            if preserved.user.level != replacement.user.level
+                                || preserved.user.speed_limit != replacement.user.speed_limit
+                            {
+                                preserved.user.level = replacement.user.level;
+                                preserved.user.speed_limit = replacement.user.speed_limit;
+                                configure_shadowsocks_shaper(stats, &preserved);
+                            }
+                            next.insert(*id, preserved);
+                        } else {
+                            client.user.cancel();
+                            forget_shadowsocks_limits(stats, client);
+                        }
+                    } else if accepts_dynamic
+                        && !config_users.contains(id)
+                        && !is_shadowsocks_tombstoned(id, client, removed_users)
+                    {
+                        next.insert(*id, client.clone());
+                    } else {
+                        client.user.cancel();
+                        forget_shadowsocks_limits(stats, client);
                     }
-                {
-                    // Retain the old signal and meter only for unchanged credentials.
-                    next.insert(*id, client.clone());
                 } else {
                     client.user.cancel();
                     forget_shadowsocks_limits(stats, client);
@@ -1750,6 +2209,7 @@ fn sync_shadowsocks_users(
     next: &crate::shadowsocks::Users,
     stats: &crate::state::Traffic,
     config_users: &mut HashSet<uuid::Uuid>,
+    removed_users: &HashSet<uuid::Uuid>,
 ) {
     let next_guard = next.read().unwrap();
     let mut old_guard = existing.write().unwrap();
@@ -1763,10 +2223,24 @@ fn sync_shadowsocks_users(
         }
     });
     for (key, new_client) in next_guard.iter() {
-        let unchanged = old_guard
-            .get(key)
-            .is_some_and(|old_client| same_shadowsocks_credentials(old_client, new_client));
-        if !unchanged && let Some(old) = old_guard.insert(*key, new_client.clone()) {
+        if is_shadowsocks_tombstoned(key, new_client, removed_users) {
+            continue;
+        }
+        if let Some(old_client) = old_guard.get(key)
+            && same_shadowsocks_credentials(old_client, new_client)
+        {
+            if old_client.user.level != new_client.user.level
+                || old_client.user.speed_limit != new_client.user.speed_limit
+            {
+                old_guard.update(key, |old_client| {
+                    old_client.user.level = new_client.user.level;
+                    old_client.user.speed_limit = new_client.user.speed_limit;
+                });
+                configure_shadowsocks_shaper(stats, new_client);
+            }
+            continue;
+        }
+        if let Some(old) = old_guard.insert(*key, new_client.clone()) {
             // The key changed: sessions on the old key must not outlive it.
             old.user.cancel();
             forget_shadowsocks_limits(stats, &old);
@@ -1780,6 +2254,7 @@ fn sync_hysteria_users(
     next: &crate::hysteria::Users,
     stats: &crate::state::Traffic,
     config_users: &mut HashSet<String>,
+    removed_users: &HashSet<uuid::Uuid>,
 ) {
     let next_guard = next.read().unwrap();
     let mut old_guard = existing.write().unwrap();
@@ -1793,10 +2268,25 @@ fn sync_hysteria_users(
         }
     });
     for (key, new_client) in next_guard.iter() {
-        let unchanged = old_guard.get(key).is_some_and(|old_client| {
-            old_client.user.email == new_client.user.email && old_client.auth == new_client.auth
-        });
-        if !unchanged && let Some(old) = old_guard.insert(key.clone(), new_client.clone()) {
+        if is_hysteria_tombstoned(key, new_client, removed_users) {
+            continue;
+        }
+        if let Some(old_client) = old_guard.get(key)
+            && old_client.user.email == new_client.user.email
+            && old_client.auth == new_client.auth
+        {
+            if old_client.user.level != new_client.user.level
+                || old_client.user.speed_limit != new_client.user.speed_limit
+            {
+                old_guard.update(key, |old_client| {
+                    old_client.user.level = new_client.user.level;
+                    old_client.user.speed_limit = new_client.user.speed_limit;
+                });
+                configure_hysteria_shaper(stats, new_client);
+            }
+            continue;
+        }
+        if let Some(old) = old_guard.insert(key.clone(), new_client.clone()) {
             // The password changed: sessions on the old one must not outlive it.
             old.user.cancel();
             forget_hysteria_limits(stats, &old);
@@ -1906,6 +2396,92 @@ fn settings_fingerprint(entry: &serde_json::Value) -> String {
     copy.to_string()
 }
 
+fn cert_file_meta(path: &str) -> String {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let len = meta.len();
+            if len <= 256 * 1024
+                && let Ok(bytes) = std::fs::read(path)
+            {
+                let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &bytes);
+                let mut hex = String::with_capacity(16);
+                for b in &digest.as_ref()[..8] {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex, "{b:02x}");
+                }
+                return format!("{path}={mtime}:{len}:{hex}");
+            }
+            format!("{path}={mtime}:{len}")
+        }
+        Err(_) => format!("{path}=missing"),
+    }
+}
+
+fn cert_files_stamp(entry: &serde_json::Value) -> String {
+    let mut paths: Vec<String> = Vec::new();
+    let mut collect_cert_list = |list: Option<&serde_json::Value>| {
+        for cert in list.and_then(|v| v.as_array()).into_iter().flatten() {
+            for field in ["certificateFile", "keyFile"] {
+                if let Some(p) = cert.get(field).and_then(|v| v.as_str())
+                    && !p.is_empty()
+                {
+                    paths.push(p.to_owned());
+                }
+            }
+        }
+    };
+    collect_cert_list(entry.pointer("/streamSettings/tlsSettings/certificates"));
+    collect_cert_list(entry.pointer("/settings/certificates"));
+    collect_cert_list(entry.get("certificates"));
+    for ptr in [
+        "/settings/certificate",
+        "/settings/key",
+        "/certificate",
+        "/key",
+    ] {
+        if let Some(p) = entry.pointer(ptr).and_then(|v| v.as_str())
+            && !p.is_empty()
+        {
+            paths.push(p.to_owned());
+        }
+    }
+    if paths.is_empty() {
+        return String::new();
+    }
+    let mut stamp = String::from("|certs:");
+    for (idx, p) in paths.iter().enumerate() {
+        if idx > 0 {
+            stamp.push(',');
+        }
+        stamp.push_str(&cert_file_meta(p));
+    }
+    stamp
+}
+
+fn fingerprint_for_protocol(protocol: &str, value: &serde_json::Value) -> Option<String> {
+    match protocol {
+        "dokodemo-door" | "tunnel" | "wireguard" | "anytls" | "shadowtls" | "naive" | "mieru" => {
+            Some(value.to_string())
+        }
+        "shadowsocks" => Some(settings_fingerprint(value)),
+        "hysteria" | "hysteria2" => Some(format!(
+            "{}{}",
+            settings_fingerprint(value),
+            cert_files_stamp(value)
+        )),
+        "masque" | "tuic" | "tuic5" | "shadowquic" => {
+            Some(format!("{}{}", value, cert_files_stamp(value)))
+        }
+        _ => None,
+    }
+}
+
 /// Fingerprints of inbounds whose listener cannot be fully live-updated, by
 /// internal tag. Built from the parsed profile so untagged and dynamic
 /// inbounds get the same key the reload manager uses.
@@ -1918,34 +2494,28 @@ fn inbound_fingerprints(
             continue;
         };
         let protocol = value["protocol"].as_str().unwrap_or_default();
-        if matches!(protocol, "dokodemo-door" | "tunnel" | "wireguard") {
-            prints.insert(tag.clone(), value.to_string());
-        } else if matches!(protocol, "shadowsocks" | "hysteria" | "hysteria2") {
-            prints.insert(tag.clone(), settings_fingerprint(&value));
+        if let Some(print) = fingerprint_for_protocol(protocol, &value) {
+            prints.insert(tag.clone(), print);
         }
     }
     prints
 }
 
-/// Fingerprints (raw JSON) of tagged dokodemo/tunnel and wireguard inbounds,
-/// used when only the raw profile is available (dynamic AddInbound and the
-/// legacy startup fallback).
+/// Fingerprints (raw JSON) of tagged inbounds whose listeners cannot be fully
+/// live-updated, used when only the raw profile is available (dynamic
+/// AddInbound and the legacy startup fallback).
 pub(crate) fn udp_fingerprints(value: &serde_json::Value) -> HashMap<String, String> {
     let mut prints = HashMap::new();
     let mut tagged = |entries: &[serde_json::Value]| {
         for entry in entries {
-            let protocol = entry["protocol"].as_str().unwrap_or_default();
-            if matches!(
-                protocol,
-                "dokodemo-door" | "tunnel" | "wireguard" | "shadowsocks" | "hysteria" | "hysteria2"
-            ) && let Some(tag) = entry["tag"].as_str()
+            let protocol = entry["protocol"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(tag) = entry["tag"].as_str()
                 && !tag.is_empty()
+                && let Some(print) = fingerprint_for_protocol(&protocol, entry)
             {
-                let print = if matches!(protocol, "dokodemo-door" | "tunnel" | "wireguard") {
-                    entry.to_string()
-                } else {
-                    settings_fingerprint(entry)
-                };
                 prints.insert(tag.to_owned(), print);
             }
         }
@@ -3604,7 +4174,7 @@ mod tests {
         );
         let mut config_users = HashSet::new();
         let stats = crate::state::Traffic::default();
-        sync_hysteria_users(&existing, &next, &stats, &mut config_users);
+        sync_hysteria_users(&existing, &next, &stats, &mut config_users, &HashSet::new());
         assert!(existing.read().unwrap().contains_key("api-auth"));
     }
 
@@ -4656,10 +5226,8 @@ mod tests {
     #[cfg(unix)]
     impl TestUnixSocket {
         fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "xrust-v4309-{label}-{}.sock",
-                uuid::Uuid::new_v4().simple()
-            ));
+            let short = &uuid::Uuid::new_v4().simple().to_string()[..12];
+            let path = std::env::temp_dir().join(format!("xr-{label}-{short}.sock"));
             let _ = std::fs::remove_file(&path);
             Self(path)
         }
@@ -5250,5 +5818,448 @@ mod tests {
         );
 
         reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn crit2_hot_reload_manages_six_new_protocols_add_update_remove() {
+        let _log = crate::log::test_log_guard();
+        let (cert_pem, key_pem, _) = make_self_signed_pem("six-proto.example.test");
+        let cert_lines: Vec<String> = cert_pem.lines().map(str::to_owned).collect();
+        let key_lines: Vec<String> = key_pem.lines().map(str::to_owned).collect();
+        let p_anytls = free_tcp_port();
+        let p_stls = free_tcp_port();
+        let p_naive = free_tcp_port();
+        let p_mieru = free_tcp_port();
+        let p_tuic = free_tcp_port();
+        let p_sq = free_tcp_port();
+        let uuid = "11111111-2222-3333-4444-555555555555";
+
+        let base = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, state, _backend) = start_reloader_from_json(&base).await;
+
+        let all_six = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "anytls-1", "listen": "127.0.0.1", "port": p_anytls, "protocol": "anytls",
+                    "settings": {"users": [{"name": "u1", "password": "pw1"}]}
+                },
+                {
+                    "tag": "stls-1", "listen": "127.0.0.1", "port": p_stls, "protocol": "shadowtls",
+                    "settings": {
+                        "users": [{"name": "u1", "password": "pw1"}],
+                        "handshake": {"server": "example.com", "port": 443}
+                    }
+                },
+                {
+                    "tag": "naive-1", "listen": "127.0.0.1", "port": p_naive, "protocol": "naive",
+                    "settings": {"users": [{"username": "u1", "password": "pw1"}]}
+                },
+                {
+                    "tag": "mieru-1", "listen": "127.0.0.1", "port": p_mieru, "protocol": "mieru",
+                    "settings": {"users": [{"name": "u1", "password": "pw1"}]}
+                },
+                {
+                    "tag": "tuic-1", "protocol": "tuic",
+                    "settings": {
+                        "addresses": [format!("127.0.0.1:{p_tuic}")],
+                        "users": [{"uuid": uuid, "password": "pw1"}],
+                        "certificates": [{"certificate": cert_lines, "key": key_lines}]
+                    }
+                },
+                {
+                    "tag": "sq-1", "protocol": "shadowquic",
+                    "settings": {
+                        "addresses": [format!("127.0.0.1:{p_sq}")],
+                        "users": [{"username": "u1", "password": "pw1"}],
+                        "certificates": [{"certificate": cert_lines, "key": key_lines}]
+                    }
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let added = reloader.reload_value(all_six.clone()).await.unwrap();
+        assert_eq!(added.inbounds_added, 6);
+        assert!(TcpStream::connect(("127.0.0.1", p_anytls)).await.is_ok());
+        assert!(TcpStream::connect(("127.0.0.1", p_stls)).await.is_ok());
+        assert!(TcpStream::connect(("127.0.0.1", p_naive)).await.is_ok());
+        assert!(TcpStream::connect(("127.0.0.1", p_mieru)).await.is_ok());
+        assert!(
+            state
+                .configured_inbounds
+                .read()
+                .unwrap()
+                .contains_key("tuic-1")
+        );
+        assert!(
+            state
+                .configured_inbounds
+                .read()
+                .unwrap()
+                .contains_key("sq-1")
+        );
+
+        // Reload with identical config: none recreated.
+        let noop = reloader.reload_value(all_six).await.unwrap();
+        assert_eq!(noop.inbounds_added, 0);
+        assert_eq!(noop.inbounds_removed, 0);
+
+        // Reload removing all 6: listeners stop cleanly.
+        let removed = reloader.reload_value(base).await.unwrap();
+        assert_eq!(removed.inbounds_removed, 6);
+        assert!(TcpStream::connect(("127.0.0.1", p_anytls)).await.is_err());
+        assert!(TcpStream::connect(("127.0.0.1", p_naive)).await.is_err());
+
+        reloader.stop_all().await;
+    }
+
+    #[tokio::test]
+    async fn high2_tombstones_survive_reload_and_vless_recreate_revokes_dropped_users() {
+        let _log = crate::log::test_log_guard();
+        let port1 = free_tcp_port();
+        let port2 = free_tcp_port();
+        let ss_port = free_tcp_port();
+        let hy_port = free_tcp_port();
+        let (cert_pem, key_pem, _) = make_self_signed_pem("high2.example.test");
+        let cert_lines: Vec<String> = cert_pem.lines().map(str::to_owned).collect();
+        let key_lines: Vec<String> = key_pem.lines().map(str::to_owned).collect();
+
+        let keep_id = uuid::Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let removed_id = uuid::Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+        let dropped_id = uuid::Uuid::parse_str("33333333-3333-3333-3333-333333333333").unwrap();
+
+        let make_cfg = |vless_port: u16, include_dropped: bool| {
+            let mut clients = vec![
+                serde_json::json!({"id": keep_id.to_string(), "email": "keep@vless"}),
+                serde_json::json!({"id": removed_id.to_string(), "email": "tomb@vless"}),
+            ];
+            if include_dropped {
+                clients.push(serde_json::json!({
+                    "id": dropped_id.to_string(),
+                    "email": "drop@vless"
+                }));
+            }
+            serde_json::json!({
+                "inbounds": [
+                    {
+                        "tag": "vless-in", "listen": "127.0.0.1", "port": vless_port, "protocol": "vless",
+                        "settings": {"decryption": "none", "clients": clients}
+                    },
+                    {
+                        "tag": "ss-in", "listen": "127.0.0.1", "port": ss_port, "protocol": "shadowsocks",
+                        "settings": {
+                            "clients": [
+                                {"method": "aes-256-gcm", "password": "pw1", "email": "alice@ss"},
+                                {"method": "aes-256-gcm", "password": "pw2", "email": "bob@ss"}
+                            ]
+                        }
+                    },
+                    {
+                        "tag": "hy-in", "listen": "127.0.0.1", "port": hy_port, "protocol": "hysteria2",
+                        "settings": {
+                            "clients": [
+                                {"auth": "auth1", "email": "alice@hy"},
+                                {"auth": "auth2", "email": "bob@hy"}
+                            ]
+                        },
+                        "streamSettings": {
+                            "network": "hysteria",
+                            "security": "tls",
+                            "tlsSettings": {
+                                "certificates": [{"certificate": cert_lines, "key": key_lines}]
+                            }
+                        }
+                    }
+                ],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            })
+        };
+
+        let cfg1 = make_cfg(port1, true);
+        let (reloader, state, _backend) = start_reloader_from_json(&cfg1).await;
+
+        // Snapshot live User handles before reload to verify UserSignal preservation/revocation.
+        let (keep_user_before, dropped_user_before) = {
+            let vless_users = state.inbounds.read().unwrap()["vless-in"].clone();
+            let mut guard = vless_users.write().unwrap();
+            let keep = guard.get(&crate::state::user_key(keep_id)).unwrap().clone();
+            let drop_u = guard
+                .get(&crate::state::user_key(dropped_id))
+                .unwrap()
+                .clone();
+            // Simulate gRPC RemoveUser on tomb@vless.
+            guard.remove(&crate::state::user_key(removed_id));
+            (keep, drop_u)
+        };
+        state
+            .removed_users
+            .write()
+            .unwrap()
+            .entry("vless-in".to_owned())
+            .or_default()
+            .insert(crate::state::user_key(removed_id));
+
+        // Simulate gRPC RemoveUser on alice@ss and alice@hy with deterministic email tombstone.
+        {
+            let ss_users = state.shadowsocks.read().unwrap()["ss-in"].clone();
+            ss_users
+                .write()
+                .unwrap()
+                .retain(|_, c| c.user.email != "alice@ss");
+            state
+                .removed_users
+                .write()
+                .unwrap()
+                .entry("ss-in".to_owned())
+                .or_default()
+                .insert(crate::state::removed_email_key("alice@ss"));
+
+            let hy_users = state.hysteria.read().unwrap()["hy-in"].clone();
+            hy_users
+                .write()
+                .unwrap()
+                .retain(|_, c| c.user.email != "alice@hy");
+            state
+                .removed_users
+                .write()
+                .unwrap()
+                .entry("hy-in".to_owned())
+                .or_default()
+                .insert(crate::state::removed_email_key("alice@hy"));
+        }
+
+        // Start awaiting revocation of dropped_user_before and keep_user_before.
+        let dropped_revoked = tokio::spawn(async move {
+            dropped_user_before.revoked().await;
+        });
+        let keep_revoked = tokio::spawn(async move {
+            keep_user_before.revoked().await;
+        });
+        tokio::task::yield_now().await;
+
+        // Reload: changes VLESS port (forcing recreate -> carry_users), drops dropped_id,
+        // keeps SS/Hysteria live.
+        reloader.reload_value(make_cfg(port2, false)).await.unwrap();
+
+        // Dropped VLESS user's pre-reload signal MUST be revoked.
+        tokio::time::timeout(Duration::from_secs(1), dropped_revoked)
+            .await
+            .expect("dropped user must be cancelled on listener recreate")
+            .unwrap();
+
+        // Tombstoned users MUST stay absent across all 3 protocols.
+        {
+            let vless_users = state.inbounds.read().unwrap()["vless-in"].clone();
+            let vguard = vless_users.read().unwrap();
+            assert!(!vguard.contains_key(&crate::state::user_key(removed_id)));
+            assert!(vguard.contains_key(&crate::state::user_key(keep_id)));
+            // Cancelling the post-reload User must still wake pre-reload keep_user_before!
+            vguard
+                .get(&crate::state::user_key(keep_id))
+                .unwrap()
+                .cancel();
+        }
+        tokio::time::timeout(Duration::from_secs(1), keep_revoked)
+            .await
+            .expect("preserved UserSignal must stay wired across listener recreate")
+            .unwrap();
+
+        {
+            let ss_users = state.shadowsocks.read().unwrap()["ss-in"].clone();
+            let sguard = ss_users.read().unwrap();
+            assert!(sguard.values().all(|c| c.user.email != "alice@ss"));
+            assert!(sguard.values().any(|c| c.user.email == "bob@ss"));
+
+            let hy_users = state.hysteria.read().unwrap()["hy-in"].clone();
+            let hguard = hy_users.read().unwrap();
+            assert!(hguard.values().all(|c| c.user.email != "alice@hy"));
+            assert!(hguard.values().any(|c| c.user.email == "bob@hy"));
+        }
+
+        reloader.stop_all().await;
+    }
+
+    #[test]
+    fn high3_tun_address_conflict_detection() {
+        use listeners::Address;
+        assert!(addresses_overlap(
+            &Address::TunName("tun0".into()),
+            false,
+            &Address::TunName("tun0".into()),
+            false,
+        ));
+        assert!(!addresses_overlap(
+            &Address::TunName("tun0".into()),
+            false,
+            &Address::TunName("tun1".into()),
+            false,
+        ));
+        assert!(addresses_overlap(
+            &Address::TunFd(7),
+            false,
+            &Address::TunFd(7),
+            false,
+        ));
+        assert!(!addresses_overlap(
+            &Address::TunFd(7),
+            false,
+            &Address::TunFd(8),
+            false,
+        ));
+        assert!(!addresses_overlap(
+            &Address::TunName("tun0".into()),
+            false,
+            &Address::TunFd(7),
+            false,
+        ));
+
+        let tun_in = crate::tun::Inbound::parse(serde_json::json!({
+            "tag": "tun-in",
+            "protocol": "tun",
+            "settings": {"name": "tun9", "mtu": 1500}
+        }))
+        .unwrap();
+        let kind = RunningKind::new(ParsedInbound::Tun(tun_in)).unwrap();
+        assert_eq!(kind.addresses(), vec![Address::TunName("tun9".into())]);
+    }
+
+    #[test]
+    fn high4_wildcard_dual_stack_address_overlap() {
+        use listeners::Address;
+        let v4_any: SocketAddr = "0.0.0.0:18443".parse().unwrap();
+        let v4_lo: SocketAddr = "127.0.0.1:18443".parse().unwrap();
+        let v6_any: SocketAddr = "[::]:18443".parse().unwrap();
+        let v6_lo: SocketAddr = "[::1]:18443".parse().unwrap();
+
+        assert!(addresses_overlap(
+            &Address::Tcp(v4_any),
+            false,
+            &Address::Tcp(v4_lo),
+            false,
+        ));
+        assert!(addresses_overlap(
+            &Address::Tcp(v4_any),
+            false,
+            &Address::Tcp(v6_any),
+            false,
+        ));
+        assert!(addresses_overlap(
+            &Address::Tcp(v6_any),
+            false,
+            &Address::Tcp(v4_lo),
+            false,
+        ));
+        assert!(!addresses_overlap(
+            &Address::Tcp(v6_any),
+            true,
+            &Address::Tcp(v4_lo),
+            false,
+        ));
+        assert!(!addresses_overlap(
+            &Address::Tcp(v4_lo),
+            false,
+            &Address::Tcp(v6_lo),
+            false,
+        ));
+        assert!(!addresses_overlap(
+            &Address::Tcp(v4_any),
+            false,
+            &Address::Udp(v4_lo),
+            false,
+        ));
+    }
+
+    #[tokio::test]
+    async fn high7_probe_defense_reconfigured_on_hot_reload() {
+        let _log = crate::log::test_log_guard();
+        let cfg_disabled = serde_json::json!({
+            "probeDefense": {"enabled": false, "maxFailures": 1, "banSecs": 60},
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let (reloader, _state, _backend) = start_reloader_from_json(&cfg_disabled).await;
+        reloader.reload_value(cfg_disabled).await.unwrap();
+        let test_ip: std::net::IpAddr = "198.51.100.250".parse().unwrap();
+        assert_eq!(
+            crate::probe_defense::global()
+                .record_failure(test_ip, crate::probe_defense::ProbeCategory::Scanner),
+            crate::probe_defense::FailureOutcome::Disabled
+        );
+
+        let cfg_enabled = serde_json::json!({
+            "probeDefense": {"enabled": true, "maxFailures": 1, "banSecs": 60},
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        reloader.reload_value(cfg_enabled).await.unwrap();
+        assert!(matches!(
+            crate::probe_defense::global()
+                .record_failure(test_ip, crate::probe_defense::ProbeCategory::Scanner),
+            crate::probe_defense::FailureOutcome::Banned { .. }
+                | crate::probe_defense::FailureOutcome::AlreadyBanned { .. }
+        ));
+
+        crate::probe_defense::configure_global(crate::probe_defense::ProbeDefenseConfig::default());
+        reloader.stop_all().await;
+    }
+
+    #[test]
+    fn high10_vless_bind_key_tracks_h3_finalmask_and_custom_sockopt() {
+        let (cert_pem, key_pem, _) = make_self_signed_pem("h3-mask.example.test");
+        let cert_lines: Vec<String> = cert_pem.lines().map(str::to_owned).collect();
+        let key_lines: Vec<String> = key_pem.lines().map(str::to_owned).collect();
+
+        let h3_with_pw = |pw: &str| {
+            let value = serde_json::json!({
+                "tag": "h3", "listen": "127.0.0.1", "port": 18650, "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "tls",
+                    "xhttpSettings": {"path": "/h3"},
+                    "tlsSettings": {
+                        "alpn": ["h3"],
+                        "certificates": [{"certificate": cert_lines, "key": key_lines}]
+                    },
+                    "finalmask": {
+                        "udp": [{"type": "salamander", "settings": {"password": pw}}]
+                    }
+                }
+            });
+            let crate::config::ParsedInbound::Vless(inbound) =
+                crate::config::parse_inbound(value, &[]).unwrap()
+            else {
+                panic!("not VLESS");
+            };
+            VlessBindKey::from_inbound(&inbound)
+        };
+        assert_ne!(h3_with_pw("secret-alpha"), h3_with_pw("secret-beta"));
+        assert_eq!(h3_with_pw("secret-alpha"), h3_with_pw("secret-alpha"));
+
+        let vless_sockopt = |tfo: i32, opt_val: &str| {
+            let value = serde_json::json!({
+                "tag": "v", "protocol": "vless", "port": 18651,
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "sockopt": {
+                        "tcpFastOpen": tfo,
+                        "customSockopt": [{
+                            "system": "linux", "level": "6", "opt": "1",
+                            "value": opt_val, "type": "int"
+                        }]
+                    }
+                }
+            });
+            let crate::config::ParsedInbound::Vless(inbound) =
+                crate::config::parse_inbound(value, &[]).unwrap()
+            else {
+                panic!("not VLESS");
+            };
+            VlessBindKey::from_inbound(&inbound)
+        };
+        assert_ne!(vless_sockopt(256, "1"), vless_sockopt(512, "1"));
+        assert_ne!(vless_sockopt(256, "1"), vless_sockopt(256, "2"));
     }
 }

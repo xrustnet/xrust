@@ -5,13 +5,28 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
 
 const SHARDS: usize = 64;
 const _: () = assert!(SHARDS.is_power_of_two());
+
+/// Maximum concurrent in-flight probe-defense webhook notifications.
+const MAX_INFLIGHT_WEBHOOKS: usize = 16;
+
+/// Total timeout for a single probe-defense webhook delivery.
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Minimum interval (ms) between opportunistic expired-ban sweeps triggered by
+/// slow-path `is_banned` / `record_failure` calls when `active_bans > 0`.
+const OPPORTUNISTIC_SWEEP_INTERVAL_MS: u64 = 5_000;
+
+/// Upper bound on `window_secs` / `ban_secs` to prevent `Instant + Duration` overflow.
+const MAX_DURATION_SECS: u64 = 365 * 24 * 3600;
 
 fn default_enabled() -> bool {
     true
@@ -64,6 +79,19 @@ impl Default for ProbeDefenseConfig {
             max_entries: default_max_entries(),
             webhook_url: None,
         }
+    }
+}
+
+impl ProbeDefenseConfig {
+    /// Validates configuration invariants (including `webhook_url` if set).
+    pub fn validate(&self) -> Result<()> {
+        if let Some(url) = self.webhook_url.as_deref()
+            && !url.is_empty()
+        {
+            crate::webhook::validate_http_url(url)
+                .map_err(|err| anyhow::anyhow!("invalid probeDefense.webhookUrl: {err}"))?;
+        }
+        Ok(())
     }
 }
 
@@ -152,6 +180,9 @@ pub struct ProbeDefense {
     active_bans: PaddedAtomicU64,
     events_total: [PaddedAtomicU64; 4],
     bans_total: [PaddedAtomicU64; 4],
+    started_at: Instant,
+    last_sweep_ms: AtomicU64,
+    webhook_slots: Arc<Semaphore>,
 }
 
 static GLOBAL: LazyLock<ProbeDefense> =
@@ -169,6 +200,7 @@ pub fn configure_global(config: ProbeDefenseConfig) {
 
 #[inline]
 fn shard_index(ip: IpAddr) -> usize {
+    let ip = ip.to_canonical();
     let mut h: u64 = match ip {
         IpAddr::V4(v4) => u64::from(u32::from(v4)),
         IpAddr::V6(v6) => {
@@ -184,6 +216,9 @@ fn shard_index(ip: IpAddr) -> usize {
 
 impl ProbeDefense {
     pub fn new(config: ProbeDefenseConfig) -> Self {
+        if let Err(err) = config.validate() {
+            crate::log::warn("security/probe-defense", &format!("{err}"));
+        }
         let enabled = config.enabled;
         Self {
             enabled: AtomicBool::new(enabled),
@@ -192,13 +227,73 @@ impl ProbeDefense {
             active_bans: PaddedAtomicU64::new(0),
             events_total: std::array::from_fn(|_| PaddedAtomicU64::new(0)),
             bans_total: std::array::from_fn(|_| PaddedAtomicU64::new(0)),
+            started_at: Instant::now(),
+            last_sweep_ms: AtomicU64::new(0),
+            webhook_slots: Arc::new(Semaphore::new(MAX_INFLIGHT_WEBHOOKS)),
         }
     }
 
     /// Replaces the runtime configuration without discarding existing counters.
     pub fn reconfigure(&self, config: ProbeDefenseConfig) {
+        if let Err(err) = config.validate() {
+            crate::log::warn("security/probe-defense", &format!("{err}"));
+        }
         self.enabled.store(config.enabled, Ordering::Release);
         *self.config.write().unwrap_or_else(|e| e.into_inner()) = config;
+    }
+
+    /// Sweeps all shards for expired bans and stale failure entries,
+    /// accurately decrementing `active_bans` so the zero-lock fast path is
+    /// restored once all bans expire.
+    pub fn sweep_expired(&self) {
+        self.sweep_expired_at(Instant::now());
+    }
+
+    pub(crate) fn sweep_expired_at(&self, now: Instant) -> usize {
+        let window = {
+            let cfg = self.config.read().unwrap_or_else(|e| e.into_inner());
+            Duration::from_secs(cfg.window_secs.clamp(1, MAX_DURATION_SECS))
+        };
+        let mut expired_bans = 0u64;
+        let mut removed = 0usize;
+        for shard_mutex in self.shards.iter() {
+            let mut shard = shard_mutex.lock().unwrap_or_else(|e| e.into_inner());
+            if shard.entries.is_empty() {
+                continue;
+            }
+            let before = shard.entries.len();
+            shard.entries.retain(|_, entry| {
+                if let Some(until) = entry.banned_until {
+                    if until > now {
+                        return true;
+                    }
+                    expired_bans += 1;
+                    entry.banned_until = None;
+                }
+                now.saturating_duration_since(entry.last_seen) < window
+            });
+            removed += before - shard.entries.len();
+        }
+        self.sub_active_bans(expired_bans);
+        removed
+    }
+
+    fn maybe_opportunistic_sweep(&self, now: Instant) {
+        let elapsed_ms = now
+            .saturating_duration_since(self.started_at)
+            .as_millis()
+            .min(u128::from(u64::MAX)) as u64;
+        let last = self.last_sweep_ms.load(Ordering::Relaxed);
+        if elapsed_ms.saturating_sub(last) < OPPORTUNISTIC_SWEEP_INTERVAL_MS {
+            return;
+        }
+        if self
+            .last_sweep_ms
+            .compare_exchange(last, elapsed_ms, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.sweep_expired_at(now);
+        }
     }
 
     /// Fast-path check whether `ip` is currently banned.
@@ -215,6 +310,11 @@ impl ProbeDefense {
         if self.active_bans.0.load(Ordering::Acquire) == 0 {
             return false;
         }
+        self.maybe_opportunistic_sweep(now);
+        if self.active_bans.0.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        let ip = ip.to_canonical();
         let mut shard = self.shards[shard_index(ip)]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -256,15 +356,20 @@ impl ProbeDefense {
             return FailureOutcome::Disabled;
         }
 
+        let ip = ip.to_canonical();
+        if self.active_bans.0.load(Ordering::Acquire) > 0 {
+            self.maybe_opportunistic_sweep(now);
+        }
+
         self.events_total[category as usize]
             .0
             .fetch_add(1, Ordering::Relaxed);
 
-        let window = Duration::from_secs(cfg.window_secs.max(1));
-        let ban_duration = Duration::from_secs(cfg.ban_secs.max(1));
+        let window = Duration::from_secs(cfg.window_secs.clamp(1, MAX_DURATION_SECS));
+        let ban_duration = Duration::from_secs(cfg.ban_secs.clamp(1, MAX_DURATION_SECS));
         let max_failures = cfg.max_failures.max(1);
         let tarpit = Duration::from_millis(cfg.tarpit_ms);
-        let max_per_shard = (cfg.max_entries.max(SHARDS) + SHARDS - 1) / SHARDS;
+        let max_per_shard = cfg.max_entries.max(SHARDS).div_ceil(SHARDS);
 
         let outcome = {
             let mut shard = self.shards[shard_index(ip)]
@@ -327,7 +432,7 @@ impl ProbeDefense {
             if let Some(url) = cfg.webhook_url.as_deref()
                 && !url.is_empty()
             {
-                spawn_ban_webhook(url.to_owned(), ip, category, ban_secs);
+                self.spawn_ban_webhook(url.to_owned(), ip, category, ban_secs);
             }
         }
 
@@ -352,11 +457,18 @@ impl ProbeDefense {
     }
 
     fn dec_active_bans(&self) {
+        self.sub_active_bans(1);
+    }
+
+    fn sub_active_bans(&self, count: u64) {
+        if count == 0 {
+            return;
+        }
         let _ = self
             .active_bans
             .0
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
+                Some(cur.saturating_sub(count))
             });
     }
 
@@ -372,75 +484,79 @@ impl ProbeDefense {
             }
             now.saturating_duration_since(entry.last_seen) < window
         });
-        if expired_bans > 0 {
-            let _ = self
-                .active_bans
-                .0
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some(cur.saturating_sub(expired_bans))
-                });
-        }
-        if shard.entries.len() >= max_per_shard
-            && let Some((&oldest_ip, _)) = shard
+        self.sub_active_bans(expired_bans);
+        while shard.entries.len() >= max_per_shard {
+            // Preferentially evict the oldest non-banned entry first so an attacker
+            // flooding 1-failure probes cannot evict active bans early.
+            // Only evict an active ban (preferring earliest `banned_until`) if
+            // every remaining entry in the shard is actively banned.
+            let victim = shard
                 .entries
                 .iter()
+                .filter(|(_, entry)| entry.banned_until.is_none())
                 .min_by_key(|(_, entry)| entry.last_seen)
-        {
-            if let Some(removed) = shard.entries.remove(&oldest_ip)
+                .map(|(&ip, _)| ip)
+                .or_else(|| {
+                    shard
+                        .entries
+                        .iter()
+                        .min_by_key(|(_, entry)| (entry.banned_until, entry.last_seen))
+                        .map(|(&ip, _)| ip)
+                });
+            let Some(victim_ip) = victim else {
+                break;
+            };
+            if let Some(removed) = shard.entries.remove(&victim_ip)
                 && removed.banned_until.is_some_and(|until| until > now)
             {
                 self.dec_active_bans();
             }
         }
     }
-}
 
-fn spawn_ban_webhook(url: String, ip: IpAddr, category: ProbeCategory, ban_secs: u64) {
-    let Ok(handle) = tokio::runtime::Handle::try_current() else {
-        return;
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    let body = serde_json::json!({
-        "event": "probe_defense_ban",
-        "ip": ip.to_string(),
-        "category": category.as_str(),
-        "banDurationSec": ban_secs,
-        "ts": ts,
-    })
-    .to_string();
+    fn spawn_ban_webhook(&self, url: String, ip: IpAddr, category: ProbeCategory, ban_secs: u64) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        if let Err(err) = crate::webhook::validate_http_url(&url) {
+            crate::log::warn(
+                "security/probe-defense",
+                &format!("dropping probe defense webhook with invalid URL: {err}"),
+            );
+            return;
+        }
+        let Ok(permit) = Arc::clone(&self.webhook_slots).try_acquire_owned() else {
+            crate::log::warn(
+                "security/probe-defense",
+                "probe defense webhook dropped: too many in flight",
+            );
+            return;
+        };
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let body = serde_json::json!({
+            "event": "probe_defense_ban",
+            "ip": ip.to_string(),
+            "category": category.as_str(),
+            "banDurationSec": ban_secs,
+            "ts": ts,
+        })
+        .to_string();
 
-    handle.spawn(async move {
-        let _ = post_webhook_best_effort(&url, &body).await;
-    });
-}
-
-async fn post_webhook_best_effort(url: &str, body: &str) -> anyhow::Result<()> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| anyhow::anyhow!("probe defense webhook supports http:// URLs"))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let addr = if host_port.contains(':') {
-        host_port.to_owned()
-    } else {
-        format!("{host_port}:80")
-    };
-    let mut stream = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await??;
-    let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    tokio::io::AsyncWriteExt::write_all(&mut stream, req.as_bytes()).await?;
-    Ok(())
+        handle.spawn(async move {
+            let _permit = permit;
+            if let Err(err) =
+                crate::webhook::send_json_post(&url, body.as_bytes(), WEBHOOK_TIMEOUT).await
+            {
+                crate::log::warn(
+                    "security/probe-defense",
+                    &format!("probe defense webhook failed: {err}"),
+                );
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -616,5 +732,262 @@ mod tests {
             "tracked {} exceeded max_entries {max_entries}",
             defense.tracked_entries()
         );
+    }
+
+    /// Finds `count` distinct IPv4 addresses that all hash to the same shard.
+    fn same_shard_ips(target_shard: usize, count: usize) -> Vec<IpAddr> {
+        let mut out = Vec::with_capacity(count);
+        let mut n = 1u32;
+        while out.len() < count {
+            let candidate = ip(n);
+            if shard_index(candidate) == target_shard {
+                out.push(candidate);
+            }
+            n += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn evict_shard_preserves_active_bans_over_unbanned_entries() {
+        let defense = ProbeDefense::new(ProbeDefenseConfig {
+            enabled: true,
+            max_failures: 2,
+            window_secs: 60,
+            ban_secs: 300,
+            tarpit_ms: 0,
+            max_entries: SHARDS * 2, // 2 entries per shard
+            webhook_url: None,
+        });
+        let ips = same_shard_ips(7, 4);
+        let t0 = Instant::now();
+
+        // Ban ips[0] at t0 (freezes its last_seen at t0).
+        assert!(matches!(
+            defense.record_failure_at(ips[0], ProbeCategory::Scanner, t0),
+            FailureOutcome::Recorded { count: 1, .. }
+        ));
+        assert!(matches!(
+            defense.record_failure_at(ips[0], ProbeCategory::Scanner, t0),
+            FailureOutcome::Banned { .. }
+        ));
+        assert!(defense.is_banned_at(ips[0], t0 + Duration::from_secs(1)));
+
+        // Record 1 failure for ips[1] at t0 + 1s (newer last_seen, unbanned).
+        assert!(matches!(
+            defense.record_failure_at(ips[1], ProbeCategory::Scanner, t0 + Duration::from_secs(1)),
+            FailureOutcome::Recorded { count: 1, .. }
+        ));
+
+        // Recording ips[2] at t0 + 2s forces eviction: ips[1] (unbanned) must be
+        // evicted rather than ips[0] (actively banned, even though older last_seen).
+        assert!(matches!(
+            defense.record_failure_at(ips[2], ProbeCategory::Scanner, t0 + Duration::from_secs(2)),
+            FailureOutcome::Recorded { count: 1, .. }
+        ));
+        assert!(
+            defense.is_banned_at(ips[0], t0 + Duration::from_secs(3)),
+            "active ban must not be evicted before unbanned entries"
+        );
+        assert_eq!(defense.metrics_snapshot().active_bans, 1);
+
+        // Now ban ips[2] with a later expiry, filling the shard entirely with active bans.
+        assert!(matches!(
+            defense.record_failure_at(ips[2], ProbeCategory::Scanner, t0 + Duration::from_secs(3)),
+            FailureOutcome::Banned { .. }
+        ));
+        assert_eq!(defense.metrics_snapshot().active_bans, 2);
+
+        // Inserting ips[3] when all entries are banned evicts the earliest-expiring ban (ips[0]).
+        assert!(matches!(
+            defense.record_failure_at(ips[3], ProbeCategory::Scanner, t0 + Duration::from_secs(4)),
+            FailureOutcome::Recorded { count: 1, .. }
+        ));
+        assert!(!defense.is_banned_at(ips[0], t0 + Duration::from_secs(4)));
+        assert!(defense.is_banned_at(ips[2], t0 + Duration::from_secs(4)));
+        assert_eq!(defense.metrics_snapshot().active_bans, 1);
+    }
+
+    #[test]
+    fn sweep_expired_and_opportunistic_cleanup_restore_active_bans_to_zero() {
+        let defense = ProbeDefense::new(ProbeDefenseConfig {
+            enabled: true,
+            max_failures: 1,
+            window_secs: 30,
+            ban_secs: 10,
+            tarpit_ms: 0,
+            max_entries: 1024,
+            webhook_url: None,
+        });
+        let t0 = Instant::now();
+        let banned_ip = ip(10);
+        let unrelated_ip = ip(99);
+
+        assert!(matches!(
+            defense.record_failure_at(banned_ip, ProbeCategory::RealityShortId, t0),
+            FailureOutcome::Banned { .. }
+        ));
+        assert_eq!(defense.metrics_snapshot().active_bans, 1);
+
+        // Explicit sweep after expiry drops active_bans back to 0 even though
+        // banned_ip never reconnected.
+        let removed = defense.sweep_expired_at(t0 + Duration::from_secs(35));
+        assert_eq!(removed, 1);
+        assert_eq!(defense.metrics_snapshot().active_bans, 0);
+        assert_eq!(defense.tracked_entries(), 0);
+
+        // Opportunistic sweep triggered by checking an unrelated IP after expiry.
+        let t1 = t0 + Duration::from_secs(40);
+        assert!(matches!(
+            defense.record_failure_at(banned_ip, ProbeCategory::Scanner, t1),
+            FailureOutcome::Banned { .. }
+        ));
+        assert_eq!(defense.metrics_snapshot().active_bans, 1);
+        assert!(!defense.is_banned_at(unrelated_ip, t1 + Duration::from_secs(15)));
+        assert_eq!(defense.metrics_snapshot().active_bans, 0);
+    }
+
+    #[test]
+    fn ipv4_mapped_ipv6_canonicalizes_to_ipv4() {
+        let defense = ProbeDefense::new(ProbeDefenseConfig {
+            enabled: true,
+            max_failures: 2,
+            window_secs: 60,
+            ban_secs: 120,
+            tarpit_ms: 0,
+            max_entries: 1024,
+            webhook_url: None,
+        });
+        let v4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
+        let v6_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 7).to_ipv6_mapped());
+        assert_eq!(shard_index(v4), shard_index(v6_mapped));
+
+        let t0 = Instant::now();
+        assert_eq!(
+            defense.record_failure_at(v6_mapped, ProbeCategory::VlessUnknownUuid, t0),
+            FailureOutcome::Recorded {
+                count: 1,
+                tarpit: Duration::ZERO
+            }
+        );
+        // Second failure via plain IPv4 shares the same counter and triggers ban.
+        assert_eq!(
+            defense.record_failure_at(v4, ProbeCategory::VlessUnknownUuid, t0),
+            FailureOutcome::Banned {
+                ban_secs: 120,
+                tarpit: Duration::ZERO
+            }
+        );
+        assert!(defense.is_banned_at(v4, t0 + Duration::from_secs(1)));
+        assert!(defense.is_banned_at(v6_mapped, t0 + Duration::from_secs(1)));
+        assert_eq!(defense.tracked_entries(), 1);
+    }
+
+    #[test]
+    fn config_validate_and_zero_or_extreme_bounds_are_safe() {
+        for good in [
+            None,
+            Some(""),
+            Some("http://127.0.0.1:8080/hook"),
+            Some("https://hooks.example.com/ban?node=1#frag"),
+            Some("http://[::1]/hook"),
+            Some("http://host:8080?k=v"),
+        ] {
+            let cfg = ProbeDefenseConfig {
+                webhook_url: good.map(str::to_owned),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_ok(), "expected valid url: {good:?}");
+        }
+        for bad in [
+            "ftp://example.com/hook",
+            "http://example.com/hook\r\nEvil: 1",
+            "http://example.com/hook with space",
+            "http://example.com/hook\x00",
+        ] {
+            let cfg = ProbeDefenseConfig {
+                webhook_url: Some(bad.to_owned()),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "expected invalid url: {bad:?}");
+        }
+
+        // Zero / extreme numeric values must not panic.
+        let zero_cfg = ProbeDefenseConfig {
+            enabled: true,
+            max_failures: 0,
+            window_secs: 0,
+            ban_secs: 0,
+            tarpit_ms: 0,
+            max_entries: 0,
+            webhook_url: None,
+        };
+        let d_zero = ProbeDefense::new(zero_cfg);
+        let now = Instant::now();
+        assert_eq!(
+            d_zero.record_failure_at(ip(50), ProbeCategory::Scanner, now),
+            FailureOutcome::Banned {
+                ban_secs: 1,
+                tarpit: Duration::ZERO
+            }
+        );
+
+        let max_cfg = ProbeDefenseConfig {
+            enabled: true,
+            max_failures: 1,
+            window_secs: u64::MAX,
+            ban_secs: u64::MAX,
+            tarpit_ms: 0,
+            max_entries: usize::MAX,
+            webhook_url: None,
+        };
+        let d_max = ProbeDefense::new(max_cfg);
+        assert!(matches!(
+            d_max.record_failure_at(ip(51), ProbeCategory::Scanner, now),
+            FailureOutcome::Banned { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn ban_webhook_supports_query_urls_and_delivers_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let defense = ProbeDefense::new(ProbeDefenseConfig {
+            enabled: true,
+            max_failures: 1,
+            window_secs: 60,
+            ban_secs: 120,
+            tarpit_ms: 0,
+            max_entries: 1024,
+            webhook_url: Some(format!("http://{addr}?source=probe#ignored")),
+        });
+
+        let v6_mapped = IpAddr::V6(Ipv4Addr::new(198, 51, 100, 42).to_ipv6_mapped());
+        assert!(matches!(
+            defense.record_failure(v6_mapped, ProbeCategory::RealityReplay),
+            FailureOutcome::Banned { .. }
+        ));
+
+        let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut buf = vec![0u8; 4096];
+        let n = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let req = String::from_utf8_lossy(&buf[..n]);
+        assert!(req.starts_with("POST /?source=probe HTTP/1.1\r\n"), "{req}");
+        assert!(!req.contains("#ignored"), "{req}");
+        assert!(req.contains("\"event\":\"probe_defense_ban\""), "{req}");
+        assert!(req.contains("\"ip\":\"198.51.100.42\""), "{req}");
+        assert!(req.contains("\"category\":\"reality_replay\""), "{req}");
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
     }
 }

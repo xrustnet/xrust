@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write as _;
 use std::net::SocketAddr;
@@ -218,17 +219,110 @@ pub struct Webhook {
     slots: Arc<Semaphore>,
 }
 
+fn validate_custom_header(name: &str, value: &str, ctx: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && !name.contains(['\r', '\n', ':', ' ', '\t'])
+            && !name.chars().any(char::is_control)
+            && !value.contains(['\r', '\n'])
+            && !value.chars().any(|c| c.is_control() && c != '\t'),
+        "invalid {ctx} header {name:?}"
+    );
+    ensure!(
+        !name.eq_ignore_ascii_case("content-length")
+            && !name.eq_ignore_ascii_case("transfer-encoding")
+            && !name.eq_ignore_ascii_case("connection"),
+        "{ctx} header {name:?} is not allowed (framing/hop-by-hop header)"
+    );
+    Ok(())
+}
+
+fn has_header_ci(headers: &[(String, String)], target: &str) -> bool {
+    headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(target))
+}
+
+fn build_http_request(
+    method: &str,
+    path: &str,
+    default_host: &str,
+    token: Option<&str>,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Vec<u8> {
+    let mut req = Vec::with_capacity(256 + path.len() + default_host.len() + body.len());
+    let _ = write!(req, "{method} {path} HTTP/1.1\r\n");
+    if !has_header_ci(headers, "host") {
+        let _ = write!(req, "Host: {default_host}\r\n");
+    }
+    req.extend_from_slice(b"Connection: close\r\n");
+    if !has_header_ci(headers, "content-type") {
+        req.extend_from_slice(b"Content-Type: application/json\r\n");
+    }
+    let _ = write!(req, "Content-Length: {}\r\n", body.len());
+    if let Some(tok) = token
+        && !has_header_ci(headers, "authorization")
+    {
+        req.extend_from_slice(b"Authorization: Bearer ");
+        req.extend_from_slice(tok.as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
+    for (name, value) in headers {
+        req.extend_from_slice(name.as_bytes());
+        req.extend_from_slice(b": ");
+        req.extend_from_slice(value.as_bytes());
+        req.extend_from_slice(b"\r\n");
+    }
+    req.extend_from_slice(b"\r\n");
+    req.extend_from_slice(body);
+    req
+}
+
+/// Validates an HTTP or HTTPS webhook URL (rejecting control chars/whitespace,
+/// stripping `#fragment`, and checking authority/IPv6/port syntax).
+pub(crate) fn validate_http_url(raw: &str) -> Result<()> {
+    parse_http_url(raw).map(|_| ())
+}
+
+/// Sends a single HTTP or HTTPS JSON `POST` request with a total timeout.
+pub(crate) async fn send_json_post(url: &str, body: &[u8], timeout: Duration) -> Result<()> {
+    let (https, host, port, host_header, path) = parse_http_url(url)?;
+    let req = build_http_request("POST", &path, &host_header, None, &[], body);
+    let send = async {
+        let tcp = TcpStream::connect((host.as_str(), port)).await?;
+        let mut response = [0u8; 12];
+        if https {
+            let tls_cfg = global_ban_tls_config()?;
+            let server_name = ServerName::try_from(host)
+                .map_err(|_| anyhow::anyhow!("invalid TLS server name"))?;
+            let mut tls = TlsStream::connect(tcp, tls_cfg, server_name).await?;
+            tls.write_all(&req).await?;
+            tls.flush().await?;
+            tls.read_exact(&mut response).await?;
+        } else {
+            let mut tcp = tcp;
+            tcp.write_all(&req).await?;
+            tcp.flush().await?;
+            tcp.read_exact(&mut response).await?;
+        }
+        ensure!(
+            &response[..7] == b"HTTP/1." && response[9] == b'2',
+            "webhook endpoint returned non-2xx status"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::time::timeout(timeout, send)
+        .await
+        .map_err(|_| anyhow::anyhow!("webhook request timed out"))?
+}
+
 impl Webhook {
     pub fn compile(config: WebhookConfig) -> Result<Self> {
         let mut headers = Vec::new();
         if let Some(map) = config.headers {
             for (name, value) in map {
-                ensure!(
-                    !name.is_empty()
-                        && !name.contains(['\r', '\n', ':', ' ', '\t'])
-                        && !value.contains(['\r', '\n']),
-                    "invalid webhook header {name:?}"
-                );
+                validate_custom_header(&name, &value, "webhook")?;
                 headers.push((name, value));
             }
         }
@@ -377,20 +471,8 @@ impl Webhook {
                 match &*endpoint {
                     WebhookEndpoint::Abstract { address, path } => {
                         let mut stream = connect_abstract(address).await?;
-                        let mut req = Vec::with_capacity(256 + path.len() + body.len());
-                        let _ = write!(
-                            req,
-                            "POST {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-                            body.len()
-                        );
-                        for (name, value) in headers.iter() {
-                            req.extend_from_slice(name.as_bytes());
-                            req.extend_from_slice(b": ");
-                            req.extend_from_slice(value.as_bytes());
-                            req.extend_from_slice(b"\r\n");
-                        }
-                        req.extend_from_slice(b"\r\n");
-                        req.extend_from_slice(&body);
+                        let req =
+                            build_http_request("POST", path, "localhost", None, &headers, &body);
                         stream.write_all(&req).await?;
                         stream.read_exact(&mut response).await?;
                     }
@@ -401,21 +483,8 @@ impl Webhook {
                         host_header,
                         path,
                     } => {
-                        let mut req =
-                            Vec::with_capacity(256 + path.len() + host_header.len() + body.len());
-                        let _ = write!(
-                            req,
-                            "POST {path} HTTP/1.1\r\nHost: {host_header}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-                            body.len()
-                        );
-                        for (name, value) in headers.iter() {
-                            req.extend_from_slice(name.as_bytes());
-                            req.extend_from_slice(b": ");
-                            req.extend_from_slice(value.as_bytes());
-                            req.extend_from_slice(b"\r\n");
-                        }
-                        req.extend_from_slice(b"\r\n");
-                        req.extend_from_slice(&body);
+                        let req =
+                            build_http_request("POST", path, host_header, None, &headers, &body);
                         let tcp = TcpStream::connect((host.as_str(), *port)).await?;
                         if *https {
                             let tls_cfg = global_ban_tls_config()?;
@@ -486,27 +555,47 @@ struct GlobalBanShared {
     body_template: Option<String>,
 }
 
+/// Single-pass placeholder substitution: values emitted for a placeholder are
+/// never re-scanned, preventing template injection when a substituted value
+/// (such as `email`) contains literal `{uuid}`/`{ip}`/`{duration}` tokens.
+fn expand_placeholders<'a>(
+    template: &str,
+    mut resolve: impl FnMut(&str) -> Option<Cow<'a, str>>,
+) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let token = &after_open[..close];
+            if let Some(replacement) = resolve(token) {
+                out.push_str(&replacement);
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        out.push('{');
+        rest = after_open;
+    }
+    out.push_str(rest);
+    out
+}
+
 impl GlobalBanShared {
     fn render_path(&self, email: &str, uuid: &str, ip: &str, duration_sec: u64) -> String {
         if !self.path_template.contains('{') {
             return self.path_template.clone();
         }
-        let mut out = self.path_template.clone();
-        if out.contains("{email}") {
-            out = out.replace("{email}", &sanitize_url_param(email));
-        }
-        if out.contains("{uuid}") {
-            out = out.replace("{uuid}", &sanitize_url_param(uuid));
-        }
-        if out.contains("{ip}") {
-            out = out.replace("{ip}", &sanitize_url_param(ip));
-        }
-        if out.contains("{duration}") {
-            let mut dur_buf = StackBuf::<24>::new();
-            let dur_str = dur_buf.format(format_args!("{duration_sec}"));
-            out = out.replace("{duration}", dur_str);
-        }
-        out
+        let mut dur_buf = StackBuf::<24>::new();
+        let dur_str = dur_buf.format(format_args!("{duration_sec}")).to_owned();
+        expand_placeholders(&self.path_template, |token| match token {
+            "email" => Some(Cow::Owned(sanitize_url_param(email))),
+            "uuid" => Some(Cow::Owned(sanitize_url_param(uuid))),
+            "ip" => Some(Cow::Owned(sanitize_url_param(ip))),
+            "duration" => Some(Cow::Borrowed(dur_str.as_str())),
+            _ => None,
+        })
     }
 
     fn render_body_bytes(
@@ -518,22 +607,16 @@ impl GlobalBanShared {
         ts: u64,
     ) -> Vec<u8> {
         if let Some(ref tmpl) = self.body_template {
-            let mut out = tmpl.clone();
-            if out.contains("{email}") {
-                out = out.replace("{email}", &escape_json_fragment(email));
-            }
-            if out.contains("{uuid}") {
-                out = out.replace("{uuid}", &escape_json_fragment(uuid));
-            }
-            if out.contains("{ip}") {
-                out = out.replace("{ip}", &escape_json_fragment(ip));
-            }
-            if out.contains("{duration}") {
-                let mut dur_buf = StackBuf::<24>::new();
-                let dur_str = dur_buf.format(format_args!("{duration_sec}"));
-                out = out.replace("{duration}", dur_str);
-            }
-            out.into_bytes()
+            let mut dur_buf = StackBuf::<24>::new();
+            let dur_str = dur_buf.format(format_args!("{duration_sec}")).to_owned();
+            expand_placeholders(tmpl, |token| match token {
+                "email" => Some(Cow::Owned(escape_json_fragment(email))),
+                "uuid" => Some(Cow::Owned(escape_json_fragment(uuid))),
+                "ip" => Some(Cow::Owned(escape_json_fragment(ip))),
+                "duration" => Some(Cow::Borrowed(dur_str.as_str())),
+                _ => None,
+            })
+            .into_bytes()
         } else {
             let payload = GlobalBanPayload {
                 email,
@@ -585,15 +668,17 @@ fn global_ban_tls_config() -> Result<Arc<ClientConfig>> {
 
 fn parse_http_url(raw: &str) -> Result<(bool, String, u16, String, String)> {
     ensure!(
-        !raw.contains(['\r', '\n']) && !raw.chars().any(char::is_whitespace),
-        "globalBan url must not contain whitespace or control characters"
+        !raw.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "webhook url must not contain whitespace or control characters"
     );
+    // Per RFC 9110 §7.1, #fragment must not be sent on the wire in the request-target.
+    let raw = raw.split_once('#').map_or(raw, |(before, _)| before);
     let (https, rest) = if let Some(r) = raw.strip_prefix("https://") {
         (true, r)
     } else if let Some(r) = raw.strip_prefix("http://") {
         (false, r)
     } else {
-        bail!("globalBan url must start with http:// or https://");
+        bail!("webhook url must start with http:// or https://");
     };
     let (authority, path) = match rest.find(['/', '?']) {
         Some(idx) => {
@@ -671,12 +756,7 @@ impl GlobalBan {
         let mut headers = Vec::new();
         if let Some(map) = config.headers {
             for (name, value) in map {
-                ensure!(
-                    !name.is_empty()
-                        && !name.contains(['\r', '\n', ':', ' ', '\t'])
-                        && !value.contains(['\r', '\n']),
-                    "invalid globalBan header {name:?}"
-                );
+                validate_custom_header(&name, &value, "globalBan")?;
                 headers.push((name, value));
             }
         }
@@ -767,28 +847,14 @@ impl GlobalBan {
                 let ip_str = ip_buf.format(format_args!("{ip}"));
                 let path = shared.render_path(&email, uuid_str, ip_str, ban_duration_sec);
                 let body = shared.render_body_bytes(&email, uuid_str, ip_str, ban_duration_sec, ts);
-                let mut req =
-                    Vec::with_capacity(256 + path.len() + shared.host_header.len() + body.len());
-                let _ = write!(
-                    req,
-                    "{} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
-                    shared.method,
-                    shared.host_header,
-                    body.len()
+                let req = build_http_request(
+                    &shared.method,
+                    &path,
+                    &shared.host_header,
+                    shared.token.as_deref(),
+                    &shared.headers,
+                    &body,
                 );
-                if let Some(ref token) = shared.token {
-                    req.extend_from_slice(b"Authorization: Bearer ");
-                    req.extend_from_slice(token.as_bytes());
-                    req.extend_from_slice(b"\r\n");
-                }
-                for (name, value) in shared.headers.iter() {
-                    req.extend_from_slice(name.as_bytes());
-                    req.extend_from_slice(b": ");
-                    req.extend_from_slice(value.as_bytes());
-                    req.extend_from_slice(b"\r\n");
-                }
-                req.extend_from_slice(b"\r\n");
-                req.extend_from_slice(&body);
 
                 let tcp = TcpStream::connect((shared.host.as_str(), shared.port)).await?;
                 let mut response = [0u8; 12];
@@ -1250,5 +1316,181 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(gb.seen.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn framing_and_hop_by_hop_custom_headers_are_rejected() {
+        for forbidden in [
+            "Content-Length",
+            "content-length",
+            "Transfer-Encoding",
+            "TRANSFER-ENCODING",
+            "Connection",
+            "connection",
+        ] {
+            assert!(
+                Webhook::compile(WebhookConfig {
+                    url: "http://127.0.0.1:8080/hook".into(),
+                    deduplication: 0,
+                    headers: Some(HashMap::from([(forbidden.into(), "1".into())])),
+                })
+                .is_err(),
+                "expected Webhook::compile to reject {forbidden:?}"
+            );
+            assert!(
+                GlobalBan::compile(GlobalBanConfig {
+                    url: "https://panel.example.com/ban".into(),
+                    token: None,
+                    headers: Some(HashMap::from([(forbidden.into(), "1".into())])),
+                    method: None,
+                    body: None,
+                    deduplication: None,
+                })
+                .is_err(),
+                "expected GlobalBan::compile to reject {forbidden:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_headers_suppress_duplicate_host_content_type_and_authorization() {
+        let custom = vec![
+            ("host".to_owned(), "override.example.com".to_owned()),
+            (
+                "content-type".to_owned(),
+                "application/merge-patch+json".to_owned(),
+            ),
+            ("AUTHORIZATION".to_owned(), "ApiKey custom".to_owned()),
+        ];
+        let req = String::from_utf8(build_http_request(
+            "POST",
+            "/ban",
+            "default.example.com",
+            Some("default-token"),
+            &custom,
+            b"{}",
+        ))
+        .unwrap();
+        let lower = req.to_ascii_lowercase();
+        assert_eq!(lower.matches("\r\nhost:").count(), 1, "{req}");
+        assert_eq!(lower.matches("\r\ncontent-type:").count(), 1, "{req}");
+        assert_eq!(lower.matches("\r\nauthorization:").count(), 1, "{req}");
+        assert!(req.contains("host: override.example.com\r\n"), "{req}");
+        assert!(
+            req.contains("content-type: application/merge-patch+json\r\n"),
+            "{req}"
+        );
+        assert!(req.contains("AUTHORIZATION: ApiKey custom\r\n"), "{req}");
+        assert!(!req.contains("default.example.com"), "{req}");
+        assert!(!req.contains("Bearer default-token"), "{req}");
+    }
+
+    #[test]
+    fn single_pass_template_expansion_prevents_placeholder_injection() {
+        let gb = GlobalBan::compile(GlobalBanConfig {
+            url: "https://panel.example.com/ban?email={email}&uuid={uuid}&ip={ip}&d={duration}"
+                .into(),
+            token: None,
+            headers: None,
+            method: None,
+            body: Some(
+                r#"{"email":"{email}","uuid":"{uuid}","ip":"{ip}","dur":{duration}}"#.into(),
+            ),
+            deduplication: None,
+        })
+        .unwrap();
+
+        let tricky_email = "user+{uuid}+{ip}+{duration}@example.com";
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        let ip = "198.51.100.9";
+        let dur = 1800;
+
+        let body = gb.render_body(tricky_email, uuid, ip, dur);
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["email"], tricky_email);
+        assert_eq!(parsed["uuid"], uuid);
+        assert_eq!(parsed["ip"], ip);
+        assert_eq!(parsed["dur"], dur);
+
+        let path = gb.render_path(tricky_email, uuid, ip, dur);
+        assert!(path.contains("email=user%2B%7Buuid%7D%2B%7Bip%7D%2B%7Bduration%7D%40example.com"));
+        assert!(path.contains(&format!("&uuid={uuid}&ip={ip}&d={dur}")));
+    }
+
+    #[test]
+    fn parse_http_url_rejects_control_chars_strips_fragment_and_handles_ipv6_and_query() {
+        // Control characters rejected
+        for ctrl in [
+            "http://example.com/hook\x00",
+            "http://example.com/hook\x07",
+            "http://example.com/hook\x1f",
+            "http://example.com/hook\x7f",
+            "http://example.com/hook#frag\x00",
+        ] {
+            assert!(
+                parse_http_url(ctrl).is_err(),
+                "expected control char rejection for {ctrl:?}"
+            );
+        }
+
+        // #fragment stripped per RFC 9110 §7.1
+        let (https, host, port, host_header, path) =
+            parse_http_url("https://example.com/v1/hook?k=v#section").unwrap();
+        assert!(https);
+        assert_eq!(host, "example.com");
+        assert_eq!(port, 443);
+        assert_eq!(host_header, "example.com");
+        assert_eq!(path, "/v1/hook?k=v");
+
+        let (https, host, port, host_header, path) =
+            parse_http_url("http://host:8080?k=v#frag").unwrap();
+        assert!(!https);
+        assert_eq!(host, "host");
+        assert_eq!(port, 8080);
+        assert_eq!(host_header, "host:8080");
+        assert_eq!(path, "/?k=v");
+
+        let (https, host, port, host_header, path) =
+            parse_http_url("http://[::1]/hook#frag").unwrap();
+        assert!(!https);
+        assert_eq!(host, "::1");
+        assert_eq!(port, 80);
+        assert_eq!(host_header, "[::1]");
+        assert_eq!(path, "/hook");
+
+        let (https, host, port, host_header, path) =
+            parse_http_url("https://[::1]:8443#frag").unwrap();
+        assert!(https);
+        assert_eq!(host, "::1");
+        assert_eq!(port, 8443);
+        assert_eq!(host_header, "[::1]:8443");
+        assert_eq!(path, "/");
+    }
+
+    #[tokio::test]
+    async fn send_json_post_delivers_payload_and_checks_status() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/notify?a=1#frag");
+
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            req
+        });
+
+        send_json_post(&url, br#"{"ok":true}"#, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let req = server.await.unwrap();
+        assert!(req.starts_with("POST /notify?a=1 HTTP/1.1\r\n"), "{req}");
+        assert!(!req.contains("#frag"), "{req}");
+        assert!(req.contains("{\"ok\":true}"), "{req}");
     }
 }
