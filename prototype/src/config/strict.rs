@@ -604,6 +604,7 @@ const TUN_SETTINGS: Schema = &[
     ("address", Leaf),
     ("gateway", Leaf),
     ("autoRoute", Leaf),
+    ("auto_route", Leaf),
     ("dns", Leaf),
     ("autoSystemRoutingTable", Leaf),
     ("autoSystemDnsToGateway", Leaf),

@@ -1539,6 +1539,7 @@ struct Policy {
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
     observer: Option<Arc<Observer>>,
     has_portals: bool,
+    has_process_rules: bool,
     balancers: Arc<HashMap<Arc<str>, Balancer>>,
     rules: Vec<Arc<Rule>>,
     removed_rules: Vec<bool>,
@@ -1556,6 +1557,14 @@ struct Policy {
 }
 
 impl Policy {
+    fn recompute_has_process_rules(&mut self) {
+        self.has_process_rules = self
+            .rules
+            .iter()
+            .enumerate()
+            .any(|(i, r)| !self.removed_rules[i] && (r.present_mask & FIELD_PROCESS) != 0);
+    }
+
     fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
         if let Some(dns) = self.dns.as_mut().and_then(Arc::get_mut) {
             dns.set_fakedns(fakedns.clone());
@@ -2194,6 +2203,10 @@ impl Router {
             ))),
             (None, None) => None,
         };
+        let has_process_rules = rules
+            .iter()
+            .enumerate()
+            .any(|(i, r)| !removed_rules[i] && (r.present_mask & FIELD_PROCESS) != 0);
         Ok(Policy {
             local,
             default,
@@ -2203,6 +2216,7 @@ impl Router {
             fakedns,
             observer,
             has_portals,
+            has_process_rules,
             balancers: Arc::new(balancers),
             rules,
             removed_rules,
@@ -2619,6 +2633,7 @@ impl Router {
             .non_trie_rules
             .retain(|&idx| !removed_flags[idx as usize]);
         policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+        policy.recompute_has_process_rules();
         self.rules_gen.fetch_add(1, Release);
         true
     }
@@ -2714,6 +2729,7 @@ impl Router {
             policy.rules.push(Arc::new(outcome.rule));
             policy.removed_rules.push(false);
         }
+        policy.recompute_has_process_rules();
         self.rules_gen.fetch_add(1, Release);
         Ok(())
     }
@@ -2923,6 +2939,16 @@ impl Router {
                         .any(|p| p.eq_ignore_ascii_case("bittorrent"))
             })
         })
+    }
+
+    /// Fast-path check indicating whether any active routing rule inspects
+    /// local process metadata (`processName`, `processPath`, `packageName`, `uid`).
+    ///
+    /// Returns `false` via the thread-local policy cache with zero allocations
+    /// and zero syscalls when no process rules are configured.
+    #[inline]
+    pub fn has_process_rules(&self) -> bool {
+        self.with_policy(|_, policy| policy.has_process_rules)
     }
 
     pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
@@ -3147,6 +3173,17 @@ impl Router {
             .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
             .unwrap_or(0);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
+        let process_info = if self.has_process_rules() {
+            let proto = if network.eq_ignore_ascii_case("udp") {
+                crate::process_match::SocketProtocol::Udp
+            } else {
+                crate::process_match::SocketProtocol::Tcp
+            };
+            let remote = (flow.listener.port() != 0).then_some(flow.listener);
+            crate::process_match::lookup_process_async(proto, flow.peer, remote).await
+        } else {
+            None
+        };
         let mut resolved_ips: Option<Arc<[IpAddr]>> = None;
         let mut loopback_hops = 0u8;
         let (tag, egress, action, balancer, open, system_dns) = loop {
@@ -3169,7 +3206,7 @@ impl Router {
                     inbound: &current_inbound,
                     user: flow.email,
                     protocol: detected.protocol,
-                    process: None,
+                    process: process_info.clone(),
                     attrs: None,
                 };
                 self.with_policy(|gen_before, policy| -> Result<RouteStep> {
@@ -3295,7 +3332,7 @@ impl Router {
                         inbound: &current_inbound,
                         user: flow.email,
                         protocol: detected.protocol,
-                        process: None,
+                        process: process_info.clone(),
                         attrs: None,
                     };
                     self.with_policy(|cur_gen, policy| -> Result<RouteStep> {
@@ -3506,6 +3543,7 @@ impl Router {
                     .non_trie_rules
                     .retain(|&idx| !removed_flags[idx as usize]);
                 policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+                policy.recompute_has_process_rules();
             }
             policy.outbounds.remove(tag);
         });
@@ -5627,5 +5665,63 @@ mod tests {
                 .0,
             "node-b"
         );
+    }
+
+    #[tokio::test]
+    async fn router_has_process_rules_fast_path_and_dynamic_updates() {
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "proxy", "protocol": "blackhole"}
+        ]))
+        .unwrap();
+
+        let routing_no_proc: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "rules": [
+                {"type": "field", "domain": ["domain:example.com"], "outboundTag": "proxy"}
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing_no_proc, outbounds, None, None).unwrap();
+        assert!(!router.has_process_rules());
+
+        // Dynamically adding a process rule flips `has_process_rules()` to true.
+        let proc_rule: RuleConfig = serde_json::from_value(serde_json::json!({
+            "type": "field",
+            "ruleTag": "proc-rule",
+            "processName": ["curl"],
+            "outboundTag": "proxy"
+        }))
+        .unwrap();
+        router.add_rules(vec![proc_rule], true).unwrap();
+        assert!(router.has_process_rules());
+
+        // Routing through `Router::route` with `has_process_rules() == true` completes cleanly.
+        let flow = crate::backend::Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "127.0.0.1:45678".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+        let target = Target {
+            host: Host::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            port: 443,
+        };
+        let route = router
+            .route(
+                &target,
+                "tcp",
+                flow,
+                &crate::sniff::Sniffing::default(),
+                &crate::sniff::Detected::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.tag.as_ref(), "direct");
+
+        // Removing the process rule flips `has_process_rules()` back to false.
+        assert!(router.remove_rule("proc-rule"));
+        assert!(!router.has_process_rules());
     }
 }
