@@ -3524,6 +3524,7 @@ pub(crate) fn parse_reload_parts_allowing(
         reverse_bridges,
         &mut reverse_portals,
     )?;
+    validate_vless_outbounds(&profile.outbounds)?;
     // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = name_inbounds(
         inbounds
@@ -3724,7 +3725,7 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
             &client.flow
         };
         ensure!(
-            decryption.is_none() || flow != VISION,
+            decryption.is_none() || !is_vision_flow(flow),
             "VLESS settings: Vision flow (xtls-rprx-vision) cannot be used together with VLESS decryption"
         );
         let flow = if flow.is_empty() || vision_capable(&transport) {
@@ -3934,6 +3935,43 @@ fn register_vless_reverse(
     Ok(bridges)
 }
 
+fn is_vision_flow(flow: &str) -> bool {
+    matches!(flow, VISION | "xtls-rprx-vision-udp443")
+}
+
+/// Validates VLESS outbound invariants that mirror inbound checks (such as
+/// rejecting Vision flow combined with VLESS encryption).
+fn validate_vless_outbounds(outbounds: &serde_json::Value) -> Result<()> {
+    for outbound in outbounds.as_array().into_iter().flatten() {
+        if !outbound["protocol"]
+            .as_str()
+            .is_some_and(|p| p.eq_ignore_ascii_case("vless"))
+        {
+            continue;
+        }
+        let settings = &outbound["settings"];
+        let check_user = |user: &serde_json::Value| -> Result<()> {
+            let flow = user["flow"].as_str().unwrap_or_default();
+            let encryption = user["encryption"].as_str().unwrap_or_default();
+            ensure!(
+                !is_vision_flow(flow) || encryption.is_empty() || encryption == "none",
+                "VLESS outbound settings: Vision flow ({flow}) cannot be used together with VLESS encryption"
+            );
+            Ok(())
+        };
+        if let Some(vnext) = settings["vnext"].as_array() {
+            for server in vnext {
+                for user in server["users"].as_array().into_iter().flatten() {
+                    check_user(user)?;
+                }
+            }
+        } else if settings.is_object() {
+            check_user(settings)?;
+        }
+    }
+    Ok(())
+}
+
 async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let companion_path = std::env::var_os("XRUST_ROUTE_CORE").map(PathBuf::from);
     if let Some(lang) = value
@@ -4122,6 +4160,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         reverse_bridges,
         &mut reverse_portals,
     )?;
+    validate_vless_outbounds(&profile.outbounds)?;
     // As Xray, a profile may have no inbounds at all: the core then only idles.
     let mut tags = name_inbounds(
         inbounds
@@ -4550,6 +4589,12 @@ impl StreamSettings {
                         && self.grpc_settings.is_none(),
                     "unexpected settings on a cleartext inbound"
                 );
+                ensure!(
+                    !self.sockopt.accept_proxy_protocol
+                        || all_loopback
+                        || !self.sockopt.trusted_proxy_protocol_sources.is_empty(),
+                    "PROXY protocol on a non-loopback listener requires trustedProxyProtocolSources"
+                );
                 Ok(Transport::Raw)
             }
             ("xhttp" | "splithttp", "" | "none") => {
@@ -4651,22 +4696,38 @@ impl StreamSettings {
     }
 }
 
+fn normalize_tls_version(version: &str) -> &str {
+    let trimmed = version.trim();
+    let stripped = if trimmed
+        .get(..3)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("tls"))
+    {
+        trimmed[3..].trim_start()
+    } else {
+        trimmed
+    };
+    match stripped {
+        "1.0" => "1.0",
+        "1.1" => "1.1",
+        "1.2" => "1.2",
+        "1.3" => "1.3",
+        _ => "",
+    }
+}
+
 pub(crate) fn tls_provider(
     min_version: &str,
     max_version: &str,
 ) -> Result<rustls::crypto::CryptoProvider> {
-    // Xray ignores a version it does not know. TLS 1.0 and 1.1 are not offered by
-    // this stack, so as a minimum they mean the 1.2 floor; as a maximum they cannot
-    // be honoured and stay an error.
-    let min_version = match min_version {
+    // Xray accepts both "1.3" and "TLS1.3" forms and ignores a version it does
+    // not know. TLS 1.0 and 1.1 are not offered by this stack, so as a minimum
+    // they mean the 1.2 floor; as a maximum they cannot be honoured and stay an
+    // error.
+    let min_version = match normalize_tls_version(min_version) {
         "1.0" | "1.1" => "1.2",
-        "1.2" | "1.3" => min_version,
-        _ => "",
+        other => other,
     };
-    let max_version = match max_version {
-        "1.2" | "1.3" | "1.0" | "1.1" => max_version,
-        _ => "",
-    };
+    let max_version = normalize_tls_version(max_version);
     let mut provider = match (min_version, max_version) {
         ("" | "1.2", "" | "1.3") => DEFAULT_PROVIDER,
         ("" | "1.2", "1.2") => return Ok(DEFAULT_TLS12_PROVIDER),
@@ -4728,6 +4789,12 @@ pub(crate) fn reality_tls(
     ensure!(
         !short_ids.is_empty() && !names.is_empty(),
         "REALITY short IDs and server names required"
+    );
+    ensure!(
+        names
+            .iter()
+            .all(|name| name.is_empty() || !name.trim().is_empty()),
+        "REALITY serverNames must not contain whitespace-only entries"
     );
     ensure!(
         !private_key.is_empty()
@@ -7029,5 +7096,301 @@ mod sockopt_null_tests {
         );
         assert!(!parsed.probe_defense.enabled);
         assert_eq!(parsed.probe_defense.max_failures, 7);
+    }
+
+    #[tokio::test]
+    async fn a20_vless_outbound_rejects_vision_with_encryption() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        let encryption = format!(
+            "mlkem768x25519plus.native.0rtt.100-35-50.{}",
+            x25519.public_key
+        );
+
+        for flow in ["xtls-rprx-vision", "xtls-rprx-vision-udp443"] {
+            let nested = serde_json::json!({
+                "inbounds": [],
+                "outbounds": [{
+                    "tag": "vless-out",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "example.com",
+                            "port": 443,
+                            "users": [{
+                                "id": "11111111-1111-1111-1111-111111111111",
+                                "encryption": encryption,
+                                "flow": flow
+                            }]
+                        }]
+                    },
+                    "streamSettings": {
+                        "network": "raw",
+                        "security": "tls",
+                        "tlsSettings": { "serverName": "example.com" }
+                    }
+                }]
+            });
+            let err = match load_json(&nested.to_string()).await {
+                Ok(_) => panic!("outbound VLESS encryption + {flow} must be rejected"),
+                Err(err) => err,
+            };
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("Vision flow") && msg.contains("encryption"),
+                "unexpected error for {flow}: {msg}"
+            );
+            assert!(
+                parse_reload_parts(nested).is_err(),
+                "reload must also reject outbound VLESS encryption + {flow}"
+            );
+        }
+
+        // Flat outbound settings shape is also rejected.
+        let flat = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{
+                "tag": "vless-flat",
+                "protocol": "VLESS",
+                "settings": {
+                    "address": "example.com",
+                    "port": 443,
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "encryption": encryption,
+                    "flow": "xtls-rprx-vision"
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": { "serverName": "example.com" }
+                }
+            }]
+        });
+        assert!(load_json(&flat.to_string()).await.is_err());
+
+        // Positive controls: encryption "none" + Vision succeeds; encryption without Vision succeeds.
+        let vision_none = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{
+                "tag": "vless-vision-ok",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "example.com",
+                        "port": 443,
+                        "users": [{
+                            "id": "11111111-1111-1111-1111-111111111111",
+                            "encryption": "none",
+                            "flow": "xtls-rprx-vision"
+                        }]
+                    }]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": { "serverName": "example.com" }
+                }
+            }]
+        });
+        assert!(load_json(&vision_none.to_string()).await.is_ok());
+
+        let enc_no_vision = serde_json::json!({
+            "inbounds": [],
+            "outbounds": [{
+                "tag": "vless-enc-ok",
+                "protocol": "vless",
+                "settings": {
+                    "vnext": [{
+                        "address": "example.com",
+                        "port": 443,
+                        "users": [{
+                            "id": "11111111-1111-1111-1111-111111111111",
+                            "encryption": encryption
+                        }]
+                    }]
+                },
+                "streamSettings": { "network": "raw", "security": "none" }
+            }]
+        });
+        assert!(load_json(&enc_no_vision.to_string()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn b37_tls_provider_parses_tls_prefix_and_rejects_inverted_range() {
+        let p13 = tls_provider("TLS1.3", "").unwrap();
+        assert!(p13.tls12_cipher_suites.is_empty());
+        assert!(!p13.tls13_cipher_suites.is_empty());
+
+        let p13_trimmed = tls_provider(" tls1.3 ", "TLS1.3").unwrap();
+        assert!(p13_trimmed.tls12_cipher_suites.is_empty());
+        assert!(!p13_trimmed.tls13_cipher_suites.is_empty());
+
+        let p12 = tls_provider("TLS1.2", "TLS1.2").unwrap();
+        assert!(!p12.tls12_cipher_suites.is_empty());
+        assert!(p12.tls13_cipher_suites.is_empty());
+
+        assert!(tls_provider("TLS1.3", "1.2").is_err());
+        assert!(tls_provider("1.3", "TLS1.2").is_err());
+        assert!(tls_provider("TLS1.3", "TLS1.2").is_err());
+        assert!(tls_provider("", "TLS1.1").is_err());
+        assert!(tls_provider("", "TLS1.0").is_err());
+
+        // Full profile load rejects inbound TLS with minVersion: "TLS1.3", maxVersion: "1.2".
+        let (cert, key) = make_self_signed_inline_cert("tls-range.example.test");
+        let inverted = serde_json::json!({
+            "inbounds": [{
+                "tag": "tls-bad-range",
+                "listen": "127.0.0.1",
+                "port": 18630,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "tls",
+                    "tlsSettings": {
+                        "certificates": [{"certificate": cert, "key": key}],
+                        "minVersion": "TLS1.3",
+                        "maxVersion": "1.2"
+                    }
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&inverted.to_string()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn b47a_public_raw_vless_accept_proxy_protocol_requires_trusted_sources() {
+        // Public 0.0.0.0 with tcpSettings.acceptProxyProtocol and no trusted sources is rejected.
+        let public_tcp = serde_json::json!({
+            "inbounds": [{
+                "tag": "raw-pp-public",
+                "listen": "0.0.0.0",
+                "port": 18631,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "none",
+                    "tcpSettings": {"acceptProxyProtocol": true}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&public_tcp.to_string()).await.is_err());
+
+        // Public :: with sockopt.acceptProxyProtocol and no trusted sources is rejected.
+        let public_v6 = serde_json::json!({
+            "inbounds": [{
+                "tag": "raw-pp-public-v6",
+                "listen": "::",
+                "port": 18632,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "none",
+                    "sockopt": {"acceptProxyProtocol": true}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&public_v6.to_string()).await.is_err());
+
+        // Loopback 127.0.0.1 without trustedProxyProtocolSources is accepted.
+        let loopback = serde_json::json!({
+            "inbounds": [{
+                "tag": "raw-pp-loopback",
+                "listen": "127.0.0.1",
+                "port": 18633,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "none",
+                    "tcpSettings": {"acceptProxyProtocol": true}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let loaded_loopback = load_json(&loopback.to_string()).await.unwrap();
+        assert!(
+            loaded_loopback.inbounds[0]
+                .socket_options
+                .accept_proxy_protocol
+        );
+
+        // Public 0.0.0.0 WITH trustedProxyProtocolSources is accepted.
+        let trusted = serde_json::json!({
+            "inbounds": [{
+                "tag": "raw-pp-trusted",
+                "listen": "0.0.0.0",
+                "port": 18634,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "none",
+                    "tcpSettings": {"acceptProxyProtocol": true},
+                    "sockopt": {"trustedProxyProtocolSources": ["10.0.0.0/8"]}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let loaded_trusted = load_json(&trusted.to_string()).await.unwrap();
+        assert!(
+            loaded_trusted.inbounds[0]
+                .socket_options
+                .accept_proxy_protocol
+        );
+    }
+
+    #[tokio::test]
+    async fn b12b_reality_rejects_whitespace_server_names_and_preserves_empty_sni() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        for bad_names in [
+            serde_json::json!(["   "]),
+            serde_json::json!(["\t"]),
+            serde_json::json!(["example.com", "  "]),
+        ] {
+            let reality = serde_json::json!({
+                "target": "127.0.0.1:8443",
+                "privateKey": x25519.private_key,
+                "serverNames": bad_names,
+                "shortIds": ["0102"]
+            });
+            assert!(
+                validate_reality_settings_json(&reality.to_string()).is_err(),
+                "validate_reality_settings_json must reject {bad_names}"
+            );
+
+            let profile = serde_json::json!({
+                "inbounds": [{
+                    "tag": "reality-blank-sni",
+                    "listen": "127.0.0.1",
+                    "port": 18635,
+                    "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {
+                        "network": "raw",
+                        "security": "reality",
+                        "realitySettings": reality
+                    }
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+            });
+            assert!(
+                load_json(&profile.to_string()).await.is_err(),
+                "load_json must reject REALITY serverNames {bad_names}"
+            );
+        }
+
+        // Exact "" entry is intentionally preserved for Xray-core empty-SNI REALITY compatibility.
+        let empty_sni_reality = serde_json::json!({
+            "target": "127.0.0.1:8443",
+            "privateKey": x25519.private_key,
+            "serverNames": [""],
+            "shortIds": ["0102"]
+        });
+        assert!(validate_reality_settings_json(&empty_sni_reality.to_string()).is_ok());
     }
 }

@@ -344,7 +344,15 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     };
     let web_fut = async {
         let mut sub = DoctorReport::new();
-        check_web_servers(&config_meta, io_timeout, in_container, opts.lang, &mut sub).await;
+        check_web_servers(
+            &config_meta,
+            io_timeout,
+            in_container,
+            opts.offline,
+            opts.lang,
+            &mut sub,
+        )
+        .await;
         sub
     };
 
@@ -789,6 +797,10 @@ fn analyze_config_value(
                 }
             }
 
+            if protocol == "vless" {
+                check_vless_outbound(&tag, outbound, lang, report);
+            }
+
             // Outbound TLS checks (allowInsecure, version range, weak ciphers)
             if let Some(tls) = outbound.pointer("/streamSettings/tlsSettings") {
                 if !tls.is_null() {
@@ -933,17 +945,27 @@ fn inbound_proto_families(protocol: &str, inbound: &Value) -> Vec<&'static str> 
                 .trim()
                 .to_ascii_lowercase();
             if matches!(network.as_str(), "xhttp" | "splithttp") && security == "tls" {
-                let has_h3 = match stream.and_then(|s| s.pointer("/tlsSettings/alpn")) {
-                    Some(Value::Array(arr)) => arr
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .any(|a| a.eq_ignore_ascii_case("h3")),
+                // Runtime (`config.rs`) creates `Transport::Http3` (UDP-only) strictly when
+                // `tlsSettings.alpn == ["h3"]`; any other ALPN list (including `["h3", "h2"]`)
+                // creates `Transport::Tls` (TCP-only).
+                let is_h3_only = match stream.and_then(|s| s.pointer("/tlsSettings/alpn")) {
+                    Some(Value::Array(arr)) => {
+                        arr.len() == 1
+                            && arr[0]
+                                .as_str()
+                                .is_some_and(|a| a.trim().eq_ignore_ascii_case("h3"))
+                    }
                     Some(Value::String(s)) => {
-                        s.split(',').any(|a| a.trim().eq_ignore_ascii_case("h3"))
+                        let parts: Vec<&str> = s
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|p| !p.is_empty())
+                            .collect();
+                        parts.len() == 1 && parts[0].eq_ignore_ascii_case("h3")
                     }
                     _ => false,
                 };
-                if has_h3 {
+                if is_h3_only {
                     return vec!["udp"];
                 }
             }
@@ -988,6 +1010,19 @@ fn extract_inbound_endpoints(
                     let (host, port) = split_host_port(raw, 0);
                     if port != 0 {
                         out.push((host, vec![(port, port)]));
+                    } else {
+                        report.push(
+                            Severity::Error,
+                            "config",
+                            "config.invalid_port",
+                            format!(
+                                "{tag}: {} ({raw})",
+                                lang.pick(
+                                    "invalid inbound port (must be 1..=65535)",
+                                    "некорректный порт inbound (допустимо 1..=65535)"
+                                )
+                            ),
+                        );
                     }
                 }
             }
@@ -1043,84 +1078,162 @@ fn extract_inbound_endpoints(
         inbound
             .pointer("/settings/port")
             .filter(|v| !v.is_null() && v.as_u64() != Some(0))
-            .or_else(|| inbound.get("port"))
+            .or_else(|| inbound.get("port").filter(|v| !v.is_null()))
+            .or_else(|| inbound.pointer("/settings/port").filter(|v| !v.is_null()))
     } else {
-        inbound.get("port")
+        inbound.get("port").filter(|v| !v.is_null())
     };
 
     let Some(port_val) = port_val else {
         return (Vec::new(), None);
     };
 
-    let (ranges, total, overflowed) = extract_port_ranges(port_val);
-    if overflowed {
+    let parsed = parse_port_ranges(port_val);
+    if !parsed.invalid_ports.is_empty() {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.invalid_port",
+            format!(
+                "{tag}: {} ({})",
+                lang.pick(
+                    "invalid inbound port (must be 1..=65535)",
+                    "некорректный порт inbound (допустимо 1..=65535)"
+                ),
+                parsed.invalid_ports.join(", ")
+            ),
+        );
+    }
+    if !parsed.invalid_ranges.is_empty() {
+        report.push(
+            Severity::Error,
+            "config",
+            "config.invalid_port_range",
+            format!(
+                "{tag}: {} ({})",
+                lang.pick(
+                    "invalid or reversed inbound port range (expected start..=end within 1..=65535)",
+                    "некорректный или перевёрнутый диапазон портов inbound (ожидается start..=end в пределах 1..=65535)"
+                ),
+                parsed.invalid_ranges.join(", ")
+            ),
+        );
+    }
+    if parsed.overflowed {
         report.push(
             Severity::Error,
             "config",
             "config.port_range_too_large",
             format!(
-                "{tag}: {} ({total} > {MAX_INBOUND_PORTS_LIMIT})",
+                "{tag}: {} ({} > {MAX_INBOUND_PORTS_LIMIT})",
                 lang.pick(
                     "inbound port count exceeds maximum limit",
                     "количество портов inbound превышает лимит"
-                )
+                ),
+                parsed.total
             ),
         );
     }
-    if ranges.is_empty() {
+    if parsed.ranges.is_empty() {
         return (Vec::new(), None);
     }
-    (vec![(listen, ranges)], None)
+    (vec![(listen, parsed.ranges)], None)
 }
 
-fn extract_port_ranges(v: &Value) -> (Vec<(u16, u16)>, usize, bool) {
-    fn collect(v: &Value, ranges: &mut Vec<(u16, u16)>, total: &mut usize) {
+struct PortRangeParse {
+    ranges: Vec<(u16, u16)>,
+    total: usize,
+    overflowed: bool,
+    invalid_ports: Vec<String>,
+    invalid_ranges: Vec<String>,
+}
+
+fn parse_port_ranges(v: &Value) -> PortRangeParse {
+    fn collect(v: &Value, out: &mut PortRangeParse) {
         match v {
             Value::Number(n) => {
                 if let Some(p) = n.as_u64().and_then(|p| u16::try_from(p).ok()) {
                     if p != 0 {
-                        ranges.push((p, p));
-                        *total = total.saturating_add(1);
+                        out.ranges.push((p, p));
+                        out.total = out.total.saturating_add(1);
+                    } else {
+                        out.invalid_ports.push("0".to_owned());
                     }
+                } else {
+                    out.invalid_ports.push(n.to_string());
                 }
             }
             Value::String(s) => {
-                for part in s.split(',') {
-                    let part = part.trim();
+                let mut any_part = false;
+                for raw_part in s.split(',') {
+                    any_part = true;
+                    let part = raw_part.trim();
                     if part.is_empty() {
+                        out.invalid_ports.push(format!("{s:?}"));
                         continue;
                     }
                     if let Some((a, b)) = part.split_once('-') {
-                        if let (Ok(start), Ok(end)) =
-                            (a.trim().parse::<u16>(), b.trim().parse::<u16>())
-                        {
-                            if start != 0 && start <= end {
-                                ranges.push((start, end));
-                                *total = total.saturating_add(usize::from(end - start) + 1);
+                        match (a.trim().parse::<u64>(), b.trim().parse::<u64>()) {
+                            (Ok(start), Ok(end))
+                                if start >= 1
+                                    && end >= 1
+                                    && start <= u64::from(u16::MAX)
+                                    && end <= u64::from(u16::MAX)
+                                    && start <= end =>
+                            {
+                                out.ranges.push((start as u16, end as u16));
+                                out.total = out.total.saturating_add((end - start) as usize + 1);
+                            }
+                            _ => {
+                                out.invalid_ranges.push(part.to_owned());
                             }
                         }
-                    } else if let Ok(p) = part.parse::<u16>() {
-                        if p != 0 {
-                            ranges.push((p, p));
-                            *total = total.saturating_add(1);
+                    } else {
+                        match part.parse::<u64>() {
+                            Ok(p) if (1..=u64::from(u16::MAX)).contains(&p) => {
+                                out.ranges.push((p as u16, p as u16));
+                                out.total = out.total.saturating_add(1);
+                            }
+                            _ => {
+                                out.invalid_ports.push(part.to_owned());
+                            }
                         }
                     }
                 }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    collect(item, ranges, total);
+                if !any_part {
+                    out.invalid_ports.push(format!("{s:?}"));
                 }
             }
-            _ => {}
+            Value::Array(items) => {
+                if items.is_empty() {
+                    out.invalid_ports.push("[]".to_owned());
+                } else {
+                    for item in items {
+                        collect(item, out);
+                    }
+                }
+            }
+            other => {
+                out.invalid_ports.push(other.to_string());
+            }
         }
     }
 
-    let mut ranges = Vec::new();
-    let mut total = 0usize;
-    collect(v, &mut ranges, &mut total);
-    let overflowed = total > MAX_INBOUND_PORTS_LIMIT;
-    (ranges, total, overflowed)
+    let mut out = PortRangeParse {
+        ranges: Vec::new(),
+        total: 0,
+        overflowed: false,
+        invalid_ports: Vec::new(),
+        invalid_ranges: Vec::new(),
+    };
+    collect(v, &mut out);
+    out.overflowed = out.total > MAX_INBOUND_PORTS_LIMIT;
+    out
+}
+
+fn extract_port_ranges(v: &Value) -> (Vec<(u16, u16)>, usize, bool) {
+    let parsed = parse_port_ranges(v);
+    (parsed.ranges, parsed.total, parsed.overflowed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1409,11 +1522,40 @@ fn check_vless_inbound(
         .or_else(|| inbound.pointer("/settings/users").and_then(Value::as_array));
 
     let mut any_vision = default_flow == "xtls-rprx-vision";
+    let mut any_vision_flow =
+        matches!(default_flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443");
     let mut any_missing_vision = false;
     let mut client_encryption_reported = false;
+    let mut invalid_uuid_reported = false;
 
     if let Some(clients) = clients {
         for c in clients {
+            let valid_uuid = c
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            if !valid_uuid && !invalid_uuid_reported {
+                invalid_uuid_reported = true;
+                let shown = c.get("id").map_or_else(
+                    || "<missing>".to_owned(),
+                    |v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), |s| format!("{s:?}"))
+                    },
+                );
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.vless_invalid_uuid",
+                    format!(
+                        "{tag}: {} ({shown})",
+                        lang.pick(
+                            "invalid VLESS client UUID",
+                            "некорректный UUID клиента VLESS"
+                        )
+                    ),
+                );
+            }
             if let Some(enc) = c.get("encryption").and_then(Value::as_str) {
                 if !enc.is_empty()
                     && !enc.eq_ignore_ascii_case("none")
@@ -1445,6 +1587,9 @@ fn check_vless_inbound(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .unwrap_or(default_flow);
+            if matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
+                any_vision_flow = true;
+            }
             if !matches!(flow, "" | "xtls-rprx-vision") {
                 if !invalid_flow_reported {
                     invalid_flow_reported = true;
@@ -1466,6 +1611,37 @@ fn check_vless_inbound(
             } else {
                 any_missing_vision = true;
             }
+        }
+    }
+
+    if any_vision_flow {
+        if !matches!(network, "raw" | "tcp") {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.vless_vision_incompatible_transport",
+                format!(
+                    "{tag}: {} (network={network})",
+                    lang.pick(
+                        "VLESS Vision flow requires raw/tcp transport",
+                        "VLESS flow Vision требует транспорт raw/tcp"
+                    )
+                ),
+            );
+        }
+        if !matches!(security, "tls" | "reality") {
+            report.push(
+                Severity::Error,
+                "config",
+                "config.vless_vision_requires_tls_or_reality",
+                format!(
+                    "{tag}: {} (security={security})",
+                    lang.pick(
+                        "VLESS Vision flow requires TLS or REALITY security",
+                        "VLESS flow Vision требует security=\"tls\" или \"reality\""
+                    )
+                ),
+            );
         }
     }
 
@@ -1556,6 +1732,174 @@ fn check_vless_inbound(
                 )
             ),
         );
+    }
+}
+
+fn check_vless_outbound(tag: &str, outbound: &Value, lang: Lang, report: &mut DoctorReport) {
+    let stream = outbound.get("streamSettings");
+    let network = resolve_vless_network(stream);
+    let security = stream
+        .and_then(|s| s.get("security"))
+        .and_then(Value::as_str)
+        .unwrap_or("none")
+        .trim()
+        .to_ascii_lowercase();
+
+    let Some(vnext) = outbound
+        .pointer("/settings/vnext")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+
+    let mut invalid_uuid_reported = false;
+    let mut invalid_encryption_reported = false;
+    let mut invalid_flow_reported = false;
+    let mut encryption_vision_conflict_reported = false;
+    let mut vision_transport_reported = false;
+    let mut vision_security_reported = false;
+
+    for server in vnext {
+        let Some(users) = server.get("users").and_then(Value::as_array) else {
+            continue;
+        };
+        for user in users {
+            let valid_uuid = user
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok());
+            if !valid_uuid && !invalid_uuid_reported {
+                invalid_uuid_reported = true;
+                let shown = user.get("id").map_or_else(
+                    || "<missing>".to_owned(),
+                    |v| {
+                        v.as_str()
+                            .map_or_else(|| v.to_string(), |s| format!("{s:?}"))
+                    },
+                );
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.vless_invalid_uuid",
+                    format!(
+                        "{tag}: {} ({shown})",
+                        lang.pick(
+                            "invalid VLESS user UUID",
+                            "некорректный UUID пользователя VLESS"
+                        )
+                    ),
+                );
+            }
+
+            let mut encryption_active = false;
+            if let Some(enc_val) = user.get("encryption") {
+                match enc_val.as_str() {
+                    Some(raw_enc) => match crate::vless_enc::ClientInstance::parse(raw_enc) {
+                        Ok(Some(_)) => encryption_active = true,
+                        Ok(None) => {}
+                        Err(e) => {
+                            if !invalid_encryption_reported {
+                                invalid_encryption_reported = true;
+                                report.push(
+                                    Severity::Error,
+                                    "config",
+                                    "config.vless_invalid_encryption",
+                                    format!(
+                                        "{tag}: {} ({e})",
+                                        lang.pick(
+                                            "invalid VLESS outbound user.encryption",
+                                            "некорректный параметр VLESS outbound user.encryption"
+                                        )
+                                    ),
+                                );
+                            }
+                        }
+                    },
+                    None => {
+                        if !invalid_encryption_reported {
+                            invalid_encryption_reported = true;
+                            report.push(
+                                Severity::Error,
+                                "config",
+                                "config.vless_invalid_encryption",
+                                format!(
+                                    "{tag}: {} ({enc_val})",
+                                    lang.pick(
+                                        "invalid VLESS outbound user.encryption",
+                                        "некорректный параметр VLESS outbound user.encryption"
+                                    )
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+
+            let flow = user.get("flow").and_then(Value::as_str).unwrap_or("");
+            if !matches!(flow, "" | "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
+                if !invalid_flow_reported {
+                    invalid_flow_reported = true;
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.vless_invalid_flow",
+                        format!(
+                            "{tag}: {} ({flow:?})",
+                            lang.pick(
+                                "unsupported VLESS outbound flow (expected \"\", \"xtls-rprx-vision\", or \"xtls-rprx-vision-udp443\")",
+                                "неподдерживаемый VLESS outbound flow (ожидается \"\", \"xtls-rprx-vision\" или \"xtls-rprx-vision-udp443\")"
+                            )
+                        ),
+                    );
+                }
+            } else if matches!(flow, "xtls-rprx-vision" | "xtls-rprx-vision-udp443") {
+                if encryption_active && !encryption_vision_conflict_reported {
+                    encryption_vision_conflict_reported = true;
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.vless_encryption_vision_conflict",
+                        format!(
+                            "{tag}: {}",
+                            lang.pick(
+                                "VLESS outbound encryption cannot be combined with Vision flow",
+                                "VLESS outbound encryption несовместим с flow Vision"
+                            )
+                        ),
+                    );
+                }
+                if !matches!(network.as_str(), "raw" | "tcp") && !vision_transport_reported {
+                    vision_transport_reported = true;
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.vless_vision_incompatible_transport",
+                        format!(
+                            "{tag}: {} (network={network})",
+                            lang.pick(
+                                "VLESS Vision flow requires raw/tcp transport",
+                                "VLESS flow Vision требует транспорт raw/tcp"
+                            )
+                        ),
+                    );
+                }
+                if !matches!(security.as_str(), "tls" | "reality") && !vision_security_reported {
+                    vision_security_reported = true;
+                    report.push(
+                        Severity::Error,
+                        "config",
+                        "config.vless_vision_requires_tls_or_reality",
+                        format!(
+                            "{tag}: {} (security={security})",
+                            lang.pick(
+                                "VLESS Vision flow requires TLS or REALITY security",
+                                "VLESS flow Vision требует security=\"tls\" или \"reality\""
+                            )
+                        ),
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -1677,7 +2021,7 @@ fn check_proxy_protocol_and_fallbacks(
                 );
             } else if is_public && !has_trusted_sources {
                 report.push(
-                    Severity::Warning,
+                    Severity::Error,
                     "config",
                     "config.proxy_protocol_missing_trusted_sources",
                     format!(
@@ -2230,40 +2574,64 @@ fn reality_target_display(target: &RealityTarget) -> String {
     }
 }
 
+fn addr_matches_endpoints(ip: IpAddr, port: u16, endpoints: &[(String, Vec<(u16, u16)>)]) -> bool {
+    for (listen, ranges) in endpoints {
+        let port_matches = ranges.iter().any(|&(s, e)| port >= s && port <= e);
+        if !port_matches {
+            continue;
+        }
+        let Ok(listen_ip) =
+            crate::config::listen_ip(Some(listen.as_str()), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+        else {
+            continue;
+        };
+        if ip == listen_ip
+            || (listen_ip.is_unspecified() && (ip.is_loopback() || ip.is_unspecified()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn listen_matches_localhost(listen: &str) -> bool {
+    let trimmed = listen.trim().trim_matches(['[', ']']).trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "*" || trimmed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    trimmed
+        .parse::<IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified())
+}
+
 fn reality_target_self_loops(
     target: &RealityTarget,
     endpoints: &[(String, Vec<(u16, u16)>)],
     unix_socket: Option<&str>,
 ) -> bool {
     match target {
-        RealityTarget::Address(addr) => {
-            for (listen, ranges) in endpoints {
-                let port_matches = ranges
-                    .iter()
-                    .any(|&(s, e)| addr.port() >= s && addr.port() <= e);
-                if !port_matches {
-                    continue;
-                }
-                let Ok(listen_ip) = crate::config::listen_ip(
-                    Some(listen.as_str()),
-                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-                ) else {
-                    continue;
-                };
-                if addr.ip() == listen_ip
-                    || (listen_ip.is_unspecified()
-                        && (addr.ip().is_loopback() || addr.ip().is_unspecified()))
-                {
-                    return true;
-                }
-            }
-            false
-        }
+        RealityTarget::Address(addr) => addr_matches_endpoints(addr.ip(), addr.port(), endpoints),
         RealityTarget::Unix(path) => unix_socket.is_some_and(|u| Path::new(u) == path.as_path()),
         RealityTarget::AbstractUnix(name) => {
             unix_socket.is_some_and(|u| u.strip_prefix('@') == Some(name.as_str()))
         }
-        RealityTarget::Domain(_) => false,
+        RealityTarget::Domain(domain_target) => match &domain_target.host {
+            crate::routing::Host::Ip(ip) => {
+                addr_matches_endpoints(*ip, domain_target.port, endpoints)
+            }
+            crate::routing::Host::Name(name) => {
+                let norm = name.trim().trim_end_matches('.');
+                if !norm.eq_ignore_ascii_case("localhost") {
+                    return false;
+                }
+                endpoints.iter().any(|(listen, ranges)| {
+                    ranges
+                        .iter()
+                        .any(|&(s, e)| domain_target.port >= s && domain_target.port <= e)
+                        && listen_matches_localhost(listen)
+                })
+            }
+        },
     }
 }
 
@@ -2314,10 +2682,19 @@ fn check_reality_settings(
     let sni_hint = server_names.and_then(|arr| {
         arr.iter()
             .filter_map(Value::as_str)
+            .map(str::trim)
             .find(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     });
-    if server_names.is_none_or(Vec::is_empty) {
+    let has_whitespace_or_non_string = server_names.is_some_and(|arr| {
+        arr.iter().any(|v| {
+            v.as_str()
+                .is_none_or(|s| !s.is_empty() && s.trim().is_empty())
+        })
+    });
+    let has_empty_sni =
+        server_names.is_some_and(|arr| arr.iter().any(|v| v.as_str().is_some_and(str::is_empty)));
+    if server_names.is_none_or(Vec::is_empty) || has_whitespace_or_non_string {
         report.push(
             Severity::Error,
             "config",
@@ -2325,8 +2702,21 @@ fn check_reality_settings(
             format!(
                 "{tag}: {}",
                 lang.pick(
-                    "REALITY serverNames is missing or empty",
-                    "REALITY serverNames отсутствует или пуст"
+                    "REALITY serverNames is missing, empty, or contains whitespace-only entries",
+                    "REALITY serverNames отсутствует, пуст или содержит пробельные элементы"
+                )
+            ),
+        );
+    } else if has_empty_sni {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.reality_empty_server_names",
+            format!(
+                "{tag}: {}",
+                lang.pick(
+                    "REALITY serverNames contains an empty string (\"\"), which permits SNI-less REALITY connections; remove it unless intentionally targeting an IP/SNI-less decoy",
+                    "REALITY serverNames содержит пустую строку (\"\"), что разрешает REALITY-подключения без SNI; удалите её, если не используется IP/без-SNI приманка"
                 )
             ),
         );
@@ -2786,7 +3176,7 @@ fn check_clash_api(
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .unwrap_or("");
-            if !api_listen.is_empty() {
+            if !api_listen.is_empty() && !api_listen.starts_with('@') {
                 let allow_remote = api
                     .get("allowRemote")
                     .and_then(Value::as_bool)
@@ -2967,6 +3357,7 @@ fn check_proxy_groups_and_providers(
     let mut provider_names: HashSet<String> = HashSet::new();
     let providers = root
         .get("proxyProviders")
+        .or_else(|| root.get("proxy_providers"))
         .or_else(|| root.get("proxy-providers"))
         .and_then(Value::as_array);
     if let Some(providers) = providers {
@@ -3066,6 +3457,7 @@ fn check_proxy_groups_and_providers(
     let mut group_names: HashSet<String> = HashSet::new();
     let groups = root
         .get("proxyGroups")
+        .or_else(|| root.get("proxy_groups"))
         .or_else(|| root.get("proxy-groups"))
         .and_then(Value::as_array);
     let Some(groups) = groups else {
@@ -4121,6 +4513,17 @@ async fn connect_abstract_unix(name: &str) -> Result<tokio::net::UnixStream> {
     Ok(tokio::net::UnixStream::from_std(std_stream)?)
 }
 
+fn select_reality_probe_sni<'a>(host: &'a str, sni_hint: Option<&'a str>) -> Option<&'a str> {
+    if let Some(hint) = sni_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(hint);
+    }
+    if host.parse::<IpAddr>().is_ok() {
+        None
+    } else {
+        Some(host)
+    }
+}
+
 async fn probe_reality_target(
     spec: &RealityProbeTarget,
     io_timeout: Duration,
@@ -4252,66 +4655,80 @@ async fn probe_reality_target(
                 crate::routing::Host::Ip(ip) => ip.to_string(),
             };
             let addr_str = format_host_port(&host, target.port);
-            let resolved = match timeout(io_timeout, tokio::net::lookup_host(&addr_str)).await {
-                Ok(Ok(mut addrs)) => match addrs.next() {
-                    Some(a) => a,
-                    None => {
+            let resolved_addrs: Vec<SocketAddr> =
+                match timeout(io_timeout, tokio::net::lookup_host(&addr_str)).await {
+                    Ok(Ok(addrs)) => {
+                        let list: Vec<SocketAddr> = addrs.collect();
+                        if list.is_empty() {
+                            report.push(
+                                Severity::Error,
+                                "config",
+                                "config.reality_dest_dns",
+                                format!(
+                                    "{tag}: {} ({dest})",
+                                    lang.pick(
+                                        "REALITY target DNS returned no addresses",
+                                        "DNS для REALITY target не вернул адресов"
+                                    )
+                                ),
+                            );
+                            return;
+                        }
+                        list
+                    }
+                    Ok(Err(e)) => {
                         report.push(
                             Severity::Error,
                             "config",
                             "config.reality_dest_dns",
                             format!(
-                                "{tag}: {} ({dest})",
+                                "{tag}: {} ({dest}: {e})",
                                 lang.pick(
-                                    "REALITY target DNS returned no addresses",
-                                    "DNS для REALITY target не вернул адресов"
+                                    "REALITY target DNS resolution failed",
+                                    "ошибка DNS-разрешения REALITY target"
                                 )
                             ),
                         );
                         return;
                     }
-                },
-                Ok(Err(e)) => {
-                    report.push(
-                        Severity::Error,
-                        "config",
-                        "config.reality_dest_dns",
-                        format!(
-                            "{tag}: {} ({dest}: {e})",
-                            lang.pick(
-                                "REALITY target DNS resolution failed",
-                                "ошибка DNS-разрешения REALITY target"
-                            )
-                        ),
-                    );
-                    return;
+                    Err(_) => {
+                        report.push(
+                            Severity::Error,
+                            "config",
+                            "config.reality_dest_timeout",
+                            format!(
+                                "{tag}: {} ({dest})",
+                                lang.pick(
+                                    "REALITY target DNS timed out",
+                                    "таймаут DNS для REALITY target"
+                                )
+                            ),
+                        );
+                        return;
+                    }
+                };
+            let sni = select_reality_probe_sni(&host, spec.sni_hint.as_deref());
+            let mut connected: Option<(TcpStream, SocketAddr)> = None;
+            let mut last_err: Option<anyhow::Error> = None;
+            for addr in resolved_addrs {
+                match timeout(io_timeout, TcpStream::connect(addr)).await {
+                    Ok(Ok(tcp)) => {
+                        connected = Some((tcp, addr));
+                        break;
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(anyhow!("TCP connect to {addr} failed: {e}"));
+                    }
+                    Err(_) => {
+                        last_err = Some(anyhow!("TCP connect to {addr} timed out"));
+                    }
                 }
-                Err(_) => {
-                    report.push(
-                        Severity::Error,
-                        "config",
-                        "config.reality_dest_timeout",
-                        format!(
-                            "{tag}: {} ({dest})",
-                            lang.pick(
-                                "REALITY target DNS timed out",
-                                "таймаут DNS для REALITY target"
-                            )
-                        ),
-                    );
-                    return;
-                }
-            };
-            let sni = if host.parse::<IpAddr>().is_ok() {
-                spec.sni_hint.as_deref()
-            } else {
-                Some(host.as_str())
-            };
-            let verify_cert = !resolved.ip().is_loopback() && sni.is_some();
-            match timeout(io_timeout, TcpStream::connect(resolved)).await {
-                Ok(Ok(tcp)) => {
+            }
+            match connected {
+                Some((tcp, resolved)) => {
                     let _ = tcp.set_nodelay(true);
                     let local_addr = tcp.local_addr().ok();
+                    let verify_cert = !resolved.ip().is_loopback() && sni.is_some();
                     probe_tls_over_stream(
                         tcp,
                         sni,
@@ -4325,8 +4742,7 @@ async fn probe_reality_target(
                     )
                     .await
                 }
-                Ok(Err(e)) => Err(anyhow!("TCP connect to {resolved} failed: {e}")),
-                Err(_) => Err(anyhow!("TCP connect to {resolved} timed out")),
+                None => Err(last_err.unwrap_or_else(|| anyhow!("TCP connect failed"))),
             }
         }
     };
@@ -5667,6 +6083,7 @@ fn check_listening_exposure(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TcpListenerEntry {
+    proto_family: &'static str,
     listen: String,
     port: u16,
     is_xrust: bool,
@@ -5676,13 +6093,17 @@ async fn check_web_servers(
     meta: &ConfigMeta,
     io_timeout: Duration,
     in_container: bool,
+    offline: bool,
     lang: Lang,
     report: &mut DoctorReport,
 ) {
-    let (detected, listeners) = tokio::join!(
-        detect_web_server_processes(io_timeout),
-        detect_listening_web_ports(io_timeout),
-    );
+    let (detected, listeners) = tokio::join!(detect_web_server_processes(io_timeout), async {
+        if offline {
+            Vec::new()
+        } else {
+            detect_listening_ports(&meta.inbound_ports, io_timeout).await
+        }
+    },);
     if detected.is_empty() {
         if in_container {
             report.push(
@@ -5721,7 +6142,9 @@ async fn check_web_servers(
         );
     }
 
-    evaluate_web_server_occupancy(&meta.inbound_ports, &listeners, lang, report);
+    if !offline {
+        evaluate_web_server_occupancy(&meta.inbound_ports, &listeners, lang, report);
+    }
 }
 
 fn evaluate_web_server_occupancy(
@@ -5730,27 +6153,33 @@ fn evaluate_web_server_occupancy(
     lang: Lang,
     report: &mut DoctorReport,
 ) {
+    let mut reported: HashSet<(&'static str, String, u16)> = HashSet::new();
     for inb in inbounds {
-        if inb.proto_family != "tcp" || (inb.port != 80 && inb.port != 443) {
-            continue;
-        }
-        let occupied = listeners
-            .iter()
-            .any(|l| !l.is_xrust && l.port == inb.port && listens_overlap(&inb.listen, &l.listen));
+        let occupied = listeners.iter().any(|l| {
+            !l.is_xrust
+                && l.proto_family == inb.proto_family
+                && l.port == inb.port
+                && listens_overlap(&inb.listen, &l.listen)
+        });
         if occupied {
+            let key = (inb.proto_family, normalize_listen(&inb.listen), inb.port);
+            if !reported.insert(key) {
+                continue;
+            }
             report.push(
                 Severity::Warning,
                 "webserver",
                 "webserver.port_occupied",
                 format!(
-                    "{}: {}:{} ({})",
+                    "{}: {}:{} ({}/{})",
                     lang.pick(
                         "port already bound by another process",
                         "порт уже занят другим процессом"
                     ),
                     inb.listen,
                     inb.port,
-                    inb.protocol
+                    inb.protocol,
+                    inb.proto_family
                 ),
             );
         }
@@ -5782,7 +6211,38 @@ async fn detect_web_server_processes(io_timeout: Duration) -> Vec<String> {
     list
 }
 
+async fn detect_other_xrust_running(io_timeout: Duration) -> bool {
+    let my_pid = std::process::id();
+    let Some(out) = run_cmd_capture("ps", &["-eo", "pid=,comm="], io_timeout).await else {
+        return false;
+    };
+    out.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let Some(pid_str) = parts.next() else {
+            return false;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            return false;
+        };
+        if pid == my_pid {
+            return false;
+        }
+        let Some(comm) = parts.next() else {
+            return false;
+        };
+        let name = comm.rsplit('/').next().unwrap_or(comm);
+        name.eq_ignore_ascii_case("xrust")
+    })
+}
+
 fn parse_ss_listening_lines(out: &str) -> Vec<TcpListenerEntry> {
+    parse_ss_listening_lines_with_proto(out, "tcp")
+}
+
+fn parse_ss_listening_lines_with_proto(
+    out: &str,
+    proto_family: &'static str,
+) -> Vec<TcpListenerEntry> {
     let mut entries = Vec::new();
     for line in out.lines() {
         let cols: Vec<&str> = line.split_whitespace().collect();
@@ -5795,7 +6255,7 @@ fn parse_ss_listening_lines(out: &str) -> Vec<TcpListenerEntry> {
         let Ok(port) = port_str.parse::<u16>() else {
             continue;
         };
-        if port != 80 && port != 443 {
+        if port == 0 {
             continue;
         }
         let host_no_iface = raw_host
@@ -5812,6 +6272,7 @@ fn parse_ss_listening_lines(out: &str) -> Vec<TcpListenerEntry> {
         let lower_proc = proc_col.to_ascii_lowercase();
         let is_xrust = lower_proc.contains("\"xrust\"");
         entries.push(TcpListenerEntry {
+            proto_family,
             listen,
             port,
             is_xrust,
@@ -5820,13 +6281,223 @@ fn parse_ss_listening_lines(out: &str) -> Vec<TcpListenerEntry> {
     entries
 }
 
-async fn detect_listening_web_ports(io_timeout: Duration) -> Vec<TcpListenerEntry> {
-    let out = match run_cmd_capture("ss", &["-tlnpH"], io_timeout).await {
-        Some(s) if !s.trim().is_empty() => Some(s),
-        _ => run_cmd_capture("ss", &["-tlnH"], io_timeout).await,
+fn parse_lsof_listening_lines(out: &str, proto_family: &'static str) -> Vec<TcpListenerEntry> {
+    let expected_node = if proto_family == "udp" { "UDP" } else { "TCP" };
+    let mut entries = Vec::new();
+    for line in out.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(&cmd) = cols.first() else {
+            continue;
+        };
+        let Some(node_idx) = cols
+            .iter()
+            .position(|c| c.eq_ignore_ascii_case(expected_node))
+        else {
+            continue;
+        };
+        let Some(&endpoint) = cols.get(node_idx + 1) else {
+            continue;
+        };
+        if endpoint.contains("->") {
+            continue;
+        }
+        let Some((raw_host, port_str)) = endpoint.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(port) = port_str.parse::<u16>() else {
+            continue;
+        };
+        if port == 0 {
+            continue;
+        }
+        let host_no_iface = raw_host
+            .trim_matches(['[', ']'])
+            .split('%')
+            .next()
+            .unwrap_or(raw_host);
+        let listen = normalize_listen(host_no_iface);
+        let is_xrust = cmd.eq_ignore_ascii_case("xrust");
+        entries.push(TcpListenerEntry {
+            proto_family,
+            listen,
+            port,
+            is_xrust,
+        });
+    }
+    entries
+}
+
+async fn probe_port_occupied(inb: &InboundPortInfo, probe_timeout: Duration) -> bool {
+    let Ok(ip) =
+        crate::config::listen_ip(Some(inb.listen.as_str()), IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    else {
+        return false;
     };
-    out.map(|s| parse_ss_listening_lines(&s))
-        .unwrap_or_default()
+    let addr = SocketAddr::new(ip, inb.port);
+    match inb.proto_family {
+        "tcp" => match std::net::TcpListener::bind(addr) {
+            Ok(listener) => {
+                drop(listener);
+                // On Unix, std::net::TcpListener::bind sets SO_REUSEADDR, so binding
+                // 0.0.0.0/:: can succeed even when 127.0.0.1/[::1] already listens.
+                if ip.is_unspecified() {
+                    let loopbacks: &[IpAddr] = if ip.is_ipv6() {
+                        &[
+                            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                            IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        ]
+                    } else {
+                        &[IpAddr::V4(Ipv4Addr::LOCALHOST)]
+                    };
+                    for &lb in loopbacks {
+                        if matches!(
+                            timeout(
+                                probe_timeout,
+                                TcpStream::connect(SocketAddr::new(lb, inb.port))
+                            )
+                            .await,
+                            Ok(Ok(_))
+                        ) {
+                            return true;
+                        }
+                    }
+                }
+                false
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => true,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                if ip.is_loopback() || ip.is_unspecified() {
+                    let target = if ip.is_unspecified() {
+                        IpAddr::V4(Ipv4Addr::LOCALHOST)
+                    } else {
+                        ip
+                    };
+                    matches!(
+                        timeout(
+                            probe_timeout,
+                            TcpStream::connect(SocketAddr::new(target, inb.port))
+                        )
+                        .await,
+                        Ok(Ok(_))
+                    )
+                } else {
+                    false
+                }
+            }
+            Err(_) => false,
+        },
+        "udp" => matches!(
+            std::net::UdpSocket::bind(addr),
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse
+        ),
+        _ => false,
+    }
+}
+
+async fn detect_listening_ports(
+    inbounds: &[InboundPortInfo],
+    io_timeout: Duration,
+) -> Vec<TcpListenerEntry> {
+    if inbounds.is_empty() {
+        return Vec::new();
+    }
+    let need_tcp = inbounds.iter().any(|i| i.proto_family == "tcp");
+    let need_udp = inbounds.iter().any(|i| i.proto_family == "udp");
+
+    let (ss_tcp, ss_udp) = tokio::join!(
+        async {
+            if !need_tcp {
+                return None;
+            }
+            match run_cmd_capture("ss", &["-tlnpH"], io_timeout).await {
+                Some(s) if !s.trim().is_empty() => Some(s),
+                _ => run_cmd_capture("ss", &["-tlnH"], io_timeout).await,
+            }
+        },
+        async {
+            if !need_udp {
+                return None;
+            }
+            match run_cmd_capture("ss", &["-ulnpH"], io_timeout).await {
+                Some(s) if !s.trim().is_empty() => Some(s),
+                _ => run_cmd_capture("ss", &["-ulnH"], io_timeout).await,
+            }
+        }
+    );
+
+    let ss_available = ss_tcp.is_some() || ss_udp.is_some();
+    let mut entries = Vec::new();
+    if let Some(s) = ss_tcp {
+        entries.extend(parse_ss_listening_lines_with_proto(&s, "tcp"));
+    }
+    if let Some(s) = ss_udp {
+        entries.extend(parse_ss_listening_lines_with_proto(&s, "udp"));
+    }
+
+    if !ss_available {
+        let (lsof_tcp, lsof_udp) = tokio::join!(
+            async {
+                if !need_tcp {
+                    return None;
+                }
+                run_cmd_capture("lsof", &["-nP", "-iTCP", "-sTCP:LISTEN"], io_timeout).await
+            },
+            async {
+                if !need_udp {
+                    return None;
+                }
+                run_cmd_capture("lsof", &["-nP", "-iUDP"], io_timeout).await
+            }
+        );
+        if let Some(s) = lsof_tcp {
+            entries.extend(parse_lsof_listening_lines(&s, "tcp"));
+        }
+        if let Some(s) = lsof_udp {
+            entries.extend(parse_lsof_listening_lines(&s, "udp"));
+        }
+
+        // Fallback active bind/connect probe for configured inbound ports not yet matched
+        // by lsof (e.g. minimal containers without ss/lsof, or sockets owned by another UID).
+        // Skip fallback when another xrust daemon is running so we never falsely flag xrust itself.
+        let mut unmatched: Vec<&InboundPortInfo> = Vec::new();
+        let mut seen: HashSet<(&'static str, String, u16)> = HashSet::new();
+        for inb in inbounds {
+            let norm = normalize_listen(&inb.listen);
+            if !seen.insert((inb.proto_family, norm, inb.port)) {
+                continue;
+            }
+            let already_seen = entries.iter().any(|l| {
+                l.proto_family == inb.proto_family
+                    && l.port == inb.port
+                    && listens_overlap(&inb.listen, &l.listen)
+            });
+            if !already_seen {
+                unmatched.push(inb);
+                if unmatched.len() >= 64 {
+                    break;
+                }
+            }
+        }
+        if !unmatched.is_empty() && !detect_other_xrust_running(io_timeout).await {
+            let probe_timeout = io_timeout.min(Duration::from_millis(200));
+            let futs = unmatched.into_iter().map(|inb| async move {
+                let occupied = probe_port_occupied(inb, probe_timeout).await;
+                (inb, occupied)
+            });
+            for (inb, occupied) in join_all(futs).await {
+                if occupied {
+                    entries.push(TcpListenerEntry {
+                        proto_family: inb.proto_family,
+                        listen: normalize_listen(&inb.listen),
+                        port: inb.port,
+                        is_xrust: false,
+                    });
+                }
+            }
+        }
+    }
+
+    entries
 }
 
 async fn run_cmd_capture(program: &str, args: &[&str], io_timeout: Duration) -> Option<String> {
@@ -7824,5 +8495,657 @@ LISTEN 0 4096 127.0.0.1:80 0.0.0.0:* users:((\"nginx\",pid=200,fd=7))
         .await;
         let _ = std::fs::remove_file(&tmp);
         assert!(res.is_err(), "expected run_doctor to fail when errors > 0");
+    }
+
+    #[tokio::test]
+    async fn doctor_b06a_reality_probe_uses_server_names_first_over_domain_host() {
+        // Unit check on SNI selection helper
+        assert_eq!(
+            select_reality_probe_sni("localhost", Some("decoy.example.com")),
+            Some("decoy.example.com")
+        );
+        assert_eq!(
+            select_reality_probe_sni("localhost", Some("  decoy.example.com  ")),
+            Some("decoy.example.com")
+        );
+        assert_eq!(
+            select_reality_probe_sni("example.com", Some("   ")),
+            Some("example.com")
+        );
+        assert_eq!(
+            select_reality_probe_sni("example.com", None),
+            Some("example.com")
+        );
+        assert_eq!(select_reality_probe_sni("127.0.0.1", None), None);
+
+        // Live probe against RealityTarget::Domain("localhost:<port>") must send serverNames[0]
+        use rcgen::{CertificateParams, KeyPair as RcgenKeyPair, PKCS_ECDSA_P256_SHA256};
+        use rustls::ServerConfig;
+        use rustls::crypto::Identity;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let kp = RcgenKeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).unwrap();
+        let params = CertificateParams::new(vec!["decoy.example.com".to_owned()]).unwrap();
+        let cert = params.self_signed(&kp).unwrap();
+        let cert_der = CertificateDer::from(cert.der().to_vec());
+        let key_der = PrivateKeyDer::try_from(kp.serialize_der()).unwrap();
+
+        let provider = Arc::new(crate::config::tls_provider("1.3", "1.3").unwrap());
+        let mut server_cfg = ServerConfig::builder(provider)
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![cert_der]).unwrap()),
+                key_der,
+            )
+            .unwrap();
+        server_cfg.alpn_protocols = vec![b"h2".as_slice().into()];
+        server_cfg.send_tls13_tickets = rustls::server::Tls13Tickets { default: 0, max: 0 };
+        let server_cfg = Arc::new(server_cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_task = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let tls = TlsStream::accept(sock, server_cfg, Vec::new())
+                .await
+                .unwrap();
+            assert_eq!(tls.server_name(), "decoy.example.com");
+        });
+
+        let target = RealityTarget::parse(&format!("localhost:{port}")).unwrap();
+        assert!(matches!(target, RealityTarget::Domain(_)));
+        let spec = RealityProbeTarget {
+            tag: "b06a".to_owned(),
+            target,
+            display: format!("localhost:{port}"),
+            sni_hint: Some("decoy.example.com".to_owned()),
+            xver: 0,
+        };
+        let mut report = DoctorReport::new();
+        probe_reality_target(&spec, Duration::from_secs(3), Lang::En, &mut report).await;
+        server_task.await.unwrap();
+        assert_eq!(report.errors, 0, "b06a probe failed: {:?}", report.findings);
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.reality_dest_ok"),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn doctor_b06b_and_b12b_reality_localhost_self_loop_and_blank_server_names() {
+        let valid_key = URL_SAFE_NO_PAD.encode([7u8; 32]);
+
+        // B06b: localhost:<port> and localhost.:<port> self-loop against loopback/wildcard listeners
+        for (listen, target) in [
+            ("127.0.0.1", "localhost:1443"),
+            ("::1", "localhost:1443"),
+            ("0.0.0.0", "localhost:1443"),
+            ("::", "localhost:1443"),
+            ("", "localhost:1443"),
+            ("localhost", "localhost.:1443"),
+        ] {
+            let cfg = json!({
+                "inbounds": [{
+                    "tag": "r-loop",
+                    "listen": listen,
+                    "port": 1443,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                    },
+                    "streamSettings": {
+                        "network": "raw",
+                        "security": "reality",
+                        "realitySettings": {
+                            "target": target,
+                            "privateKey": valid_key,
+                            "serverNames": ["decoy.example.com"],
+                            "shortIds": ["0102"]
+                        }
+                    }
+                }]
+            });
+            let mut meta = ConfigMeta::default();
+            let mut report = DoctorReport::new();
+            analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "config.reality_self_loop"),
+                "expected self-loop for listen={listen:?} target={target:?}, got: {:?}",
+                report.findings
+            );
+        }
+
+        // Non-loopback specific IP must NOT false-positive against localhost:<port>
+        let cfg_non_loop = json!({
+            "inbounds": [{
+                "tag": "r-public-ip",
+                "listen": "192.0.2.10",
+                "port": 1443,
+                "protocol": "vless",
+                "sniffing": { "enabled": true },
+                "settings": {
+                    "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "reality",
+                    "realitySettings": {
+                        "target": "localhost:1443",
+                        "privateKey": valid_key,
+                        "serverNames": ["decoy.example.com"],
+                        "shortIds": ["0102"]
+                    }
+                }
+            }]
+        });
+        let mut meta_nl = ConfigMeta::default();
+        let mut report_nl = DoctorReport::new();
+        analyze_config_value(&cfg_non_loop, Lang::En, &mut meta_nl, &mut report_nl);
+        assert!(
+            !report_nl
+                .findings
+                .iter()
+                .any(|f| f.code == "config.reality_self_loop"),
+            "unexpected self-loop for non-loopback IP: {:?}",
+            report_nl.findings
+        );
+
+        // B12b: whitespace-only serverNames elements emit Error; exact "" (Xray empty-SNI) emits Warning
+        for (bad_names, expected_sev) in [
+            (json!([""]), Severity::Warning),
+            (json!(["example.com", ""]), Severity::Warning),
+            (json!(["   "]), Severity::Error),
+        ] {
+            let cfg_b12 = json!({
+                "inbounds": [{
+                    "tag": "r-blank-sni",
+                    "listen": "127.0.0.1",
+                    "port": 1443,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                    },
+                    "streamSettings": {
+                        "network": "raw",
+                        "security": "reality",
+                        "realitySettings": {
+                            "target": "127.0.0.1:8443",
+                            "privateKey": valid_key,
+                            "serverNames": bad_names,
+                            "shortIds": ["0102"]
+                        }
+                    }
+                }]
+            });
+            let mut meta = ConfigMeta::default();
+            let mut report = DoctorReport::new();
+            analyze_config_value(&cfg_b12, Lang::En, &mut meta, &mut report);
+            assert!(
+                report
+                    .findings
+                    .iter()
+                    .any(|f| f.code == "config.reality_empty_server_names"
+                        && f.severity == expected_sev),
+                "expected reality_empty_server_names ({expected_sev:?}) for {bad_names}, got: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn doctor_b17_occupied_non_80_443_inbound_ports() {
+        // 1. Deterministic ss/lsof parsing and evaluation for non-80/443 TCP & UDP ports
+        let ss_tcp = "\
+LISTEN 0 4096 127.0.0.1:50519 0.0.0.0:* users:((\"python3\",pid=301,fd=4))
+LISTEN 0 4096 0.0.0.0:8443 0.0.0.0:* users:((\"xrust\",pid=302,fd=5))
+";
+        let ss_udp = "UNCONN 0 0 127.0.0.1:53421 0.0.0.0:* users:((\"caddy\",pid=303,fd=6))\n";
+        let mut listeners = parse_ss_listening_lines_with_proto(ss_tcp, "tcp");
+        listeners.extend(parse_ss_listening_lines_with_proto(ss_udp, "udp"));
+        assert_eq!(listeners.len(), 3);
+
+        let lsof_tcp = "\
+COMMAND   PID   USER   FD   TYPE             DEVICE SIZE/OFF NODE NAME
+python3 12345 meroon    5u  IPv4 0x1234567890abcdef      0t0  TCP 127.0.0.1:50519 (LISTEN)
+xrust   12346 meroon    6u  IPv4 0x1234567890abcde0      0t0  TCP *:8443 (LISTEN)
+";
+        let lsof_entries = parse_lsof_listening_lines(lsof_tcp, "tcp");
+        assert_eq!(lsof_entries.len(), 2);
+        assert!(!lsof_entries[0].is_xrust);
+        assert_eq!(lsof_entries[0].port, 50519);
+        assert!(lsof_entries[1].is_xrust);
+        assert_eq!(lsof_entries[1].port, 8443);
+
+        let inbounds = vec![
+            InboundPortInfo {
+                listen: "127.0.0.1".into(),
+                port: 50519,
+                proto_family: "tcp",
+                protocol: "vless".into(),
+            },
+            InboundPortInfo {
+                listen: "0.0.0.0".into(),
+                port: 8443,
+                proto_family: "tcp",
+                protocol: "vless".into(),
+            },
+            InboundPortInfo {
+                listen: "127.0.0.1".into(),
+                port: 53421,
+                proto_family: "udp",
+                protocol: "hysteria2".into(),
+            },
+        ];
+        let mut report = DoctorReport::new();
+        evaluate_web_server_occupancy(&inbounds, &listeners, Lang::En, &mut report);
+        let occupied: Vec<&str> = report
+            .findings
+            .iter()
+            .filter(|f| f.code == "webserver.port_occupied")
+            .map(|f| f.message.as_str())
+            .collect();
+        assert_eq!(occupied.len(), 2, "{occupied:?}");
+        assert!(occupied.iter().any(|m| m.contains("127.0.0.1:50519")));
+        assert!(occupied.iter().any(|m| m.contains("127.0.0.1:53421")));
+        assert!(!occupied.iter().any(|m| m.contains("8443")));
+
+        // 2. Live ephemeral port bound on loopback is detected in live mode
+        let live_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = live_listener.local_addr().unwrap().port();
+        let live_inbounds = vec![InboundPortInfo {
+            listen: "127.0.0.1".into(),
+            port,
+            proto_family: "tcp",
+            protocol: "vless".into(),
+        }];
+        let detected = detect_listening_ports(&live_inbounds, Duration::from_secs(2)).await;
+        let mut live_report = DoctorReport::new();
+        evaluate_web_server_occupancy(&live_inbounds, &detected, Lang::En, &mut live_report);
+        drop(live_listener);
+        assert!(
+            live_report
+                .findings
+                .iter()
+                .any(|f| f.code == "webserver.port_occupied"
+                    && f.message.contains(&port.to_string())),
+            "expected live occupied ephemeral port {port}, got: {:?}",
+            live_report.findings
+        );
+    }
+
+    #[test]
+    fn doctor_b18_b19a_invalid_port_zero_and_reversed_port_range() {
+        let cfg = json!({
+            "inbounds": [
+                {
+                    "tag": "port-zero",
+                    "listen": "127.0.0.1",
+                    "port": 0,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true }
+                },
+                {
+                    "tag": "port-reversed",
+                    "listen": "127.0.0.1",
+                    "port": "8443-443",
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true }
+                },
+                {
+                    "tag": "port-zero-range",
+                    "listen": "127.0.0.1",
+                    "port": "0-443",
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true }
+                }
+            ]
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.invalid_port"
+                    && f.severity == Severity::Error
+                    && f.message.contains("port-zero")),
+            "{:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.invalid_port_range"
+                    && f.severity == Severity::Error
+                    && f.message.contains("port-reversed")),
+            "{:?}",
+            report.findings
+        );
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.invalid_port_range"
+                    && f.severity == Severity::Error
+                    && f.message.contains("port-zero-range")),
+            "{:?}",
+            report.findings
+        );
+    }
+
+    #[test]
+    fn doctor_b25_b27_b28_b57c_vless_outbound_encryption_vision_and_uuid() {
+        let valid_client_enc = format!(
+            "mlkem768x25519plus.native.0rtt.{}",
+            URL_SAFE_NO_PAD.encode([9u8; 32])
+        );
+        let cfg = json!({
+            "inbounds": [
+                {
+                    "tag": "in-vision-ws",
+                    "listen": "127.0.0.1",
+                    "port": 10001,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                    },
+                    "streamSettings": {
+                        "network": "ws",
+                        "security": "tls",
+                        "tlsSettings": { "acme": { "enabled": true } }
+                    }
+                },
+                {
+                    "tag": "in-vision-grpc",
+                    "listen": "127.0.0.1",
+                    "port": 10002,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                    },
+                    "streamSettings": {
+                        "network": "grpc",
+                        "security": "tls",
+                        "tlsSettings": { "acme": { "enabled": true } }
+                    }
+                },
+                {
+                    "tag": "in-vision-xhttp",
+                    "listen": "127.0.0.1",
+                    "port": 10003,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                    },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "tls",
+                        "tlsSettings": { "acme": { "enabled": true } }
+                    }
+                },
+                {
+                    "tag": "in-vision-none",
+                    "listen": "127.0.0.1",
+                    "port": 10004,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                    },
+                    "streamSettings": {
+                        "network": "raw",
+                        "security": "none"
+                    }
+                },
+                {
+                    "tag": "in-bad-uuid",
+                    "listen": "127.0.0.1",
+                    "port": 10005,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "settings": {
+                        "decryption": "none",
+                        "clients": [{"id": "not-a-uuid"}]
+                    },
+                    "streamSettings": { "network": "raw", "security": "none" }
+                }
+            ],
+            "outbounds": [
+                {
+                    "tag": "out-bad-enc",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "127.0.0.1",
+                            "port": 443,
+                            "users": [{"id": "not-a-uuid", "encryption": "bogus-enc"}]
+                        }]
+                    },
+                    "streamSettings": { "network": "raw", "security": "tls" }
+                },
+                {
+                    "tag": "out-enc-vision",
+                    "protocol": "vless",
+                    "settings": {
+                        "vnext": [{
+                            "address": "127.0.0.1",
+                            "port": 443,
+                            "users": [{
+                                "id": "00000000-0000-0000-0000-000000000001",
+                                "encryption": valid_client_enc,
+                                "flow": "xtls-rprx-vision-udp443"
+                            }]
+                        }]
+                    },
+                    "streamSettings": { "network": "ws", "security": "none" }
+                }
+            ]
+        });
+
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+
+        for tag in [
+            "in-vision-ws",
+            "in-vision-grpc",
+            "in-vision-xhttp",
+            "out-enc-vision",
+        ] {
+            assert!(
+                report.findings.iter().any(|f| {
+                    f.code == "config.vless_vision_incompatible_transport"
+                        && f.severity == Severity::Error
+                        && f.message.starts_with(tag)
+                }),
+                "missing vless_vision_incompatible_transport for {tag}: {:?}",
+                report.findings
+            );
+        }
+        for tag in ["in-vision-none", "out-enc-vision"] {
+            assert!(
+                report.findings.iter().any(|f| {
+                    f.code == "config.vless_vision_requires_tls_or_reality"
+                        && f.severity == Severity::Error
+                        && f.message.starts_with(tag)
+                }),
+                "missing vless_vision_requires_tls_or_reality for {tag}: {:?}",
+                report.findings
+            );
+        }
+        assert!(
+            report.findings.iter().any(|f| {
+                f.code == "config.vless_invalid_encryption"
+                    && f.severity == Severity::Error
+                    && f.message.starts_with("out-bad-enc")
+            }),
+            "{:?}",
+            report.findings
+        );
+        assert!(
+            report.findings.iter().any(|f| {
+                f.code == "config.vless_encryption_vision_conflict"
+                    && f.severity == Severity::Error
+                    && f.message.starts_with("out-enc-vision")
+            }),
+            "{:?}",
+            report.findings
+        );
+        for tag in ["in-bad-uuid", "out-bad-enc"] {
+            assert!(
+                report.findings.iter().any(|f| {
+                    f.code == "config.vless_invalid_uuid"
+                        && f.severity == Severity::Error
+                        && f.message.starts_with(tag)
+                }),
+                "missing vless_invalid_uuid for {tag}: {:?}",
+                report.findings
+            );
+        }
+    }
+
+    #[test]
+    fn doctor_b39_b47b_b55c_b56a_regressions() {
+        // B39 (snake_case proxy_groups) + B55c (abstract Unix socket @xtls-api): ZERO errors
+        let cfg_clean = json!({
+            "api": {
+                "type": "xray",
+                "listen": "@xtls-api"
+            },
+            "outbounds": [
+                { "tag": "direct", "protocol": "freedom" }
+            ],
+            "proxy_groups": [
+                { "name": "AUTO", "type": "select", "proxies": ["direct"] }
+            ],
+            "routing": {
+                "rules": [
+                    { "type": "field", "outboundTag": "AUTO" }
+                ]
+            }
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg_clean, Lang::En, &mut meta, &mut report);
+        assert_eq!(report.errors, 0, "unexpected errors: {:?}", report.findings);
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.routing_unknown_outbound")
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.code == "config.grpc_api_remote_denied")
+        );
+
+        // B56a: XHTTP TLS alpn: ["h3", "h2"] binds TCP (conflicts with TCP inbound, not UDP)
+        let cfg_xhttp_tcp = json!({
+            "inbounds": [
+                {
+                    "tag": "xhttp-h3-h2",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true },
+                    "streamSettings": {
+                        "network": "xhttp",
+                        "security": "tls",
+                        "tlsSettings": {
+                            "alpn": ["h3", "h2"],
+                            "acme": { "enabled": true }
+                        }
+                    }
+                },
+                {
+                    "tag": "tcp-443",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "vless",
+                    "sniffing": { "enabled": true }
+                },
+                {
+                    "tag": "udp-443",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "hysteria2"
+                }
+            ]
+        });
+        let mut meta_x = ConfigMeta::default();
+        let mut report_x = DoctorReport::new();
+        analyze_config_value(&cfg_xhttp_tcp, Lang::En, &mut meta_x, &mut report_x);
+        let conflicts: Vec<&str> = report_x
+            .findings
+            .iter()
+            .filter(|f| f.code == "config.port_conflict")
+            .map(|f| f.message.as_str())
+            .collect();
+        assert!(
+            conflicts.iter().any(|m| m.contains("443/tcp")),
+            "expected TCP conflict for XHTTP alpn:[h3,h2], got: {conflicts:?}"
+        );
+        assert!(
+            !conflicts.iter().any(|m| m.contains("443/udp")),
+            "XHTTP alpn:[h3,h2] binds TCP-only at runtime; unexpected UDP conflict: {conflicts:?}"
+        );
+
+        // B47b: public acceptProxyProtocol without trustedProxyProtocolSources is an Error
+        let valid_key = URL_SAFE_NO_PAD.encode([7u8; 32]);
+        let cfg_b47b = json!({
+            "inbounds": [{
+                "tag": "pub-reality-pp",
+                "listen": "0.0.0.0",
+                "port": 443,
+                "protocol": "vless",
+                "sniffing": { "enabled": true },
+                "settings": {
+                    "clients": [{"id": "00000000-0000-0000-0000-000000000001", "flow": "xtls-rprx-vision"}]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "reality",
+                    "realitySettings": {
+                        "target": "example.com:443",
+                        "privateKey": valid_key,
+                        "serverNames": ["example.com"],
+                        "shortIds": ["0102"]
+                    },
+                    "sockopt": { "acceptProxyProtocol": true }
+                }
+            }]
+        });
+        let mut meta_pp = ConfigMeta::default();
+        let mut report_pp = DoctorReport::new();
+        analyze_config_value(&cfg_b47b, Lang::En, &mut meta_pp, &mut report_pp);
+        assert!(
+            report_pp.findings.iter().any(|f| {
+                f.code == "config.proxy_protocol_missing_trusted_sources"
+                    && f.severity == Severity::Error
+            }),
+            "expected Error for public acceptProxyProtocol without trustedProxyProtocolSources: {:?}",
+            report_pp.findings
+        );
     }
 }

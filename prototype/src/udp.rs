@@ -418,6 +418,8 @@ enum Sender {
     Mux(crate::mux::MuxUdpSender, Target),
     ReverseMux(crate::reverse::ReverseUdpSender, Target),
     Hysteria(crate::hysteria_out::Session, Target),
+    Tuic(crate::tuic::TuicUdpSession, Target),
+    ShadowQuic(crate::shadowquic::ShadowQuicUdpSession, Target),
     WireGuard(crate::wireguard::UdpSender),
     Dns(mpsc::Sender<Bytes>),
     Masque(crate::masque::MasqueUdpSender),
@@ -456,6 +458,14 @@ impl Sender {
             }
             Self::Hysteria(session, target) => {
                 session.send(target, payload).await?;
+                Ok(payload.len())
+            }
+            Self::Tuic(session, target) => {
+                session.send(target, slab_bytes_from_slice(payload)).await?;
+                Ok(payload.len())
+            }
+            Self::ShadowQuic(session, target) => {
+                session.send(target, slab_bytes_from_slice(payload)).await?;
                 Ok(payload.len())
             }
             Self::WireGuard(sender) => {
@@ -1214,7 +1224,27 @@ async fn relay_packets_inner(
             .await
             {
                 Ok(Ok(route)) => route,
-                Ok(Err(_)) | Err(_) => continue,
+                Ok(Err(err)) => {
+                    if err.downcast_ref::<PolicyRejected>().is_some() {
+                        crate::log::debug_with("proxy/udp", || {
+                            format!("UDP route to {} rejected: {err:#}", target.authority())
+                        });
+                    } else {
+                        crate::log::warn_with("proxy/udp", || {
+                            format!(
+                                "failed to open UDP outbound for {}: {err:#}",
+                                target.authority()
+                            )
+                        });
+                    }
+                    continue;
+                }
+                Err(_) => {
+                    crate::log::warn_with("proxy/udp", || {
+                        format!("timed out opening UDP outbound for {}", target.authority())
+                    });
+                    continue;
+                }
             };
             routes.insert(target.clone(), route, is_torrent);
         }
@@ -1797,6 +1827,47 @@ async fn open(
                         ));
                         (Sender::Hysteria(session, route.target), Some(abort))
                     }
+                    Egress::Tuic(proxy) => {
+                        let (session, mut packets) = proxy.udp(router).await?;
+                        let meter = meter.clone();
+                        let active = active.clone();
+                        let abort = tasks.spawn(async move {
+                            while let Some((addr, data)) = packets.recv().await {
+                                active.store(true, Relaxed);
+                                meter.add(data.len(), false);
+                                meter.shape(data.len(), false).await;
+                                let reply_target =
+                                    addr.into_target().unwrap_or_else(|_| target.clone());
+                                if replies
+                                    .send(Packet {
+                                        target: reply_target,
+                                        data,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        });
+                        (Sender::Tuic(session, route.target), Some(abort))
+                    }
+                    Egress::ShadowQuic(proxy) => {
+                        let (session, mut packets) = proxy.udp(router).await?;
+                        let meter = meter.clone();
+                        let active = active.clone();
+                        let abort = tasks.spawn(async move {
+                            while let Some((src, data)) = packets.recv().await {
+                                active.store(true, Relaxed);
+                                meter.add(data.len(), false);
+                                meter.shape(data.len(), false).await;
+                                if replies.send(Packet { target: src, data }).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                        (Sender::ShadowQuic(session, route.target), Some(abort))
+                    }
                     Egress::WireGuard(wg) => {
                         let (sender, mut packets) = wg.open_udp(router, &route.target).await?;
                         let meter = meter.clone();
@@ -1859,7 +1930,11 @@ async fn open(
                         });
                         (Sender::Masque(masque_tx), Some(abort))
                     }
-                    _ => bail!("outbound does not support UDP"),
+                    _ => bail!(
+                        "outbound {} ({}) does not support UDP",
+                        route.tag,
+                        route.egress.protocol_type()
+                    ),
                 })
             }
             .await;
@@ -3667,5 +3742,402 @@ mod sender_tests {
         routes.sweep_idle(None);
         assert!(routes.is_empty());
         assert!(!routes.has_mux_tag(&tag));
+    }
+
+    #[tokio::test]
+    async fn tuic_egress_relays_udp_native_and_quic_modes_and_records_traffic() {
+        for (relay_mode, mode_str, zero_rtt) in [
+            (crate::tuic::UdpRelayMode::Native, "native", false),
+            (crate::tuic::UdpRelayMode::Quic, "quic", true),
+        ] {
+            let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let echo_addr = echo_sock.local_addr().unwrap();
+            let echo_task = tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((n, peer)) = echo_sock.recv_from(&mut buf).await {
+                    let _ = echo_sock.send_to(&buf[..n], peer).await;
+                }
+            });
+
+            let generated =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let uuid = Uuid::new_v4();
+            let password = "tuic-udp-relay-pw".to_owned();
+            let inbound = Arc::new(
+                crate::tuic::TuicInbound::new(crate::tuic::TuicInboundConfig {
+                    tag: "tuic-in".to_owned(),
+                    addresses: vec!["127.0.0.1:0".parse().unwrap()],
+                    users: vec![crate::tuic::TuicUser {
+                        uuid,
+                        password: password.clone(),
+                        email: "tuic-udp@test".to_owned(),
+                    }],
+                    certificates: vec![crate::quic::Certificate {
+                        certificate: Some(vec![generated.cert.pem()]),
+                        certificate_file: None,
+                        key: Some(vec![generated.signing_key.serialize_pem()]),
+                        key_file: None,
+                        ocsp_stapling: 0,
+                        one_time_loading: true,
+                    }],
+                    reject_unknown_sni: false,
+                    alpn: vec!["h3".to_owned()],
+                    congestion_control: crate::tuic::CongestionControl::Bbr,
+                    udp_relay_mode: relay_mode,
+                    zero_rtt_handshake: zero_rtt,
+                    auth_timeout_secs: 5,
+                    max_idle_time_secs: 15,
+                    udp_idle_secs: 15,
+                    max_external_packet_size: 1500,
+                    sockopt: crate::config::SocketOptions::default(),
+                    sniffing: Sniffing::default(),
+                })
+                .unwrap(),
+            );
+            let endpoint = inbound
+                .bind_endpoint("127.0.0.1:0".parse().unwrap())
+                .unwrap();
+            let server_addr = endpoint.local_addr().unwrap();
+
+            let srv_outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(
+                serde_json::json!([{"tag": "direct", "protocol": "freedom"}]),
+            )
+            .unwrap();
+            let srv_router = crate::routing::Router::new(
+                crate::routing::RoutingConfig::default(),
+                srv_outbounds,
+                Some(vec![echo_addr]),
+                None,
+            )
+            .unwrap();
+            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+            let server_tasks = inbound.start_bound(
+                &[endpoint],
+                Arc::new(Backend::Native(srv_router)),
+                Arc::new(Traffic::default()),
+                shutdown_rx,
+            );
+
+            let outbounds: Vec<crate::egress::Outbound> =
+                serde_json::from_value(serde_json::json!([{
+                    "tag": "tuic-out",
+                    "protocol": "tuic",
+                    "settings": {
+                        "server": "127.0.0.1",
+                        "port": server_addr.port(),
+                        "uuid": uuid.to_string(),
+                        "password": password,
+                        "sni": "localhost",
+                        "congestionControl": "bbr",
+                        "udpRelayMode": mode_str,
+                        "zeroRttHandshake": zero_rtt,
+                        "allowInsecure": true,
+                        "heartbeatSecs": 0
+                    }
+                }]))
+                .unwrap();
+            let router = crate::routing::Router::new(
+                crate::routing::RoutingConfig::default(),
+                outbounds,
+                Some(vec![server_addr]),
+                None,
+            )
+            .unwrap();
+            let backend = Backend::Native(router);
+            let traffic = Arc::new(Traffic::default());
+            let sniffing = Sniffing::default();
+            let ctx = ContextInfo {
+                backend: &backend,
+                traffic: Arc::clone(&traffic),
+                flow: Flow {
+                    inbound: "in",
+                    email: "tuic-udp@test",
+                    id: Uuid::nil(),
+                    route: 0,
+                    peer: "127.0.0.1:0".parse().unwrap(),
+                    listener: "127.0.0.1:0".parse().unwrap(),
+                },
+                sniffing: &sniffing,
+            };
+
+            let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(16);
+            let (reply_tx, mut reply_rx) = mpsc::channel::<Packet>(16);
+            let target = Target::socket(echo_addr);
+            let payload1 = Bytes::from_static(b"hello-tuic-udp-relay");
+            let payload2 = Bytes::from_static(b"second-tuic-datagram");
+
+            let relay_fut = relay_packets(pkt_rx, reply_tx, &ctx);
+            let driver = async {
+                pkt_tx
+                    .send(Packet {
+                        target: target.clone(),
+                        data: payload1.clone(),
+                    })
+                    .await
+                    .unwrap();
+                let reply1 = timeout(Duration::from_secs(5), reply_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply1.target, target);
+                assert_eq!(reply1.data, payload1);
+
+                pkt_tx
+                    .send(Packet {
+                        target: target.clone(),
+                        data: payload2.clone(),
+                    })
+                    .await
+                    .unwrap();
+                let reply2 = timeout(Duration::from_secs(5), reply_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(reply2.target, target);
+                assert_eq!(reply2.data, payload2);
+
+                drop(pkt_tx);
+            };
+            let (relay_res, ()) = tokio::join!(relay_fut, driver);
+            relay_res.unwrap();
+
+            let expected_bytes = (payload1.len() + payload2.len()) as i64;
+            let up = traffic
+                .counters
+                .get("outbound>>>tuic-out>>>traffic>>>uplink")
+                .expect("tuic outbound uplink counter recorded");
+            let down = traffic
+                .counters
+                .get("outbound>>>tuic-out>>>traffic>>>downlink")
+                .expect("tuic outbound downlink counter recorded");
+            assert_eq!(crate::state::read_counter(&up, false), expected_bytes);
+            assert_eq!(crate::state::read_counter(&down, false), expected_bytes);
+
+            let _ = shutdown_tx.send(true);
+            for handle in server_tasks {
+                handle.abort();
+            }
+            echo_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn shadowquic_egress_relays_udp_and_records_traffic() {
+        let echo_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_sock.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = echo_sock.recv_from(&mut buf).await {
+                let _ = echo_sock.send_to(&buf[..n], peer).await;
+            }
+        });
+
+        let generated = rcgen::generate_simple_self_signed(vec!["sq.test".to_owned()]).unwrap();
+        let inbound = Arc::new(
+            crate::shadowquic::ShadowQuicInbound::new(crate::shadowquic::ShadowQuicInboundConfig {
+                tag: "sq-in".to_owned(),
+                addresses: vec!["127.0.0.1:0".parse().unwrap()],
+                users: vec![crate::shadowquic::ShadowQuicUser {
+                    username: "alice".to_owned(),
+                    password: "sq-udp-relay-pw".to_owned(),
+                    email: "sq-udp@test".to_owned(),
+                }],
+                certificates: vec![crate::quic::Certificate {
+                    certificate: Some(vec![generated.cert.pem()]),
+                    certificate_file: None,
+                    key: Some(vec![generated.signing_key.serialize_pem()]),
+                    key_file: None,
+                    ocsp_stapling: 0,
+                    one_time_loading: true,
+                }],
+                server_name: "sq.test".to_owned(),
+                reject_unknown_sni: false,
+                alpn: vec!["h3".to_owned()],
+                congestion_control: crate::shadowquic::CongestionControl::Bbr,
+                zero_rtt: false,
+                over_stream: false,
+                fallback: None,
+                auth_timeout_secs: 5,
+                max_idle_time_secs: 15,
+                udp_idle_secs: 15,
+                max_datagram_size: 1350,
+                sockopt: crate::config::SocketOptions::default(),
+                sniffing: Sniffing::default(),
+            })
+            .unwrap(),
+        );
+        let endpoint = inbound
+            .bind_endpoint("127.0.0.1:0".parse().unwrap())
+            .unwrap();
+        let server_addr = endpoint.local_addr().unwrap();
+
+        let srv_outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let srv_router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            srv_outbounds,
+            Some(vec![echo_addr]),
+            None,
+        )
+        .unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let server_tasks = inbound.start_bound(
+            &[endpoint],
+            Arc::new(Backend::Native(srv_router)),
+            Arc::new(Traffic::default()),
+            shutdown_rx,
+        );
+
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([{
+            "tag": "sq-out",
+            "protocol": "shadowquic",
+            "settings": {
+                "server": "127.0.0.1",
+                "port": server_addr.port(),
+                "username": "alice",
+                "password": "sq-udp-relay-pw",
+                "serverName": "sq.test",
+                "zeroRtt": false,
+                "keepAliveSecs": 0,
+                "allowInsecure": true
+            }
+        }]))
+        .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            Some(vec![server_addr]),
+            None,
+        )
+        .unwrap();
+        let backend = Backend::Native(router);
+        let traffic = Arc::new(Traffic::default());
+        let sniffing = Sniffing::default();
+        let ctx = ContextInfo {
+            backend: &backend,
+            traffic: Arc::clone(&traffic),
+            flow: Flow {
+                inbound: "in",
+                email: "sq-udp@test",
+                id: Uuid::nil(),
+                route: 0,
+                peer: "127.0.0.1:0".parse().unwrap(),
+                listener: "127.0.0.1:0".parse().unwrap(),
+            },
+            sniffing: &sniffing,
+        };
+
+        let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(16);
+        let (reply_tx, mut reply_rx) = mpsc::channel::<Packet>(16);
+        let target = Target::socket(echo_addr);
+        let payload1 = Bytes::from_static(b"hello-shadowquic-udp");
+        let payload2 = Bytes::from_static(b"second-shadowquic-pkt");
+
+        let relay_fut = relay_packets(pkt_rx, reply_tx, &ctx);
+        let driver = async {
+            pkt_tx
+                .send(Packet {
+                    target: target.clone(),
+                    data: payload1.clone(),
+                })
+                .await
+                .unwrap();
+            let reply1 = timeout(Duration::from_secs(5), reply_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply1.target, target);
+            assert_eq!(reply1.data, payload1);
+
+            pkt_tx
+                .send(Packet {
+                    target: target.clone(),
+                    data: payload2.clone(),
+                })
+                .await
+                .unwrap();
+            let reply2 = timeout(Duration::from_secs(5), reply_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reply2.target, target);
+            assert_eq!(reply2.data, payload2);
+
+            drop(pkt_tx);
+        };
+        let (relay_res, ()) = tokio::join!(relay_fut, driver);
+        relay_res.unwrap();
+
+        let expected_bytes = (payload1.len() + payload2.len()) as i64;
+        let up = traffic
+            .counters
+            .get("outbound>>>sq-out>>>traffic>>>uplink")
+            .expect("shadowquic outbound uplink counter recorded");
+        let down = traffic
+            .counters
+            .get("outbound>>>sq-out>>>traffic>>>downlink")
+            .expect("shadowquic outbound downlink counter recorded");
+        assert_eq!(crate::state::read_counter(&up, false), expected_bytes);
+        assert_eq!(crate::state::read_counter(&down, false), expected_bytes);
+
+        let _ = shutdown_tx.send(true);
+        for handle in server_tasks {
+            handle.abort();
+        }
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn open_reports_unsupported_outbound_with_tag_and_protocol() {
+        let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(serde_json::json!([{
+            "tag": "http-only",
+            "protocol": "http",
+            "settings": {
+                "address": "127.0.0.1",
+                "port": 8080
+            }
+        }]))
+        .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            None,
+            None,
+        )
+        .unwrap();
+        let backend = Backend::Native(router);
+        let traffic = Arc::new(Traffic::default());
+        let sniffing = Sniffing::default();
+        let ctx = ContextInfo {
+            backend: &backend,
+            traffic,
+            flow: Flow {
+                inbound: "in",
+                email: "udp@test",
+                id: Uuid::nil(),
+                route: 0,
+                peer: "127.0.0.1:0".parse().unwrap(),
+                listener: "127.0.0.1:0".parse().unwrap(),
+            },
+            sniffing: &sniffing,
+        };
+        let mut tasks = JoinSet::new();
+        let mut mux_sessions = crate::quic::FastIntMap::default();
+        let (reply_tx, _reply_rx) = mpsc::channel(4);
+        let err = open(
+            &ctx,
+            &example_target(),
+            &Detected::default(),
+            &mut tasks,
+            &mut mux_sessions,
+            Replies::from(reply_tx),
+        )
+        .await
+        .err()
+        .expect("HTTP outbound must fail to open UDP route");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("http-only"), "{msg}");
+        assert!(msg.contains("does not support UDP"), "{msg}");
     }
 }

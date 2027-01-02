@@ -1884,7 +1884,7 @@ fn items(v: &Value) -> impl Iterator<Item = (usize, &Value)> {
     v.as_array().into_iter().flatten().enumerate()
 }
 
-pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
+async fn collect_issues(paths: &[String]) -> Vec<Value> {
     let mut issues = Vec::new();
     let mut source = 1;
     let result = crate::log::CHECK_ONLY
@@ -1902,28 +1902,49 @@ pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
                             "Remove this unused setting or select a supported transport"
                         };
                         issues.push(json!({
-                            "source": index+1, "path":path, "line":line, "column":column,
-                            "kind":kind, "hint":hint
+                            "source": index + 1,
+                            "path": path,
+                            "line": line,
+                            "column": column,
+                            "kind": kind,
+                            "hint": hint
                         }));
                     }
                 }
                 source = index + 2;
             })
             .await?;
-            if issues.is_empty() {
-                load_value(merged).await?;
-            }
+            // Always run semantic validation even when benign `ignored` (or
+            // `unknown`) diagnostics exist so fatal config errors are never masked.
+            load_value(merged).await?;
             Ok::<(), anyhow::Error>(())
         })
         .await;
     if let Err(e) = result {
-        let pos = e.downcast_ref::<serde_json::Error>();
-        issues.push(
-            json!({"source":source.min(paths.len()),"path":"$","kind":"invalid",
-            "line":pos.map_or(1,|e|e.line().max(1)),"column":pos.map_or(1,|e|e.column().max(1)),
-            "hint":"Check JSON syntax, types and required configuration fields"}),
-        );
+        let has_unknown = issues.iter().any(|d| d["kind"] == "unknown");
+        let duplicate_unknown = has_unknown
+            && e.chain().any(|cause| {
+                cause
+                    .downcast_ref::<serde_json::Error>()
+                    .is_some_and(|err| err.to_string().starts_with("unknown field "))
+            });
+        if !duplicate_unknown {
+            let pos = e.downcast_ref::<serde_json::Error>();
+            issues.push(json!({
+                "source": source.min(paths.len()),
+                "path": "$",
+                "kind": "invalid",
+                "line": pos.map_or(1, |e| e.line().max(1)),
+                "column": pos.map_or(1, |e| e.column().max(1)),
+                "hint": "Check JSON syntax, types and required configuration fields"
+            }));
+        }
     }
+    issues
+}
+
+pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
+    let issues = collect_issues(paths).await;
     let ok = issues.is_empty();
     if json_output {
         println!("{}", json!({"ok":ok,"diagnostics":issues}));
@@ -2459,5 +2480,64 @@ mod tests {
                 issues
             );
         }
+    }
+
+    #[tokio::test]
+    async fn b58d_ignored_field_does_not_mask_fatal_semantic_error() {
+        let dir = std::env::temp_dir().join(format!("xrust-strict-b58d-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad_path = dir.join("ignored_plus_vmess.json");
+        let bad_cfg = json!({
+            "inbounds": [{
+                "tag": "bad",
+                "listen": "127.0.0.1",
+                "port": 18640,
+                "protocol": "vmess",
+                "settings": {
+                    "clients": [{ "id": "11111111-1111-1111-1111-111111111111" }]
+                }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+            "routing": { "domainMatcher": "hybrid", "rules": [] }
+        });
+        std::fs::write(&bad_path, serde_json::to_string_pretty(&bad_cfg).unwrap()).unwrap();
+        let bad_issues = collect_issues(&[bad_path.to_str().unwrap().to_owned()]).await;
+        assert!(
+            bad_issues
+                .iter()
+                .any(|d| d["path"] == "$.routing.domainMatcher" && d["kind"] == "ignored"),
+            "expected ignored diagnostic for routing.domainMatcher, got {bad_issues:?}"
+        );
+        assert!(
+            bad_issues.iter().any(|d| d["kind"] == "invalid"),
+            "expected semantic invalid diagnostic for retired vmess protocol, got {bad_issues:?}"
+        );
+
+        let ok_except_ignored_path = dir.join("ignored_only.json");
+        let ok_except_ignored_cfg = json!({
+            "inbounds": [{
+                "tag": "v",
+                "listen": "127.0.0.1",
+                "port": 18641,
+                "protocol": "vless",
+                "settings": { "decryption": "none", "clients": [] },
+                "streamSettings": { "network": "raw", "security": "none" }
+            }],
+            "outbounds": [{ "tag": "direct", "protocol": "freedom" }],
+            "routing": { "domainMatcher": "hybrid", "rules": [] }
+        });
+        std::fs::write(
+            &ok_except_ignored_path,
+            serde_json::to_string_pretty(&ok_except_ignored_cfg).unwrap(),
+        )
+        .unwrap();
+        let ignored_only =
+            collect_issues(&[ok_except_ignored_path.to_str().unwrap().to_owned()]).await;
+        assert_eq!(ignored_only.len(), 1, "got {ignored_only:?}");
+        assert_eq!(ignored_only[0]["path"], "$.routing.domainMatcher");
+        assert_eq!(ignored_only[0]["kind"], "ignored");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
