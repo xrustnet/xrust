@@ -6,6 +6,18 @@ use tokio::net::TcpStream;
 
 type Endpoints = (SocketAddr, SocketAddr);
 
+fn to_v6_pair(source: SocketAddr, destination: SocketAddr) -> (Ipv6Addr, Ipv6Addr) {
+    let src_ip = match source {
+        SocketAddr::V4(s) => s.ip().to_ipv6_mapped(),
+        SocketAddr::V6(s) => *s.ip(),
+    };
+    let dst_ip = match destination {
+        SocketAddr::V4(d) => d.ip().to_ipv6_mapped(),
+        SocketAddr::V6(d) => *d.ip(),
+    };
+    (src_ip, dst_ip)
+}
+
 pub fn encode(version: u8, source: SocketAddr, destination: SocketAddr) -> Result<Vec<u8>> {
     ensure!(
         version == 1 || version == 2,
@@ -20,34 +32,34 @@ pub fn encode(version: u8, source: SocketAddr, destination: SocketAddr) -> Resul
             dst.port()
         )
         .into_bytes(),
-        (1, SocketAddr::V6(src), SocketAddr::V6(dst)) => format!(
-            "PROXY TCP6 {} {} {} {}\r\n",
-            src.ip(),
-            dst.ip(),
-            src.port(),
-            dst.port()
-        )
-        .into_bytes(),
-        (1, _, _) => b"PROXY UNKNOWN\r\n".to_vec(),
-        (2, src, dst) => {
+        (1, src, dst) => {
+            let (src_ip, dst_ip) = to_v6_pair(src, dst);
+            format!(
+                "PROXY TCP6 {} {} {} {}\r\n",
+                src_ip,
+                dst_ip,
+                src.port(),
+                dst.port()
+            )
+            .into_bytes()
+        }
+        (2, SocketAddr::V4(src), SocketAddr::V4(dst)) => {
             let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
-            match (src, dst) {
-                (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
-                    header.extend_from_slice(&[0x21, 0x11, 0, 12]);
-                    header.extend_from_slice(&src.ip().octets());
-                    header.extend_from_slice(&dst.ip().octets());
-                    header.extend_from_slice(&src.port().to_be_bytes());
-                    header.extend_from_slice(&dst.port().to_be_bytes());
-                }
-                (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
-                    header.extend_from_slice(&[0x21, 0x21, 0, 36]);
-                    header.extend_from_slice(&src.ip().octets());
-                    header.extend_from_slice(&dst.ip().octets());
-                    header.extend_from_slice(&src.port().to_be_bytes());
-                    header.extend_from_slice(&dst.port().to_be_bytes());
-                }
-                _ => header.extend_from_slice(&[0x20, 0, 0, 0]),
-            }
+            header.extend_from_slice(&[0x21, 0x11, 0, 12]);
+            header.extend_from_slice(&src.ip().octets());
+            header.extend_from_slice(&dst.ip().octets());
+            header.extend_from_slice(&src.port().to_be_bytes());
+            header.extend_from_slice(&dst.port().to_be_bytes());
+            header
+        }
+        (2, src, dst) => {
+            let (src_ip, dst_ip) = to_v6_pair(src, dst);
+            let mut header = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+            header.extend_from_slice(&[0x21, 0x21, 0, 36]);
+            header.extend_from_slice(&src_ip.octets());
+            header.extend_from_slice(&dst_ip.octets());
+            header.extend_from_slice(&src.port().to_be_bytes());
+            header.extend_from_slice(&dst.port().to_be_bytes());
             header
         }
         _ => unreachable!(),
@@ -120,20 +132,20 @@ mod encode_tests {
                 "[2001:db8::7]:12345",
                 "[::1]:8443",
             ),
-            // Mismatched families fall back to UNKNOWN / LOCAL preserving peer/listener.
+            // Mismatched families map IPv4 to IPv4-mapped IPv6 (`::ffff:a.b.c.d`) preserving client IP.
             (
                 1,
                 "198.51.100.7:12345",
                 "[::1]:8443",
-                "127.0.0.1:1111",
-                "127.0.0.1:2222",
+                "[::ffff:198.51.100.7]:12345",
+                "[::1]:8443",
             ),
             (
                 2,
                 "[2001:db8::7]:12345",
                 "127.0.0.1:8443",
-                "127.0.0.1:1111",
-                "127.0.0.1:2222",
+                "[2001:db8::7]:12345",
+                "[::ffff:127.0.0.1]:8443",
             ),
         ];
         for (ver, src, dst, want_src, want_dst) in cases {
@@ -188,8 +200,8 @@ mod encode_tests {
                 1,
                 "198.51.100.7:12345",
                 "[::1]:8443",
-                "127.0.0.1:1111",
-                "127.0.0.1:2222",
+                "[::ffff:198.51.100.7]:12345",
+                "[::1]:8443",
             ),
             (
                 2,
@@ -209,8 +221,8 @@ mod encode_tests {
                 2,
                 "[2001:db8::7]:12345",
                 "127.0.0.1:8443",
-                "127.0.0.1:1111",
-                "127.0.0.1:2222",
+                "[2001:db8::7]:12345",
+                "[::ffff:127.0.0.1]:8443",
             ),
         ];
         for (ver, src, dst, want_src, want_dst) in cases {
@@ -299,6 +311,43 @@ mod encode_tests {
             client.shutdown().await.unwrap();
             assert!(
                 super::addresses_tcp(&mut server, fallback_peer, fallback_listener)
+                    .await
+                    .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_v2_accepts_af_unix_stream_and_dgram() {
+        let fallback_peer: SocketAddr = "127.0.0.1:1111".parse().unwrap();
+        let fallback_listener: SocketAddr = "127.0.0.1:2222".parse().unwrap();
+
+        for fam_proto in [0x31u8, 0x32u8] {
+            let mut wire = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+            wire.push(0x21); // v2 + PROXY
+            wire.push(fam_proto); // AF_UNIX + STREAM / DGRAM
+            wire.extend_from_slice(&216u16.to_be_bytes());
+            wire.extend(std::iter::repeat_n(0u8, 216));
+            wire.extend_from_slice(b"after-unix");
+            let mut cursor = wire.as_slice();
+            let (got_src, got_dst) = addresses(&mut cursor, fallback_peer, fallback_listener)
+                .await
+                .unwrap();
+            assert_eq!(got_src, fallback_peer);
+            assert_eq!(got_dst, fallback_listener);
+            let mut rest = String::new();
+            cursor.read_to_string(&mut rest).await.unwrap();
+            assert_eq!(rest, "after-unix");
+
+            // Truncated AF_UNIX (< 216 bytes) must be rejected.
+            let mut short = b"\r\n\r\n\0\r\nQUIT\n".to_vec();
+            short.push(0x21);
+            short.push(fam_proto);
+            short.extend_from_slice(&215u16.to_be_bytes());
+            short.extend(std::iter::repeat_n(0u8, 215));
+            let mut short_cursor = short.as_slice();
+            assert!(
+                addresses(&mut short_cursor, fallback_peer, fallback_listener)
                     .await
                     .is_err()
             );
@@ -499,6 +548,7 @@ fn parse_v2_payload(header: &[u8; 16], payload: &[u8], endpoints: Endpoints) -> 
     let length = payload.len();
     match (header[12] & 0x0f, header[13]) {
         (0, _) | (1, 0) => Ok(endpoints),
+        (1, 0x31 | 0x32) if length >= 216 => Ok(endpoints),
         (1, 0x11) if length >= 12 => Ok((
             (
                 Ipv4Addr::from(<[u8; 4]>::try_from(&payload[..4])?),

@@ -43,6 +43,7 @@ pub async fn copy(
     let rate = limit.bytes_per_sec as f64;
     let capacity = limit.burst_bytes_per_sec.max(limit.bytes_per_sec) as f64;
     let (mut free, mut tokens, mut filled) = (limit.after_bytes as i64, capacity, Instant::now());
+    let mut dirty = false;
     loop {
         // Acquire a pooled buffer only when data is actually ready, releasing it on Pending
         // and before throttle sleeps so stalled probe floods hold 0 B of idle buffer RAM.
@@ -65,12 +66,22 @@ pub async fn copy(
                 }
                 Poll::Pending => {
                     crate::half_close::give_buffer(buffer);
+                    if dirty {
+                        match Pin::new(&mut *to).poll_flush(cx) {
+                            Poll::Ready(Ok(())) => dirty = false,
+                            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                            Poll::Pending => {}
+                        }
+                    }
                     Poll::Pending
                 }
             }
         })
         .await?;
         if size == 0 {
+            if dirty {
+                to.flush().await?;
+            }
             return to.shutdown().await;
         }
         let sleep_dur = if free > 0 {
@@ -92,7 +103,10 @@ pub async fn copy(
         let write_res = to.write_all(&buffer[..size]).await;
         crate::half_close::give_buffer(buffer);
         write_res?;
+        dirty = true;
         if !sleep_dur.is_zero() {
+            to.flush().await?;
+            dirty = false;
             tokio::time::sleep(sleep_dur).await;
         }
     }
@@ -134,5 +148,107 @@ mod tests {
         let took = seconds(98_304, limit).await;
         assert!((1.9..2.1).contains(&took), "{took}");
         assert_eq!(seconds(1 << 20, Limit::default()).await, 0.0);
+    }
+
+    #[tokio::test]
+    async fn copy_flushes_buffered_writer_on_pending_throttle_and_eof() {
+        use std::task::Context;
+
+        struct BufferedWriter {
+            buf: Vec<u8>,
+            flushed: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+            flush_count: usize,
+            shutdown_called: bool,
+        }
+
+        impl AsyncWrite for BufferedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                data: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.buf.extend_from_slice(data);
+                Poll::Ready(Ok(data.len()))
+            }
+
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = self.get_mut();
+                this.flush_count += 1;
+                if !this.buf.is_empty() {
+                    let _ = this.flushed.send(std::mem::take(&mut this.buf));
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                self.shutdown_called = true;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        // 1. Flush on Pending before source closes (prevents request/response deadlock).
+        let (mut src_tx, mut src_rx) = tokio::io::duplex(4096);
+        let (flushed_tx, mut flushed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut writer = BufferedWriter {
+            buf: Vec::new(),
+            flushed: flushed_tx,
+            flush_count: 0,
+            shutdown_called: false,
+        };
+        let task = tokio::spawn(async move {
+            copy(&mut src_rx, &mut writer, Limit::default())
+                .await
+                .unwrap();
+            (writer.buf, writer.flush_count, writer.shutdown_called)
+        });
+
+        src_tx.write_all(b"GET / HTTP/1.1\r\n\r\n").await.unwrap();
+        let chunk = tokio::time::timeout(Duration::from_secs(1), flushed_rx.recv())
+            .await
+            .expect("copy must flush buffered writer when source is Pending")
+            .expect("flushed chunk");
+        assert_eq!(chunk, b"GET / HTTP/1.1\r\n\r\n");
+
+        // 2. Final bytes written right before EOF are also flushed before shutdown.
+        src_tx.write_all(b"tail").await.unwrap();
+        drop(src_tx);
+        let (leftover, flush_count, shutdown_called) = task.await.unwrap();
+        assert!(leftover.is_empty());
+        assert!(flush_count >= 2);
+        assert!(shutdown_called);
+        let tail = flushed_rx.recv().await.expect("tail flushed on EOF");
+        assert_eq!(tail, b"tail");
+
+        // 3. Flush before throttle sleep so written bytes do not sit buffered during sleep.
+        let (mut src_tx, mut src_rx) = tokio::io::duplex(64 * 1024);
+        let (flushed_tx, mut flushed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut writer = BufferedWriter {
+            buf: Vec::new(),
+            flushed: flushed_tx,
+            flush_count: 0,
+            shutdown_called: false,
+        };
+        let limit = Limit {
+            after_bytes: 0,
+            bytes_per_sec: 1024,
+            burst_bytes_per_sec: 1024,
+        };
+        let task = tokio::spawn(async move {
+            copy(&mut src_rx, &mut writer, limit).await.unwrap();
+        });
+        src_tx.write_all(&vec![0xAB; 4096]).await.unwrap();
+        // Even while copy sleeps ~3s for throttling, the 4096 bytes must already be flushed.
+        let chunk = tokio::time::timeout(Duration::from_millis(500), flushed_rx.recv())
+            .await
+            .expect("copy must flush buffered writer before throttle sleep")
+            .expect("flushed throttled chunk");
+        assert_eq!(chunk.len(), 4096);
+        task.abort();
     }
 }

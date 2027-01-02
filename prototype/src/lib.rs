@@ -1426,6 +1426,11 @@ async fn unix_session(
             proxy_protocol::addresses(&mut socket, peer, listener),
         )
         .await??;
+        ensure!(
+            !tblocker::registry().is_ip_banned(peer.ip())
+                && !probe_defense::global().is_banned(peer.ip()),
+            "peer IP is temporarily banned"
+        );
     }
     cleartext_session(Box::new(socket), peer, listener, inbound, backend, traffic).await
 }
@@ -1671,8 +1676,9 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         // Anchor the header/fallback read timeout to TLS handshake completion
         // rather than restarting it after the first data byte.
         let header_budget = CONNECT_TIMEOUT.saturating_sub(handshake_done.elapsed());
+        let header_deadline = Instant::now() + header_budget;
         let mut head_buf = [0u8; 280];
-        let head_len = match timeout(header_budget, stream.peek()).await {
+        let mut head_len = match timeout_at(header_deadline, stream.peek()).await {
             Ok(result) => {
                 let slice = result?;
                 let len = slice.len().min(head_buf.len());
@@ -1691,6 +1697,47 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 return Ok(());
             }
         };
+        // HIGH-6: if the first TLS record carried a fragmented VLESS header (< 18 B
+        // or missing the command byte after addons) or an incomplete HTTP/1.x request
+        // line when path fallbacks exist, peek additional TLS records within the
+        // same header deadline before classifying so we never leak a fragmented VLESS
+        // UUID to a fallback backend or misroute a split HTTP request line.
+        if head_len > 0 && head_buf[0] == 0 {
+            if head_len < 18
+                && let Ok(result) = timeout_at(header_deadline, stream.peek_at_least(18)).await
+            {
+                let slice = result?;
+                head_len = slice.len().min(head_buf.len());
+                head_buf[..head_len].copy_from_slice(&slice[..head_len]);
+            }
+            if head_len >= 18 {
+                let cmd_pos = 18 + usize::from(head_buf[17]);
+                if cmd_pos < head_buf.len()
+                    && head_len <= cmd_pos
+                    && let Ok(result) =
+                        timeout_at(header_deadline, stream.peek_at_least(cmd_pos + 1)).await
+                {
+                    let slice = result?;
+                    head_len = slice.len().min(head_buf.len());
+                    head_buf[..head_len].copy_from_slice(&slice[..head_len]);
+                }
+            }
+        } else if head_len > 0 && head_buf[0].is_ascii_uppercase() {
+            while head_len < head_buf.len() && !head_buf[..head_len].contains(&b'\n') {
+                let prev = head_len;
+                match timeout_at(header_deadline, stream.peek_at_least(prev + 1)).await {
+                    Ok(Ok(slice)) => {
+                        head_len = slice.len().min(head_buf.len());
+                        head_buf[..head_len].copy_from_slice(&slice[..head_len]);
+                        if head_len == prev {
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => return Err(err.into()),
+                    Err(_elapsed) => break,
+                }
+            }
+        }
         let head = &head_buf[..head_len];
         // Closed without a word: Xray does not fall back either.
         if head.is_empty() {
@@ -1759,10 +1806,10 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 peer,
                 listener,
             };
-            let mut target = site.open_with_retry(&[]).await?;
             let _fallback_slot = fallback_slots()
                 .try_acquire()
                 .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
+            let mut target = site.open_with_retry(&[]).await?;
             let progress = half_close::Progress::default();
             copy_bidirectional_fallback_with_timeouts(
                 &mut stream,
@@ -1957,6 +2004,7 @@ async fn session(
         !(finalmask_proxy && inbound.socket_options.accept_proxy_protocol),
         "finalmask proxy-protocol cannot be combined with acceptProxyProtocol"
     );
+    let raw_peer_ip = peer.ip();
     let (peer, listener, proxy_source) = if inbound.socket_options.accept_proxy_protocol {
         let (peer, listener) = inbound_pipeline::read_proxy_protocol(
             &mut socket,
@@ -1979,6 +2027,13 @@ async fn session(
     } else {
         (peer, local_listener, None)
     };
+    if peer.ip() != raw_peer_ip {
+        ensure!(
+            !tblocker::registry().is_ip_banned(peer.ip())
+                && !probe_defense::global().is_banned(peer.ip()),
+            "peer IP is temporarily banned"
+        );
+    }
     if let Some(mask) = &inbound.fragment {
         ensure!(
             mask.permits_peer(peer.ip()),
@@ -1988,7 +2043,7 @@ async fn session(
     if let Some(mask) = inbound
         .fragment
         .as_ref()
-        .filter(|m| m.needs_stream_wrapper())
+        .filter(|m| m.needs_inbound_stream_wrapper(proxy_source.is_some()))
     {
         let masked = Arc::clone(mask)
             .wrap_tcp(socket, true)
@@ -1997,12 +2052,23 @@ async fn session(
             Some(source) => masked.with_proxy_source(source),
             None => masked,
         };
+        // MaskedTcpStream already applies `finalmask` fragmentation on writes;
+        // pass `None` for `tls_fragment` so TLS/REALITY/fallback don't double-fragment.
         Box::pin(serve_transport(
-            masked, peer, listener, inbound, backend, traffic,
+            masked, peer, listener, inbound, None, backend, traffic,
         ))
         .await
     } else {
-        serve_transport(socket, peer, listener, inbound, backend, traffic).await
+        serve_transport(
+            socket,
+            peer,
+            listener,
+            inbound,
+            inbound.fragment.as_deref(),
+            backend,
+            traffic,
+        )
+        .await
     }
 }
 
@@ -2011,6 +2077,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     peer: SocketAddr,
     listener: SocketAddr,
     inbound: &Arc<Inbound>,
+    tls_fragment: Option<&finalmask::Fragment>,
     backend: &Arc<Backend>,
     traffic: Arc<Traffic>,
 ) -> Result<()> {
@@ -2029,7 +2096,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 Some(destination) => {
                     let site = RealitySite {
                         target: destination,
-                        fragment: inbound.fragment.as_deref(),
+                        fragment: tls_fragment,
                         proxy_version: *fallback_proxy_version,
                         limits: *fallback_limits,
                         peer,
@@ -2073,12 +2140,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 None => {
                     let res = timeout(
                         CONNECT_TIMEOUT,
-                        TlsStream::accept_masked(
-                            socket,
-                            tls.clone(),
-                            Vec::new(),
-                            inbound.fragment.as_deref(),
-                        ),
+                        TlsStream::accept_masked(socket, tls.clone(), Vec::new(), tls_fragment),
                     )
                     .await;
                     match res {
@@ -2157,19 +2219,14 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         Transport::WebSocketTls { tls, settings } => {
             let mut stream = timeout(
                 CONNECT_TIMEOUT,
-                TlsStream::accept_masked(
-                    socket,
-                    tls.current(),
-                    Vec::new(),
-                    inbound.fragment.as_deref(),
-                ),
+                TlsStream::accept_masked(socket, tls.current(), Vec::new(), tls_fragment),
             )
             .await??;
             if inbound.socket_options.ktls
                 && let Some(tcp_tls) =
                     (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
             {
-                tcp_tls.try_activate_ktls();
+                tcp_tls.try_activate_ktls_checked()?;
             }
             let (stream, forwarded_ip) = timeout(
                 CONNECT_TIMEOUT,
@@ -2195,19 +2252,14 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         Transport::HttpUpgradeTls { tls, settings } => {
             let mut stream = timeout(
                 CONNECT_TIMEOUT,
-                TlsStream::accept_masked(
-                    socket,
-                    tls.current(),
-                    Vec::new(),
-                    inbound.fragment.as_deref(),
-                ),
+                TlsStream::accept_masked(socket, tls.current(), Vec::new(), tls_fragment),
             )
             .await??;
             if inbound.socket_options.ktls
                 && let Some(tcp_tls) =
                     (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
             {
-                tcp_tls.try_activate_ktls();
+                tcp_tls.try_activate_ktls_checked()?;
             }
             Box::pin(upgrade_session(
                 Box::new(stream),
@@ -2224,12 +2276,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         Transport::Tls { tls, xhttp, grpc } => {
             let mut stream = timeout(
                 CONNECT_TIMEOUT,
-                TlsStream::accept_masked(
-                    socket,
-                    tls.current(),
-                    Vec::new(),
-                    inbound.fragment.as_deref(),
-                ),
+                TlsStream::accept_masked(socket, tls.current(), Vec::new(), tls_fragment),
             )
             .await??;
             let early_ktls = inbound.socket_options.ktls
@@ -2241,7 +2288,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 && let Some(tcp_tls) =
                     (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
             {
-                tcp_tls.try_activate_ktls();
+                tcp_tls.try_activate_ktls_checked()?;
             }
             if let Some(settings) = xhttp {
                 return Box::pin(xhttp_session(
@@ -3091,11 +3138,33 @@ async fn vless_session_with_user(
             && let Some(tcp_tls) =
                 (&mut *stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
         {
-            tcp_tls.try_activate_ktls();
+            tcp_tls.try_activate_ktls_checked()?;
         }
         let deadline = request_timeout(&inbound.transport, &traffic.policy)
             .map(|limit| Instant::now() + limit);
         let encrypted = Box::pin(before(deadline, decryption.handshake(stream))).await??;
+        let vision_supported_transport = matches!(
+            inbound.transport,
+            Transport::Raw
+                | Transport::Tls {
+                    xhttp: None,
+                    grpc: None,
+                    ..
+                }
+                | Transport::Reality {
+                    xhttp: None,
+                    grpc: None,
+                    ..
+                }
+        );
+        let (enc_direct_read, enc_direct_write) = if vision_supported_transport {
+            (
+                Some(encrypted.direct_read_control()),
+                Some(encrypted.direct_write_switch()),
+            )
+        } else {
+            (None, None)
+        };
         return Box::pin(vless_session_inner(
             Box::new(encrypted),
             peer,
@@ -3103,8 +3172,8 @@ async fn vless_session_with_user(
             inbound,
             backend,
             traffic,
-            None,
-            None,
+            enc_direct_read,
+            enc_direct_write,
             prefetched_user,
         ))
         .await;
@@ -3219,7 +3288,7 @@ async fn vless_session_inner(
     }
     ensure!(
         !vision || direct.is_some(),
-        "Vision requires a TLS or REALITY TCP inbound"
+        "Vision requires a TLS, REALITY, or VLESS-Encryption TCP inbound"
     );
     ensure!(!vision || command != 2, "Vision UDP requires XUDP");
     ensure!(
@@ -3233,7 +3302,7 @@ async fn vless_session_inner(
         && !matches!(inbound.transport, Transport::Reality { .. })
         && let Some(tcp_tls) = (&mut *stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
     {
-        tcp_tls.try_activate_ktls();
+        tcp_tls.try_activate_ktls_checked()?;
     }
     let target = match command {
         1 | 2 => {
@@ -3509,7 +3578,10 @@ async fn open_sniffed_tcp_level(
     let (prefix, protocol) = Box::pin(sniffing.tcp(read)).await?;
     let mut origin =
         open_metered_tcp_level(backend, target, sniffing, flow, traffic, &protocol, level).await?;
-    origin.write_all(&prefix).await?;
+    if !prefix.is_empty() {
+        origin.write_all(&prefix).await?;
+        origin.flush().await?;
+    }
     Ok(origin)
 }
 
@@ -3566,6 +3638,12 @@ async fn read_client_hello_probe<Io: AsyncRead + Unpin>(
 
 /// Reads until the ClientHello can be judged; every byte read stays in `bytes`.
 /// Returns it only for an authentic REALITY client.
+///
+/// CRIT-5: Normal non-REALITY ClientHellos (`Rejected`) and non-TLS probes MUST
+/// pass through transparently to the REALITY fallback target without counting
+/// against `probe_defense` or adding tarpit latency, preserving active-probing
+/// indistinguishability and avoiding selfsteal/CGNAT lockouts. Only verified
+/// REALITY session-ID replays (`RealityReplay`) are recorded.
 async fn client_hello<Io: AsyncRead + Unpin>(
     socket: &mut Io,
     bytes: &mut Vec<u8>,
@@ -3573,34 +3651,16 @@ async fn client_hello<Io: AsyncRead + Unpin>(
     peer_ip: std::net::IpAddr,
 ) -> Result<Option<RealityClientHelloProbe>> {
     let Some(hello) = read_client_hello_probe(socket, bytes).await? else {
-        let outcome =
-            probe_defense::global().record_failure(peer_ip, probe_defense::ProbeCategory::Scanner);
-        let tarpit = outcome.tarpit();
-        if !tarpit.is_zero() {
-            tokio::time::sleep(tarpit).await;
-        }
         return Ok(None);
     };
     match verifier.classify(&hello) {
         Ok(config::RealityProbeVerdict::Accepted) => Ok(Some(hello)),
         Ok(config::RealityProbeVerdict::Replay) => {
-            let outcome = probe_defense::global()
+            let _ = probe_defense::global()
                 .record_failure(peer_ip, probe_defense::ProbeCategory::RealityReplay);
-            let tarpit = outcome.tarpit();
-            if !tarpit.is_zero() {
-                tokio::time::sleep(tarpit).await;
-            }
             Ok(None)
         }
-        Ok(config::RealityProbeVerdict::Rejected) | Err(_) => {
-            let outcome = probe_defense::global()
-                .record_failure(peer_ip, probe_defense::ProbeCategory::RealityShortId);
-            let tarpit = outcome.tarpit();
-            if !tarpit.is_zero() {
-                tokio::time::sleep(tarpit).await;
-            }
-            Ok(None)
-        }
+        Ok(config::RealityProbeVerdict::Rejected) | Err(_) => Ok(None),
     }
 }
 
@@ -4115,6 +4175,7 @@ impl DirCopy {
                                 std::task::Poll::Ready(Ok(n)) => {
                                     self.pos += n;
                                     self.need_flush = true;
+                                    *burst = burst.saturating_add(n);
                                 }
                                 std::task::Poll::Ready(Err(err)) => {
                                     self.release_buf();
@@ -4839,6 +4900,7 @@ async fn relay_plain_tcp_with_reply(
     let downlink_cap = preferred_downlink_cap(&*stream);
     if !pending.is_empty() {
         origin.write_all(&pending).await?;
+        origin.flush().await?;
     }
     let mut stream = CoalescingWriter::new(stream, reply);
     copy_bidirectional_with_timeouts(
@@ -5606,6 +5668,7 @@ async fn relay_sniffed_tcp_level(
         }
         if !leftover_pending.is_empty() {
             origin.write_all(&leftover_pending).await?;
+            origin.flush().await?;
         }
         let idle = policy.conn_idle_timeout();
         let uplink_cap = preferred_uplink_cap(&**origin.inner());
@@ -6124,5 +6187,201 @@ mod stealth_resilience_tests {
             "unexpected err: {err2}"
         );
         assert_eq!(started2.elapsed(), Duration::from_secs(10));
+    }
+
+    /// CRIT-6 regression: a writer that buffers tail bytes (like `TlsStream::tail_plain`)
+    /// until `flush()` must never deadlock when `pending` is written and flushed before
+    /// `copy_bidirectional_with_timeouts` and the client awaits the origin's reply.
+    #[tokio::test]
+    async fn buffered_writer_pre_relay_flush_and_copy_bidirectional_no_deadlock() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct TailBufferedWriter<W> {
+            inner: W,
+            pending: Vec<u8>,
+            hold_tail: usize,
+        }
+        impl<W: AsyncRead + Unpin> AsyncRead for TailBufferedWriter<W> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_read(cx, buf)
+            }
+        }
+        impl<W: AsyncWrite + Unpin> AsyncWrite for TailBufferedWriter<W> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                self.pending.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                let this = &mut *self;
+                while !this.pending.is_empty() {
+                    match Pin::new(&mut this.inner).poll_write(cx, &this.pending) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(std::io::Error::from(
+                                std::io::ErrorKind::WriteZero,
+                            )));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            this.pending.drain(..n);
+                        }
+                        Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                let _ = this.hold_tail;
+                Pin::new(&mut this.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                match self.as_mut().poll_flush(cx) {
+                    Poll::Ready(Ok(())) => Pin::new(&mut self.inner).poll_shutdown(cx),
+                    other => other,
+                }
+            }
+        }
+
+        let (mut client, mut relay_client) = tokio::io::duplex(64 * 1024);
+        let (relay_origin_raw, mut origin) = tokio::io::duplex(64 * 1024);
+        let mut relay_origin = TailBufferedWriter {
+            inner: relay_origin_raw,
+            pending: Vec::new(),
+            hold_tail: 68,
+        };
+
+        let request = vec![0x41u8; 65_536];
+        let relay = tokio::spawn(async move {
+            relay_origin.write_all(&request).await?;
+            relay_origin.flush().await?;
+            copy_bidirectional_with_timeouts(
+                &mut relay_client,
+                &mut relay_origin,
+                RELAY_BUFFER,
+                RELAY_BUFFER,
+                half_close::Progress::default(),
+                Duration::from_secs(2),
+                Duration::from_secs(2),
+                Duration::from_secs(5),
+            )
+            .await
+        });
+
+        let origin_task = tokio::spawn(async move {
+            let mut got = vec![0u8; 65_536];
+            origin.read_exact(&mut got).await?;
+            assert!(got.iter().all(|&b| b == 0x41));
+            origin.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await?;
+            origin.shutdown().await?;
+            Ok::<_, std::io::Error>(())
+        });
+
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        assert_eq!(resp, b"HTTP/1.1 200 OK\r\n\r\n");
+        client.shutdown().await.unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), relay)
+            .await
+            .expect("relay must not deadlock waiting for flush")
+            .unwrap()
+            .unwrap();
+        origin_task.await.unwrap().unwrap();
+    }
+
+    /// MED-2 regression: draining a buffered chunk through a rate-limited writer
+    /// after one half finishes must record write progress in `burst` so the
+    /// post-FIN timer does not prematurely time out an active drain.
+    #[tokio::test(start_paused = true)]
+    async fn copy_bidirectional_records_write_progress_during_post_fin_drain() {
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct SlowWriter {
+            written: Vec<u8>,
+            step: usize,
+            delay: Duration,
+            sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+        }
+        impl AsyncRead for SlowWriter {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut tokio::io::ReadBuf<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                // Immediately EOF on reverse direction so post_fin_timer arms.
+                Poll::Ready(Ok(()))
+            }
+        }
+        impl AsyncWrite for SlowWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.sleep.is_none() {
+                    self.sleep = Some(Box::pin(tokio::time::sleep(self.delay)));
+                }
+                if let Some(sleep) = self.sleep.as_mut() {
+                    match sleep.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(()) => self.sleep = None,
+                    }
+                }
+                let n = buf.len().min(self.step);
+                self.written.extend_from_slice(&buf[..n]);
+                Poll::Ready(Ok(n))
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let (mut client, mut relay_client) = tokio::io::duplex(64 * 1024);
+        let payload = vec![0x7Bu8; 16 * 1024];
+        client.write_all(&payload).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut slow = SlowWriter {
+            written: Vec::new(),
+            step: 2048,
+            delay: Duration::from_millis(400),
+            sleep: None,
+        };
+        // 8 writes * 400ms = 3.2s > uplink_only_timeout (1s); must succeed
+        // because each write advances `burst` and resets `post_fin_last`.
+        copy_bidirectional_with_timeouts(
+            &mut relay_client,
+            &mut slow,
+            64 * 1024,
+            64 * 1024,
+            half_close::Progress::default(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("active slow write drain must not prematurely time out");
+        assert_eq!(slow.written.len(), payload.len());
     }
 }

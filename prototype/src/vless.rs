@@ -20,6 +20,10 @@ pub const VERSION: u8 = 0;
 pub fn parse_uuid(input: &str) -> Result<uuid::Uuid> {
     if let Some((prefix, suffix)) = input.rsplit_once(':') {
         if suffix.len() == 4 {
+            ensure!(
+                suffix.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid UUID route suffix: expected four hex digits"
+            );
             let b0 = u8::from_str_radix(&suffix[0..2], 16).map_err(|_| {
                 anyhow::anyhow!("invalid UUID route suffix: expected four hex digits")
             })?;
@@ -105,6 +109,7 @@ impl VlessAddons {
             input = &input[n..];
             let field_num = tag >> 3;
             let wire_type = tag & 0x07;
+            ensure!(field_num != 0, "invalid protobuf field number 0");
             match (field_num, wire_type) {
                 (1, 2) => {
                     let (len, n) = read_varint(input)?;
@@ -155,6 +160,7 @@ fn read_varint(input: &[u8]) -> Result<(u64, usize)> {
     let mut val = 0u64;
     let mut shift = 0u32;
     for (i, &b) in input.iter().enumerate().take(10) {
+        ensure!(i < 9 || b <= 1, "protobuf varint overflow");
         val |= u64::from(b & 0x7f) << shift;
         if b & 0x80 == 0 {
             return Ok((val, i + 1));
@@ -300,8 +306,14 @@ pub fn put_target(bytes: &mut Vec<u8>, target: &Target) {
             bytes.extend_from_slice(&ip.octets());
         }
         Host::Name(name) => {
-            bytes.extend_from_slice(&[2, name.len() as u8]);
-            bytes.extend_from_slice(name.as_bytes());
+            debug_assert!(
+                name.len() <= u8::MAX as usize,
+                "VLESS domain length {} exceeds 255 bytes",
+                name.len()
+            );
+            let len = name.len().min(u8::MAX as usize);
+            bytes.extend_from_slice(&[2, len as u8]);
+            bytes.extend_from_slice(&name.as_bytes()[..len]);
         }
         Host::Ip(IpAddr::V6(ip)) => {
             bytes.push(3);
@@ -458,6 +470,36 @@ mod tests {
         // Non-4-char suffix falls back to parsing full string as-is (which fails here)
         assert!(parse_uuid(&format!("{base_str}:123")).is_err());
         assert!(parse_uuid(&format!("{base_str}:12345")).is_err());
+
+        // Multi-byte UTF-8 4-byte suffixes must error cleanly instead of panicking on char boundary.
+        assert!(parse_uuid("example:😀").is_err());
+        assert!(parse_uuid(&format!("{base_str}:a€")).is_err());
+        // Leading '+' must not be accepted by u8::from_str_radix.
+        assert!(parse_uuid(&format!("{base_str}:+1+2")).is_err());
+    }
+
+    #[test]
+    fn addons_protobuf_rejects_field_zero_and_varint_overflow() {
+        // Field number 0 with varint wire type (tag = 0x00) must be rejected.
+        assert!(VlessAddons::decode_protobuf(&[0x00, 0x01]).is_err());
+        // Field number 0 with length-delimited wire type (tag = 0x02) must be rejected.
+        assert!(VlessAddons::decode_protobuf(&[0x02, 0x00]).is_err());
+
+        // Valid 10-byte u64::MAX varint (field 3, wire type 0 -> tag = 0x18).
+        let mut valid_max = vec![0x18];
+        valid_max.extend([0xff; 9]);
+        valid_max.push(0x01);
+        assert!(VlessAddons::decode_protobuf(&valid_max).is_ok());
+
+        // Overflowing 10th byte (0x02) must be rejected.
+        let mut overflow = vec![0x18];
+        overflow.extend([0xff; 9]);
+        overflow.push(0x02);
+        assert!(VlessAddons::decode_protobuf(&overflow).is_err());
+
+        // Valid field 1 (flow) still decodes.
+        let flow = VlessAddons::decode_protobuf(&[0x0a, 0x04, b't', b'e', b's', b't']).unwrap();
+        assert_eq!(flow.flow, "test");
     }
 
     #[test]

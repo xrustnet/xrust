@@ -191,7 +191,7 @@ impl FinalMask {
                     |list: Vec<Range>, one| if list.is_empty() { vec![one] } else { list };
                 let lengths = or_single(settings.lengths, settings.length);
                 ensure!(
-                    lengths.last().is_some_and(|last| last.from > 0),
+                    !lengths.is_empty() && lengths.iter().all(|r| r.from > 0),
                     "fragment length cannot be 0"
                 );
                 fragments.push(FragmentMask {
@@ -223,12 +223,15 @@ impl FragmentMask {
         }
         let end = 5 + usize::from(u16::from_be_bytes([first[3], first[4]]));
         let data = first.get(5..end)?;
+        if data.is_empty() {
+            return None;
+        }
         let limit = self.max_split.random();
         let mut records = Vec::new();
         let mut from = 0;
         loop {
             let range = self.lengths[records.len().min(self.lengths.len() - 1)];
-            let mut to = from + range.random();
+            let mut to = from + range.random().max(1);
             if to > data.len() || limit > 0 && records.len() + 1 >= limit {
                 to = data.len();
             }
@@ -340,6 +343,27 @@ impl Fragment {
                 .any(|f| f.target != PacketTarget::TlsHello)
     }
 
+    /// Returns true if an inbound TCP connection needs a `MaskedTcpStream`
+    /// wrapper after synchronous checks (`permits_peer` for `filter`, and
+    /// `read_finalmask_proxy_header` when `proxy_already_read` is true).
+    ///
+    /// Avoiding a no-op `MaskedTcpStream` wrapper preserves the concrete
+    /// `TcpStream` type so downstream kTLS and Vision splice fast paths stay
+    /// active.
+    pub fn needs_inbound_stream_wrapper(&self, proxy_already_read: bool) -> bool {
+        let has_active_mask = self.masks.masks().iter().any(|m| match m {
+            TcpMask::Filter(_) => false,
+            TcpMask::ProxyProtocol(_) => !proxy_already_read,
+            _ => true,
+        });
+        has_active_mask
+            || self.fragments.len() > 1
+            || self
+                .fragments
+                .iter()
+                .any(|f| f.target != PacketTarget::TlsHello)
+    }
+
     /// Whether the pipeline contains a `proxy-protocol` mask.
     pub fn has_proxy_protocol(&self) -> bool {
         self.masks
@@ -385,9 +409,11 @@ impl Fragment {
             pipeline: self.clone(),
             session,
             write_count: 0,
-            queue: VecDeque::new(),
-            sleep: None,
-            pending_write_len: None,
+            hs_queue: VecDeque::new(),
+            hs_sleep: None,
+            hs_drain_needed: false,
+            write_queue: VecDeque::new(),
+            write_sleep: None,
             read_decoded: Vec::new(),
             read_pos: 0,
             read_scratch: Vec::new(),
@@ -438,11 +464,17 @@ pub struct MaskedTcpStream<S> {
     /// Preambles and codecs of the non-`fragment` masks.
     session: TcpSession,
     write_count: usize,
-    /// Queued `(chunk, offset, delay_after)` segments waiting to be flushed to `inner`.
-    queue: VecDeque<(Vec<u8>, usize, Duration)>,
-    sleep: Option<Pin<Box<tokio::time::Sleep>>>,
-    /// Length of the in-flight `poll_write` buffer currently draining from `queue`.
-    pending_write_len: Option<usize>,
+    /// Queued `(chunk, offset, delay_after)` preamble/handshake segments.
+    /// Kept separate from payload writes so `poll_handshake` on the read half
+    /// never drains payload buffers or steals the write half's readiness waker.
+    hs_queue: VecDeque<(Vec<u8>, usize, Duration)>,
+    hs_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// True while handshake-driven segments/delays remain in `hs_queue`/`hs_sleep`.
+    hs_drain_needed: bool,
+    /// Queued `(chunk, offset, delay_after)` fragmented payload segments owned
+    /// exclusively by the write half.
+    write_queue: VecDeque<(Vec<u8>, usize, Duration)>,
+    write_sleep: Option<Pin<Box<tokio::time::Sleep>>>,
     read_decoded: Vec<u8>,
     read_pos: usize,
     read_scratch: Vec<u8>,
@@ -458,9 +490,9 @@ pub struct MaskedTcpStream<S> {
     /// A terminal error (decode failure, failed handshake, EOF in the middle
     /// of one), reported once the last handshake writes went out.
     failure: Option<(io::ErrorKind, String)>,
-    /// Wakers of a read / write parked in the handshake: both halves drive it
-    /// (a write may need the peer's reply first), so progress made by one
-    /// wakes the other.
+    /// Wakers of a read / write parked in the handshake or drain: both halves
+    /// drive the handshake (a write may need the peer's reply first), so
+    /// progress made by one wakes the other.
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
 }
@@ -520,15 +552,18 @@ impl<S> MaskedTcpStream<S> {
             return;
         }
         let preamble = self.session.take_preamble();
-        self.queue
+        self.hs_queue
             .extend(preamble.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
     }
 
     /// Queues what the handshake wrote since the last call.
     fn collect_handshake_writes(&mut self) {
         let writes = self.session.take_handshake_writes();
-        self.queue
-            .extend(writes.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
+        if !writes.is_empty() {
+            self.hs_drain_needed = true;
+            self.hs_queue
+                .extend(writes.into_iter().map(|(bytes, delay)| (bytes, 0, delay)));
+        }
     }
 
     fn fail(&mut self, kind: io::ErrorKind, msg: impl Into<String>) {
@@ -628,55 +663,180 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MaskedTcpStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> MaskedTcpStream<S> {
-    fn poll_drain(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        loop {
-            if let Some(sleep) = &mut self.sleep {
-                ready!(sleep.as_mut().poll(cx));
-                self.sleep = None;
+    /// Drains preamble/handshake segments (`hs_queue`/`hs_sleep`) only.
+    ///
+    /// Never touches `write_queue` or `write_buf`, so calling this from the
+    /// read half during a server `proxy-protocol` header read cannot steal the
+    /// write half's readiness waker when no handshake writes are pending.
+    /// Whenever both halves contend on `hs_queue`/`hs_sleep`, progress or
+    /// completion wakes the other half's saved waker.
+    fn poll_drain_handshake(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        write_half: bool,
+    ) -> Poll<io::Result<()>> {
+        if self.hs_queue.is_empty() && self.hs_sleep.is_none() {
+            self.hs_drain_needed = false;
+            return Poll::Ready(Ok(()));
+        }
+        let mut made_progress = false;
+        let polled = 'drain: loop {
+            if let Some(sleep) = &mut self.hs_sleep {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => {
+                        self.hs_sleep = None;
+                        made_progress = true;
+                    }
+                    Poll::Pending => break 'drain Poll::Pending,
+                }
             }
-            let Some((bytes, pos, delay)) = self.queue.front_mut() else {
-                break;
+            let Some((bytes, pos, delay)) = self.hs_queue.front_mut() else {
+                break 'drain Poll::Ready(Ok(()));
             };
             while *pos < bytes.len() {
-                let n = ready!(Pin::new(&mut self.inner).poll_write(cx, &bytes[*pos..]))?;
-                if n == 0 {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::WriteZero,
-                        "write zero byte in MaskedTcpStream",
-                    )));
+                match Pin::new(&mut self.inner).poll_write(cx, &bytes[*pos..]) {
+                    Poll::Ready(Ok(0)) => {
+                        break 'drain Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero byte in MaskedTcpStream",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => {
+                        *pos += n;
+                        made_progress = true;
+                    }
+                    Poll::Ready(Err(err)) => break 'drain Poll::Ready(Err(err)),
+                    Poll::Pending => break 'drain Poll::Pending,
                 }
-                *pos += n;
             }
             let d = *delay;
             if !d.is_zero() {
                 // The bytes before a delay go out before it starts.
-                ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+                match Pin::new(&mut self.inner).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(err)) => break 'drain Poll::Ready(Err(err)),
+                    Poll::Pending => break 'drain Poll::Pending,
+                }
             }
-            self.queue.pop_front();
+            self.hs_queue.pop_front();
+            made_progress = true;
             if !d.is_zero() {
-                self.sleep = Some(Box::pin(tokio::time::sleep(d)));
+                self.hs_sleep = Some(Box::pin(tokio::time::sleep(d)));
+            }
+        };
+        if self.hs_queue.is_empty() && self.hs_sleep.is_none() {
+            self.hs_drain_needed = false;
+        }
+        if polled.is_pending() {
+            let slot = if write_half {
+                &mut self.write_waker
+            } else {
+                &mut self.read_waker
+            };
+            *slot = Some(cx.waker().clone());
+        } else {
+            let slot = if write_half {
+                &mut self.write_waker
+            } else {
+                &mut self.read_waker
+            };
+            *slot = None;
+        }
+        if made_progress || polled.is_ready() {
+            let other = if write_half {
+                &mut self.read_waker
+            } else {
+                &mut self.write_waker
+            };
+            if let Some(w) = other.take() {
+                w.wake();
             }
         }
-        while self.write_pos < self.write_buf.len() {
-            let n = ready!(
-                Pin::new(&mut self.inner).poll_write(cx, &self.write_buf[self.write_pos..])
-            )?;
-            if n == 0 {
-                return Poll::Ready(Err(io::Error::new(
-                    io::ErrorKind::WriteZero,
-                    "write zero byte in MaskedTcpStream",
-                )));
+        polled
+    }
+
+    /// Drains payload buffers (`write_queue`/`write_sleep` and `write_buf`).
+    /// Only invoked by the write half.
+    fn poll_drain_payload(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        let polled = 'drain: loop {
+            if let Some(sleep) = &mut self.write_sleep {
+                match sleep.as_mut().poll(cx) {
+                    Poll::Ready(()) => self.write_sleep = None,
+                    Poll::Pending => break 'drain Poll::Pending,
+                }
             }
-            self.write_pos += n;
-        }
-        if !self.write_buf.is_empty() {
-            self.write_buf.clear();
-            self.write_pos = 0;
-            if self.write_buf.capacity() > WRITE_BUF_KEEP {
-                self.write_buf = Vec::new();
+            let Some((bytes, pos, delay)) = self.write_queue.front_mut() else {
+                break 'drain Poll::Ready(Ok(()));
+            };
+            while *pos < bytes.len() {
+                match Pin::new(&mut self.inner).poll_write(cx, &bytes[*pos..]) {
+                    Poll::Ready(Ok(0)) => {
+                        break 'drain Poll::Ready(Err(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "write zero byte in MaskedTcpStream",
+                        )));
+                    }
+                    Poll::Ready(Ok(n)) => *pos += n,
+                    Poll::Ready(Err(err)) => break 'drain Poll::Ready(Err(err)),
+                    Poll::Pending => break 'drain Poll::Pending,
+                }
             }
+            let d = *delay;
+            if !d.is_zero() {
+                // The bytes before a delay go out before it starts.
+                match Pin::new(&mut self.inner).poll_flush(cx) {
+                    Poll::Ready(Ok(())) => {}
+                    Poll::Ready(Err(err)) => break 'drain Poll::Ready(Err(err)),
+                    Poll::Pending => break 'drain Poll::Pending,
+                }
+            }
+            self.write_queue.pop_front();
+            if !d.is_zero() {
+                self.write_sleep = Some(Box::pin(tokio::time::sleep(d)));
+            }
+        };
+        let polled = match polled {
+            Poll::Ready(Ok(())) => {
+                let mut res = Poll::Ready(Ok(()));
+                while self.write_pos < self.write_buf.len() {
+                    match Pin::new(&mut self.inner)
+                        .poll_write(cx, &self.write_buf[self.write_pos..])
+                    {
+                        Poll::Ready(Ok(0)) => {
+                            res = Poll::Ready(Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "write zero byte in MaskedTcpStream",
+                            )));
+                            break;
+                        }
+                        Poll::Ready(Ok(n)) => self.write_pos += n,
+                        Poll::Ready(Err(err)) => {
+                            res = Poll::Ready(Err(err));
+                            break;
+                        }
+                        Poll::Pending => {
+                            res = Poll::Pending;
+                            break;
+                        }
+                    }
+                }
+                if matches!(res, Poll::Ready(Ok(()))) && !self.write_buf.is_empty() {
+                    self.write_buf.clear();
+                    self.write_pos = 0;
+                    if self.write_buf.capacity() > WRITE_BUF_KEEP {
+                        self.write_buf = Vec::new();
+                    }
+                }
+                res
+            }
+            other => other,
+        };
+        if polled.is_pending() {
+            self.write_waker = Some(cx.waker().clone());
+        } else {
+            self.write_waker = None;
         }
-        Poll::Ready(Ok(()))
+        polled
     }
 }
 
@@ -689,8 +849,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
         self.failure.is_some()
             || self.session.handshake_pending()
             || (!write_half && self.session.proxy_header_pending())
-            // Handshake writes a read produced (its last item was a write).
-            || (!write_half && self.pending_write_len.is_none() && !self.queue.is_empty())
+            || self.hs_drain_needed
     }
 
     /// Brings the connection to a state where payload can flow: starts the
@@ -708,21 +867,28 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
         let mut progress = false;
         let polled = loop {
             self.start();
+            if !self.hs_queue.is_empty() || self.hs_sleep.is_some() {
+                self.hs_drain_needed = true;
+            }
             if self.session.handshake_failed() {
                 self.fail(
                     io::ErrorKind::InvalidData,
                     "finalmask: header-custom handshake failed",
                 );
             }
-            let had_queue = !self.queue.is_empty();
-            progress |= had_queue;
-            match self.poll_drain(cx) {
-                Poll::Ready(Ok(())) => {}
+            let had_hs = !self.hs_queue.is_empty() || self.hs_sleep.is_some();
+            match self.poll_drain_handshake(cx, write_half) {
+                Poll::Ready(Ok(())) => {
+                    progress |= had_hs;
+                }
                 Poll::Pending => break Poll::Pending,
                 Poll::Ready(Err(error)) => {
                     // The queue may still hold handshake writes. They cannot
                     // be delivered after this I/O error, so remember the
                     // failure and wake the other half before returning it.
+                    self.hs_queue.clear();
+                    self.hs_sleep = None;
+                    self.hs_drain_needed = false;
                     self.fail(error.kind(), error.to_string());
                     let _ = Pin::new(&mut self.inner).poll_flush(cx);
                     break Poll::Ready(Err(error));
@@ -818,11 +984,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.apply_addrs();
-        if let Some(len) = this.pending_write_len {
-            ready!(this.poll_drain(cx))?;
-            this.pending_write_len = None;
-            return Poll::Ready(Ok(len));
-        }
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -830,11 +991,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         if this.needs_handshake(true) {
             ready!(this.poll_handshake(cx, true))?;
         }
-        ready!(this.poll_drain(cx))?;
+        // Drain any pending preamble/handshake or prior buffered payload first
+        // so cancellation of this `poll_write` never drops or miscounts `buf`.
         this.start();
-        this.write_count += 1;
-        let count = this.write_count;
+        ready!(this.poll_drain_handshake(cx, true))?;
+        ready!(this.poll_drain_payload(cx))?;
 
+        let next_count = this.write_count + 1;
         let has_codecs = this.session.has_codecs();
         if has_codecs {
             if this.write_buf.capacity() == 0 {
@@ -855,12 +1018,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
 
         let mut handled = false;
         for frag in &this.pipeline.fragments {
-            if frag.applies_to_write(count) {
+            if frag.applies_to_write(next_count) {
                 match frag.target {
                     PacketTarget::TlsHello => {
                         if let Some((records, rest)) = frag.records(wire_buf) {
                             if frag.delays.len() == 1 && frag.delays[0].to == 0 {
-                                this.queue.push_back((records.concat(), 0, Duration::ZERO));
+                                this.write_queue
+                                    .push_back((records.concat(), 0, Duration::ZERO));
                             } else {
                                 for (idx, rec) in records.into_iter().enumerate() {
                                     let dr = frag.delays[idx.min(frag.delays.len() - 1)];
@@ -869,11 +1033,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
                                     } else {
                                         Duration::ZERO
                                     };
-                                    this.queue.push_back((rec, 0, d));
+                                    this.write_queue.push_back((rec, 0, d));
                                 }
                             }
                             if !rest.is_empty() {
-                                this.queue.push_back((rest.to_vec(), 0, Duration::ZERO));
+                                this.write_queue
+                                    .push_back((rest.to_vec(), 0, Duration::ZERO));
                             }
                             handled = true;
                             break;
@@ -881,7 +1046,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
                     }
                     PacketTarget::All | PacketTarget::Range { .. } => {
                         for (chunk, delay) in frag.split_raw(wire_buf) {
-                            this.queue.push_back((chunk.to_vec(), 0, delay));
+                            this.write_queue.push_back((chunk.to_vec(), 0, delay));
                         }
                         handled = true;
                         break;
@@ -891,28 +1056,40 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         }
 
         if handled {
+            this.write_count = next_count;
             if has_codecs {
                 this.write_buf.clear();
                 this.write_pos = 0;
             }
         } else if !has_codecs {
-            if this.queue.is_empty() {
-                let written = Pin::new(&mut this.inner).poll_write(cx, buf);
-                if !matches!(written, Poll::Ready(Ok(_))) {
-                    // Nothing was accepted: the retry is the same Go-level Write.
-                    this.write_count -= 1;
+            let written = Pin::new(&mut this.inner).poll_write(cx, buf);
+            match &written {
+                Poll::Ready(Ok(_)) => {
+                    this.write_count = next_count;
+                    this.write_waker = None;
                 }
-                return written;
+                Poll::Pending => {
+                    this.write_waker = Some(cx.waker().clone());
+                }
+                Poll::Ready(Err(_)) => {
+                    this.write_waker = None;
+                }
             }
-            this.queue.push_back((buf.to_vec(), 0, Duration::ZERO));
+            return written;
+        } else {
+            this.write_count = next_count;
         }
 
-        match this.poll_drain(cx)? {
-            Poll::Ready(()) => Poll::Ready(Ok(buf.len())),
+        // `buf` is now buffered in `write_queue` or `write_buf`. Drain as much
+        // as `inner` accepts immediately; any remainder is flushed by the next
+        // `poll_write`, `poll_flush`, or `poll_shutdown`.
+        match this.poll_drain_payload(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len())),
             Poll::Pending => {
-                this.pending_write_len = Some(buf.len());
-                Poll::Pending
+                this.write_waker = None;
+                Poll::Ready(Ok(buf.len()))
             }
+            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
         }
     }
 
@@ -927,11 +1104,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
         this.apply_addrs();
-        if let Some(len) = this.pending_write_len {
-            ready!(this.poll_drain(cx))?;
-            this.pending_write_len = None;
-            return Poll::Ready(Ok(len));
-        }
         let total_len: usize = bufs.iter().map(|b| b.len()).sum();
         if total_len == 0 {
             return Poll::Ready(Ok(0));
@@ -939,8 +1111,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         if this.needs_handshake(true) {
             ready!(this.poll_handshake(cx, true))?;
         }
-        ready!(this.poll_drain(cx))?;
         this.start();
+        ready!(this.poll_drain_handshake(cx, true))?;
+        ready!(this.poll_drain_payload(cx))?;
+
         let next_count = this.write_count + 1;
         let frag_applies = this
             .pipeline
@@ -949,16 +1123,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
             .any(|f| f.applies_to_write(next_count));
 
         let has_codecs = this.session.has_codecs();
-        // Direct vectored passthrough when no codecs, no active fragment rule,
-        // and no queued preamble/handshake bytes remain.
-        if !has_codecs && !frag_applies && this.queue.is_empty() {
+        // Direct vectored passthrough when no codecs and no active fragment rule.
+        if !has_codecs && !frag_applies {
             if this.write_buf.capacity() > 0 {
                 release_mask_buf(&mut this.write_buf);
                 this.write_pos = 0;
             }
             let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
-            if matches!(written, Poll::Ready(Ok(_))) {
-                this.write_count = next_count;
+            match &written {
+                Poll::Ready(Ok(_)) => {
+                    this.write_count = next_count;
+                    this.write_waker = None;
+                }
+                Poll::Pending => {
+                    this.write_waker = Some(cx.waker().clone());
+                }
+                Poll::Ready(Err(_)) => {
+                    this.write_waker = None;
+                }
             }
             return written;
         }
@@ -972,7 +1154,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         // Codec-only multi-slice write: encode each slice directly into
         // `write_buf` without an extra staging allocation.
         if has_codecs && !frag_applies {
-            this.write_count = next_count;
             if this.write_buf.capacity() == 0 {
                 this.write_buf = take_mask_buf(total_len.min(READ_SCRATCH_MAX));
             } else {
@@ -987,17 +1168,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
                     }
                 }
             }
-            return match this.poll_drain(cx)? {
-                Poll::Ready(()) => Poll::Ready(Ok(total_len)),
+            this.write_count = next_count;
+            return match this.poll_drain_payload(cx) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(total_len)),
                 Poll::Pending => {
-                    this.pending_write_len = Some(total_len);
-                    Poll::Pending
+                    this.write_waker = None;
+                    Poll::Ready(Ok(total_len))
                 }
+                Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
             };
         }
 
-        // Fragmented or queued-preamble multi-slice write: coalesce once so
-        // `frag.records` / `split_raw` sees the full write payload.
+        // Fragmented multi-slice write: coalesce once so `frag.records` /
+        // `split_raw` sees the full write payload.
         let mut combined = Vec::with_capacity(total_len);
         for slice in bufs {
             combined.extend_from_slice(slice);
@@ -1006,17 +1189,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_drain(cx))?;
+        ready!(self.poll_drain_handshake(cx, true))?;
+        ready!(self.poll_drain_payload(cx))?;
         release_mask_buf(&mut self.write_buf);
         self.write_pos = 0;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        let polled = Pin::new(&mut self.inner).poll_flush(cx);
+        if polled.is_pending() {
+            self.write_waker = Some(cx.waker().clone());
+        } else {
+            self.write_waker = None;
+        }
+        polled
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_drain(cx))?;
+        ready!(self.poll_drain_handshake(cx, true))?;
+        ready!(self.poll_drain_payload(cx))?;
         release_mask_buf(&mut self.write_buf);
         self.write_pos = 0;
-        Pin::new(&mut self.inner).poll_shutdown(cx)
+        let polled = Pin::new(&mut self.inner).poll_shutdown(cx);
+        if polled.is_pending() {
+            self.write_waker = Some(cx.waker().clone());
+        } else {
+            self.write_waker = None;
+        }
+        polled
     }
 }
 
@@ -1373,6 +1570,7 @@ mod tests {
         masked.write_all(b"abcd").await.unwrap();
         assert_eq!(masked.inner.writes, [b"abcd".to_vec()]);
         masked.write_all(b"wxyz").await.unwrap();
+        masked.flush().await.unwrap();
         assert!(masked.inner.writes.len() > 2, "{:?}", masked.inner.writes);
     }
 
@@ -1787,5 +1985,243 @@ mod handshake_tests {
                 .is_err()
         );
         assert!(compile(serde_json::json!([{"type": "proxy-protocol"}])).is_ok());
+    }
+
+    #[test]
+    fn needs_inbound_stream_wrapper_skips_noop_proxy_and_filter() {
+        let pp_only = pipeline(serde_json::json!([{"type": "proxy-protocol"}]));
+        assert!(pp_only.needs_stream_wrapper());
+        assert!(pp_only.needs_inbound_stream_wrapper(false));
+        assert!(!pp_only.needs_inbound_stream_wrapper(true));
+
+        let filter_only = pipeline(serde_json::json!([
+            {"type": "filter", "settings": {"allowedSourceIPs": ["127.0.0.1/32"]}}
+        ]));
+        assert!(!filter_only.needs_stream_wrapper());
+        assert!(!filter_only.needs_inbound_stream_wrapper(false));
+        assert!(!filter_only.needs_inbound_stream_wrapper(true));
+
+        let filter_and_pp = pipeline(serde_json::json!([
+            {"type": "filter", "settings": {"allowedSourceIPs": ["127.0.0.1/32"]}},
+            {"type": "proxy-protocol"}
+        ]));
+        assert!(filter_and_pp.needs_stream_wrapper());
+        assert!(filter_and_pp.needs_inbound_stream_wrapper(false));
+        assert!(!filter_and_pp.needs_inbound_stream_wrapper(true));
+
+        // Single tlshello fragment + proxy-protocol: once PROXY header is read,
+        // TlsStream applies the tlshello fragment directly without MaskedTcpStream.
+        let tlshello_and_pp = pipeline(serde_json::json!([
+            {"type": "fragment", "settings": {"packets": "tlshello", "length": "10-20"}},
+            {"type": "proxy-protocol"}
+        ]));
+        assert!(tlshello_and_pp.needs_stream_wrapper());
+        assert!(tlshello_and_pp.needs_inbound_stream_wrapper(false));
+        assert!(!tlshello_and_pp.needs_inbound_stream_wrapper(true));
+
+        // Non-tlshello fragments still require MaskedTcpStream after PROXY header read.
+        for packets in ["1-2", ""] {
+            let frag_and_pp = pipeline(serde_json::json!([
+                {"type": "fragment", "settings": {"packets": packets, "length": "10-20"}},
+                {"type": "proxy-protocol"}
+            ]));
+            assert!(frag_and_pp.needs_inbound_stream_wrapper(false));
+            assert!(frag_and_pp.needs_inbound_stream_wrapper(true));
+        }
+
+        // Active stream masks (noise, sudoku, header-custom, header/http, header/dns)
+        // still require MaskedTcpStream even after PROXY header read.
+        for extra in [
+            serde_json::json!({"type": "noise", "settings": {"noise": [{"packet": "NN"}]}}),
+            serde_json::json!({"type": "sudoku", "settings": {"password": "pw"}}),
+            serde_json::json!({"type": "header-custom", "settings": {
+                "clients": [[{"type": "str", "packet": "HI"}]]
+            }}),
+            serde_json::json!({"type": "header/http", "settings": {}}),
+            serde_json::json!({"type": "header/dns", "settings": {}}),
+        ] {
+            let stacked = pipeline(serde_json::json!([extra, {"type": "proxy-protocol"}]));
+            assert!(stacked.needs_inbound_stream_wrapper(false));
+            assert!(stacked.needs_inbound_stream_wrapper(true));
+        }
+    }
+
+    #[test]
+    fn fragment_rejects_zero_min_length_and_never_emits_empty_tls_record() {
+        for bad in [
+            serde_json::json!({"packets": "tlshello", "length": "0-10"}),
+            serde_json::json!({"packets": "tlshello", "lengths": ["0-10", "10-20"]}),
+            serde_json::json!({"packets": "tlshello", "lengths": ["10-20", "0-10"]}),
+            serde_json::json!({"packets": "tlshello", "lengths": ["0", "5-10"]}),
+        ] {
+            let mask: FinalMask = serde_json::from_value(serde_json::json!({
+                "tcp": [{"type": "fragment", "settings": bad}]
+            }))
+            .unwrap();
+            assert!(
+                mask.compile().is_err(),
+                "expected compile error for zero-min fragment lengths: {bad}"
+            );
+        }
+
+        // Defense in depth: even if FragmentMask is constructed directly with 0-0,
+        // `records()` clamps to at least 1 byte per emitted TLS record.
+        let fm = FragmentMask {
+            target: PacketTarget::TlsHello,
+            lengths: vec![Range { from: 0, to: 0 }],
+            delays: vec![Range { from: 0, to: 0 }],
+            max_split: Range { from: 0, to: 0 },
+        };
+        let body = b"hello-tls";
+        let mut rec = vec![22, 3, 1, 0, body.len() as u8];
+        rec.extend_from_slice(body);
+        let (records, rest) = fm.records(&rec).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(records.len(), body.len());
+        assert!(
+            records.iter().all(|r| u16::from_be_bytes([r[3], r[4]]) > 0),
+            "0-length TLS record emitted: {records:?}"
+        );
+        let reassembled: Vec<u8> = records.iter().flat_map(|r| &r[5..]).copied().collect();
+        assert_eq!(reassembled, body);
+
+        // An input record with 0-byte handshake payload is not split into a 0-length record.
+        assert!(fm.records(&[22, 3, 1, 0, 0, 99]).is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_poll_write_followed_by_flush_and_smaller_write_preserves_data() {
+        // Tiny duplex triggers backpressure (`Poll::Pending`) while draining codec `write_buf`.
+        let p = pipeline(serde_json::json!([
+            {"type": "sudoku", "settings": {"password": "cancel-test"}}
+        ]));
+        let (c_io, s_io) = tokio::io::duplex(32);
+        let mut client = p.wrap(c_io, false);
+        let mut server = p.wrap(s_io, true);
+
+        let big: Vec<u8> = (0..512).map(|i| (i & 0xff) as u8).collect();
+        let cancelled_buf = vec![0xAAu8; 256];
+        let small = b"tiny-tail!";
+
+        // 1. Write `big`: accepted into `write_buf`, partially drained, remainder stays buffered.
+        client.write_all(&big).await.unwrap();
+
+        // 2. Start a second `poll_write` that parks in `Poll::Pending` waiting for `big` to drain,
+        //    then cancel it (drop the future).
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            let polled = Pin::new(&mut client).poll_write(&mut cx, &cancelled_buf);
+            assert!(
+                polled.is_pending(),
+                "second write must be Pending while duplex is full"
+            );
+        }
+
+        // 3. Flush (draining `big`) while the server concurrently reads, then write `small`.
+        let expected_after_flush = {
+            let mut v = big.clone();
+            v.extend_from_slice(small);
+            v
+        };
+        let (phase2_tx, phase2_rx) = tokio::sync::oneshot::channel::<()>();
+        let s_task = tokio::spawn(async move {
+            let mut got = vec![0u8; expected_after_flush.len()];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, expected_after_flush);
+
+            // Wait until the client has filled the duplex and cancelled a pending write.
+            phase2_rx.await.unwrap();
+
+            // Second phase: cancelled write followed DIRECTLY by smaller write (no flush).
+            let mut got2 = vec![0u8; 512 + 5];
+            server.read_exact(&mut got2).await.unwrap();
+            got2
+        });
+
+        timed(client.flush()).await.unwrap();
+        timed(client.write_all(small)).await.unwrap();
+        timed(client.flush()).await.unwrap();
+
+        // 4. Repeat: fill buffer again (server is paused on `phase2_rx`), cancel a larger
+        //    `poll_write`, then immediately call `write_all` with a smaller buffer WITHOUT
+        //    calling `flush()` first.
+        let big2: Vec<u8> = (0..512).map(|i| ((i * 7) & 0xff) as u8).collect();
+        client.write_all(&big2).await.unwrap();
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = TaskContext::from_waker(waker);
+            let polled = Pin::new(&mut client).poll_write(&mut cx, &cancelled_buf);
+            assert!(
+                polled.is_pending(),
+                "second write must be Pending while duplex is full"
+            );
+        }
+        phase2_tx.send(()).unwrap();
+        timed(client.write_all(b"small")).await.unwrap();
+        timed(client.flush()).await.unwrap();
+
+        let got2 = timed(s_task).await.unwrap();
+        let mut expected2 = big2;
+        expected2.extend_from_slice(b"small");
+        assert_eq!(got2, expected2);
+    }
+
+    #[tokio::test]
+    async fn split_halves_no_deadlock_during_server_proxy_protocol_read() {
+        // Test both codec (`sudoku`) and preamble (`noise`) stacked with `proxy-protocol`
+        // so both `write_buf` and `hs_queue` paths are exercised under write backpressure
+        // while the read half is parked waiting for the client's PROXY header.
+        for cfg in [
+            serde_json::json!([
+                {"type": "sudoku", "settings": {"password": "split-pp"}},
+                {"type": "proxy-protocol", "settings": {"version": 1}}
+            ]),
+            serde_json::json!([
+                {"type": "noise", "settings": {"noise": [{"packet": "NNNNNNNNNNNNNNNNNNNNNNNN"}]}},
+                {"type": "proxy-protocol", "settings": {"version": 1}}
+            ]),
+        ] {
+            let p = pipeline(cfg);
+            let (c_io, s_io) = tokio::io::duplex(16);
+            let mut client = p.wrap(c_io, false).with_addrs(
+                addr("10.0.0.2:41000"),
+                addr("192.0.2.1:443"),
+                Some(addr("203.0.113.9:12345")),
+            );
+            let (mut s_read, mut s_write) = tokio::io::split(p.wrap(s_io, true));
+
+            let server_payload = vec![0x5Au8; 256];
+            let server_payload_expected = server_payload.clone();
+
+            // 1. Start writing on server write_half; duplex(16) fills and parks it in Pending.
+            let writer = tokio::spawn(async move {
+                s_write.write_all(&server_payload).await.unwrap();
+                s_write.flush().await.unwrap();
+            });
+            tokio::task::yield_now().await;
+
+            // 2. Start reading on server read_half BEFORE the client sends its PROXY header.
+            //    This enters `poll_handshake(read_cx, false)` while `s_write` is parked.
+            let reader = tokio::spawn(async move {
+                let mut got = [0u8; 4];
+                s_read.read_exact(&mut got).await.unwrap();
+                got
+            });
+            tokio::task::yield_now().await;
+
+            // 3. Drain server->client on the client WITHOUT sending the PROXY header yet.
+            //    If read_half stole/lost write_half's waker, `writer` and this read deadlock.
+            let mut from_server = vec![0u8; server_payload_expected.len()];
+            timed(client.read_exact(&mut from_server)).await.unwrap();
+            assert_eq!(from_server, server_payload_expected);
+            timed(writer).await.unwrap();
+
+            // 4. Now send client->server (which sends the PROXY header + payload).
+            timed(client.write_all(b"ping")).await.unwrap();
+            timed(client.flush()).await.unwrap();
+            let got = timed(reader).await.unwrap();
+            assert_eq!(&got, b"ping");
+        }
     }
 }

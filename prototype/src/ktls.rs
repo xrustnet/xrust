@@ -26,6 +26,16 @@ pub const TLS_RX: i32 = 2;
 pub const TLS_TX_ZEROCOPY_RO: i32 = 3;
 /// Linux `TCP_ULP` socket option (`<netinet/tcp.h>`).
 pub const TCP_ULP: i32 = 31;
+/// Linux kTLS control-message type for outgoing TLS record content type (`<linux/tls.h>`).
+pub const TLS_SET_RECORD_TYPE: i32 = 1;
+/// Linux kTLS control-message type for incoming TLS record content type (`<linux/tls.h>`).
+pub const TLS_GET_RECORD_TYPE: i32 = 2;
+
+/// TLS record content types (`RFC 8446` §5.1).
+pub const TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC: u8 = 20;
+pub const TLS_RECORD_TYPE_ALERT: u8 = 21;
+pub const TLS_RECORD_TYPE_HANDSHAKE: u8 = 22;
+pub const TLS_RECORD_TYPE_DATA: u8 = 23;
 
 /// TLS 1.2 wire version (`<linux/tls.h>`).
 pub const TLS_1_2_VERSION: u16 = 0x0303;
@@ -417,7 +427,15 @@ pub fn crypto_info_from_traffic_secrets(
                 return None;
             }
             let salt: [u8; 4] = iv_bytes[..4].try_into().ok()?;
-            let explicit_iv: [u8; 8] = iv_bytes[4..12].try_into().ok()?;
+            let mut explicit_iv: [u8; 8] = iv_bytes[4..12].try_into().ok()?;
+            if wire_version == TLS_1_2_VERSION {
+                // rustls encrypts TLS 1.2 Finished (seq = 0) with explicit nonce
+                // `iv_bytes[4..12] ^ 0 == iv_bytes[4..12]`, while Linux kTLS
+                // transmits `tx.iv` verbatim for the first offloaded record
+                // (seq = 1) before incrementing. Offset into the disjoint upper
+                // half of the 64-bit nonce space to prevent AES-GCM nonce reuse.
+                explicit_iv[0] ^= 0x80;
+            }
             Some(KtlsCryptoInfo::aes_gcm_128(
                 wire_version,
                 key_bytes,
@@ -433,7 +451,11 @@ pub fn crypto_info_from_traffic_secrets(
                 return None;
             }
             let salt: [u8; 4] = iv_bytes[..4].try_into().ok()?;
-            let explicit_iv: [u8; 8] = iv_bytes[4..12].try_into().ok()?;
+            let mut explicit_iv: [u8; 8] = iv_bytes[4..12].try_into().ok()?;
+            if wire_version == TLS_1_2_VERSION {
+                // Same TLS 1.2 AES-GCM explicit-nonce collision avoidance as AES-128-GCM.
+                explicit_iv[0] ^= 0x80;
+            }
             Some(KtlsCryptoInfo::aes_gcm_256(
                 wire_version,
                 key_bytes,
@@ -553,6 +575,103 @@ where
     tokio::io::copy_bidirectional(a, b).await
 }
 
+/// Outcome of classifying a TLS record read from a kTLS socket via `recvmsg`.
+#[derive(Debug)]
+pub enum KtlsRecordAction {
+    /// Application data (`TLS_RECORD_TYPE_DATA`).
+    Data,
+    /// Benign post-handshake control record (e.g., `NewSessionTicket` or CCS) to skip.
+    Ignore,
+    /// Peer sent TLS `close_notify` alert; translate to clean EOF.
+    CloseNotify,
+    /// Fatal alert or unsupported control record (e.g., `KeyUpdate`).
+    Error(io::Error),
+}
+
+/// Classifies a TLS record received via kTLS `recvmsg` (`TLS_GET_RECORD_TYPE`).
+pub fn classify_ktls_record(record_type: u8, payload: &[u8]) -> KtlsRecordAction {
+    match record_type {
+        TLS_RECORD_TYPE_DATA => KtlsRecordAction::Data,
+        TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC => KtlsRecordAction::Ignore,
+        TLS_RECORD_TYPE_ALERT => {
+            if payload.len() >= 2 && payload[1] == 0 {
+                KtlsRecordAction::CloseNotify
+            } else {
+                let level = payload.first().copied().unwrap_or(0);
+                let desc = payload.get(1).copied().unwrap_or(0);
+                KtlsRecordAction::Error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("kTLS peer alert (level={level}, description={desc})"),
+                ))
+            }
+        }
+        TLS_RECORD_TYPE_HANDSHAKE => {
+            // TLS 1.3 post-handshake NewSessionTicket (HandshakeType = 4) is sent
+            // by standard servers (Go/Xray/nginx/OpenSSL) and can be safely ignored
+            // when session resumption is not tracked in kTLS mode.
+            if payload.is_empty() || payload[0] == 4 {
+                KtlsRecordAction::Ignore
+            } else if payload[0] == 24 {
+                KtlsRecordAction::Error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unsupported TLS 1.3 KeyUpdate on kTLS socket",
+                ))
+            } else {
+                KtlsRecordAction::Error(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "unexpected TLS handshake message type {} on kTLS socket",
+                        payload[0]
+                    ),
+                ))
+            }
+        }
+        other => KtlsRecordAction::Error(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("unexpected TLS record type {other} on kTLS socket"),
+        )),
+    }
+}
+
+/// Reads one kTLS record (control or application data) non-blockingly using
+/// `recvmsg(2)` + `TLS_GET_RECORD_TYPE`. Returns `(bytes_read, record_type)`.
+pub fn recv_ktls_record_nonblocking(stream: &TcpStream, buf: &mut [u8]) -> io::Result<(usize, u8)> {
+    imp::recv_ktls_record_nonblocking(stream, buf)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn recv_ktls_record_fd(
+    fd: std::os::fd::RawFd,
+    buf: &mut [u8],
+) -> io::Result<(usize, u8)> {
+    imp::recv_ktls_record_fd(fd, buf)
+}
+
+/// Sends a TLS `close_notify` alert (`[1, 0]`, `TLS_SET_RECORD_TYPE = 21`)
+/// non-blockingly on a kTLS-offloaded TCP socket.
+pub fn send_ktls_close_notify_nonblocking(stream: &TcpStream) -> io::Result<()> {
+    imp::send_ktls_close_notify_nonblocking(stream)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn send_ktls_close_notify_fd(fd: std::os::fd::RawFd) -> io::Result<()> {
+    imp::send_ktls_close_notify_fd(fd)
+}
+
+/// Returns `true` when `err` indicates that a plain `read(2)` on a Linux kTLS
+/// socket encountered a non-application-data TLS control record (`EIO`/`EINVAL`).
+pub fn is_ktls_control_record_err(err: &io::Error) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        matches!(err.raw_os_error(), Some(libc::EIO | libc::EINVAL))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = err;
+        false
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
     use std::io;
@@ -563,7 +682,8 @@ mod imp {
 
     use super::{
         KtlsCryptoInfo, KtlsProbeResult, KtlsState, SOL_TLS, TCP_ULP, TLS_1_2_VERSION,
-        TLS_1_3_VERSION, TLS_RX, TLS_TX, TLS_TX_ZEROCOPY_RO, Tls12CryptoInfoAesGcm128,
+        TLS_1_3_VERSION, TLS_GET_RECORD_TYPE, TLS_RECORD_TYPE_ALERT, TLS_RECORD_TYPE_DATA, TLS_RX,
+        TLS_SET_RECORD_TYPE, TLS_TX, TLS_TX_ZEROCOPY_RO, Tls12CryptoInfoAesGcm128,
         Tls12CryptoInfoAesGcm256, Tls12CryptoInfoChacha20Poly1305,
     };
 
@@ -617,6 +737,10 @@ mod imp {
     }
 
     fn is_ktls_unsupported_err(err: &io::Error) -> bool {
+        // NOTE: Do NOT include ENOTCONN here: a peer RST/FIN right after the
+        // TLS handshake causes `setsockopt(TCP_ULP, "tls")` to return ENOTCONN
+        // for that single connection, which must not permanently latch kTLS as
+        // unsupported for the whole process.
         matches!(
             err.raw_os_error(),
             Some(
@@ -627,7 +751,6 @@ mod imp {
                     | libc::EINVAL
                     | libc::EPERM
                     | libc::EACCES
-                    | libc::ENOTCONN
             )
         )
     }
@@ -659,10 +782,12 @@ mod imp {
         let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0")
             .or_else(|_| std::net::TcpListener::bind("[::1]:0"))
         else {
-            return 0;
+            // Fail closed: if we cannot probe loopback, do not risk consuming
+            // `rustls::Connection` on live sockets.
+            return 0b0011_1111;
         };
         let Ok(addr) = listener.local_addr() else {
-            return 0;
+            return 0b0011_1111;
         };
 
         let probes: [(u8, KtlsCryptoInfo); 6] = [
@@ -718,11 +843,85 @@ mod imp {
 
         let mut unsupported = 0u8;
         for (bit, info) in &probes {
-            if probe_pair_bidirectional(&listener, addr, info) == Some(false) {
+            if probe_pair_bidirectional(&listener, addr, info) != Some(true) {
                 unsupported |= *bit;
             }
         }
         unsupported
+    }
+
+    pub fn recv_ktls_record_nonblocking(
+        stream: &TcpStream,
+        buf: &mut [u8],
+    ) -> io::Result<(usize, u8)> {
+        recv_ktls_record_fd(stream.as_raw_fd(), buf)
+    }
+
+    pub fn recv_ktls_record_fd(fd: RawFd, buf: &mut [u8]) -> io::Result<(usize, u8)> {
+        let mut iov = libc::iovec {
+            iov_base: buf.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: buf.len(),
+        };
+        let mut cmsg_space = [0u8; 64];
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_space.len() as _;
+
+        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+        if n < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut record_type = TLS_RECORD_TYPE_DATA;
+        unsafe {
+            let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+            while !cmsg.is_null() {
+                if (*cmsg).cmsg_level == SOL_TLS && (*cmsg).cmsg_type == TLS_GET_RECORD_TYPE {
+                    record_type = *libc::CMSG_DATA(cmsg);
+                    break;
+                }
+                cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+            }
+        }
+        Ok((n as usize, record_type))
+    }
+
+    pub fn send_ktls_close_notify_nonblocking(stream: &TcpStream) -> io::Result<()> {
+        send_ktls_close_notify_fd(stream.as_raw_fd())
+    }
+
+    pub fn send_ktls_close_notify_fd(fd: RawFd) -> io::Result<()> {
+        // TLS Alert: warning (1), close_notify (0).
+        let mut alert = [1u8, 0u8];
+        let mut iov = libc::iovec {
+            iov_base: alert.as_mut_ptr().cast::<libc::c_void>(),
+            iov_len: alert.len(),
+        };
+        let mut cmsg_space = [0u8; 64];
+        let cmsg_len = unsafe { libc::CMSG_SPACE(mem::size_of::<u8>() as u32) } as usize;
+        let mut msg: libc::msghdr = unsafe { mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = cmsg_space.as_mut_ptr().cast::<libc::c_void>();
+        msg.msg_controllen = cmsg_len as _;
+
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            if !cmsg.is_null() {
+                (*cmsg).cmsg_level = SOL_TLS;
+                (*cmsg).cmsg_type = TLS_SET_RECORD_TYPE;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(mem::size_of::<u8>() as u32) as _;
+                *libc::CMSG_DATA(cmsg) = TLS_RECORD_TYPE_ALERT;
+            }
+        }
+
+        let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };
+        if n < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
     }
 
     pub fn probe_kernel_support() -> KtlsProbeResult {
@@ -836,6 +1035,20 @@ mod imp {
         _rx: Option<&KtlsCryptoInfo>,
     ) -> io::Result<KtlsState> {
         Ok(KtlsState::Inactive)
+    }
+
+    pub fn recv_ktls_record_nonblocking(
+        _stream: &TcpStream,
+        _buf: &mut [u8],
+    ) -> io::Result<(usize, u8)> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kTLS recvmsg is only available on Linux",
+        ))
+    }
+
+    pub fn send_ktls_close_notify_nonblocking(_stream: &TcpStream) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -1042,8 +1255,29 @@ mod tests {
                 assert_eq!(c.info.cipher_type, TLS_CIPHER_AES_GCM_256);
                 assert_eq!(c.key, [0x22; 32]);
                 assert_eq!(c.salt, [0x01, 0x02, 0x03, 0x04]);
-                assert_eq!(c.iv, [0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]);
+                // TLS 1.2 AES-GCM offsets the MSB of explicit_iv to avoid reusing
+                // the handshake Finished nonce (seq = 0 -> iv_bytes[4..12]).
+                assert_eq!(
+                    c.iv,
+                    [0x05 ^ 0x80, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c]
+                );
                 assert_eq!(c.rec_seq, 7u64.to_be_bytes());
+            }
+            other => panic!("unexpected variant: {other:?}"),
+        }
+
+        // CRIT-2 regression: TLS 1.2 AES-128-GCM and AES-256-GCM explicit IVs must
+        // never equal the rustls Finished nonce (`iv_bytes[4..12] ^ 0`) or any
+        // low-seq handshake nonce (`iv_bytes[4..12] ^ k`).
+        let mapped_128_tls12 =
+            crypto_info_from_traffic_secrets(rustls::enums::ProtocolVersion::TLSv1_2, 1, &aes128)
+                .expect("TLS 1.2 AES-128-GCM should map");
+        match mapped_128_tls12 {
+            KtlsCryptoInfo::AesGcm128(c) => {
+                assert_eq!(c.info.version, TLS_1_2_VERSION);
+                assert_ne!(c.iv, iv_bytes[4..12]);
+                assert_eq!(c.iv[0] ^ iv_bytes[4], 0x80);
+                assert_eq!(c.iv[1..], iv_bytes[5..12]);
             }
             other => panic!("unexpected variant: {other:?}"),
         }
@@ -1192,5 +1426,37 @@ mod tests {
                 UNSUPPORTED_CIPHER_MASK.fetch_and(!bit, Ordering::Relaxed);
             }
         }
+    }
+
+    #[test]
+    fn classify_ktls_control_records() {
+        assert!(matches!(
+            classify_ktls_record(TLS_RECORD_TYPE_DATA, b"hello"),
+            KtlsRecordAction::Data
+        ));
+        assert!(matches!(
+            classify_ktls_record(TLS_RECORD_TYPE_CHANGE_CIPHER_SPEC, &[1]),
+            KtlsRecordAction::Ignore
+        ));
+        // TLS 1.3 NewSessionTicket (HandshakeType = 4) must be ignored cleanly.
+        assert!(matches!(
+            classify_ktls_record(TLS_RECORD_TYPE_HANDSHAKE, &[4, 0, 0, 8, 1, 2, 3, 4]),
+            KtlsRecordAction::Ignore
+        ));
+        // TLS 1.3 KeyUpdate (HandshakeType = 24) must surface an explicit error.
+        assert!(matches!(
+            classify_ktls_record(TLS_RECORD_TYPE_HANDSHAKE, &[24, 0, 0, 1, 0]),
+            KtlsRecordAction::Error(_)
+        ));
+        // close_notify alert (level=1, desc=0) must map to clean EOF.
+        assert!(matches!(
+            classify_ktls_record(TLS_RECORD_TYPE_ALERT, &[1, 0]),
+            KtlsRecordAction::CloseNotify
+        ));
+        // Fatal alerts (e.g. bad_record_mac = 20) must return Error.
+        assert!(matches!(
+            classify_ktls_record(TLS_RECORD_TYPE_ALERT, &[2, 20]),
+            KtlsRecordAction::Error(_)
+        ));
     }
 }
