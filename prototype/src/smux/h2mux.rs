@@ -23,8 +23,6 @@ const H2_SERVER_INITIAL_WINDOW: u32 = 4 << 20;
 const H2_CONNECTION_WINDOW: u32 = 16 << 20;
 const H2_CLIENT_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const H2_MAX_SEND_BUFFER_SIZE: usize = 256 * 1024;
-const H2_BULK_THRESHOLD: usize = 16 * 1024;
-const H2_BULK_RESERVE: usize = 128 * 1024;
 
 pub(super) struct ActiveGuard(Arc<AtomicUsize>);
 
@@ -202,19 +200,13 @@ impl AsyncWrite for H2WriteHalf {
             return Poll::Ready(Ok(0));
         }
 
-        let reserve_target = if buf.len() >= H2_BULK_THRESHOLD {
-            buf.len().max(H2_BULK_RESERVE)
-        } else {
-            buf.len()
-        };
-
         let mut cap = if self.known_empty {
             0
         } else {
             self.send.capacity()
         };
         if cap == 0 {
-            self.send.reserve_capacity(reserve_target);
+            self.send.reserve_capacity(buf.len());
             cap = self.send.capacity();
             if cap == 0 {
                 self.known_empty = false;
@@ -709,6 +701,96 @@ mod tests {
         let mut tail = Vec::new();
         stream.read_to_end(&mut tail).await.unwrap();
         assert_eq!(tail, b"bbccccdddd");
+
+        carrier.close();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn concurrent_16kib_writes_do_not_deadlock_small_connection_window() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Barrier;
+
+        const STREAMS: usize = 12;
+        const CHUNK_LEN: usize = 16 * 1024;
+        // 12 * 16 KiB = 192 KiB fits comfortably in a 256 KiB connection window,
+        // whereas over-reserving 128 KiB per stream would exhaust it after 2 streams.
+        const SMALL_CONN_WINDOW: u32 = 256 * 1024;
+
+        let (client_io, server_io) = tokio::io::duplex(512 * 1024);
+        let barrier = Arc::new(Barrier::new(STREAMS));
+        let server_barrier = Arc::clone(&barrier);
+        let server_task = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new()
+                .initial_window_size(SMALL_CONN_WINDOW)
+                .initial_connection_window_size(SMALL_CONN_WINDOW)
+                .max_concurrent_streams(64)
+                .handshake(server_io)
+                .await
+                .expect("h2 server handshake");
+            let mut handlers = tokio::task::JoinSet::new();
+            loop {
+                let res = tokio::select! {
+                    item = conn.accept() => match item {
+                        Some(res) => res,
+                        None => break,
+                    },
+                    _ = handlers.join_next(), if !handlers.is_empty() => continue,
+                };
+                let (req, mut respond) = res.expect("accept stream");
+                let resp = http::Response::builder()
+                    .status(http::StatusCode::OK)
+                    .body(())
+                    .unwrap();
+                let mut send = respond.send_response(resp, false).unwrap();
+                let mut recv = req.into_body();
+                let barrier = Arc::clone(&server_barrier);
+                handlers.spawn(async move {
+                    // Hold connection flow-control window (do not call release_capacity)
+                    // until all 12 sibling streams have delivered their 16 KiB payload.
+                    let mut got = 0usize;
+                    while got < CHUNK_LEN {
+                        let chunk = recv
+                            .data()
+                            .await
+                            .expect("stream ended early")
+                            .expect("stream data error");
+                        got += chunk.len();
+                    }
+                    assert_eq!(got, CHUNK_LEN);
+                    barrier.wait().await;
+                    send.send_data(Bytes::from_static(b"\0ok"), true).unwrap();
+                });
+            }
+        });
+
+        let carrier = H2Carrier::connect(client_io)
+            .await
+            .expect("h2mux client connect");
+
+        let mut streams = Vec::with_capacity(STREAMS);
+        for _ in 0..STREAMS {
+            streams.push(carrier.open(&[]).await.expect("open stream"));
+        }
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, mut stream) in streams.into_iter().enumerate() {
+            tasks.spawn(async move {
+                let payload = vec![idx as u8; CHUNK_LEN];
+                stream.write_all(&payload).await.expect("write 16 KiB");
+                let mut reply = [0u8; 2];
+                stream.read_exact(&mut reply).await.expect("read reply");
+                assert_eq!(&reply, b"ok");
+            });
+        }
+
+        timeout(Duration::from_secs(3), async {
+            while let Some(res) = tasks.join_next().await {
+                res.expect("stream task panicked");
+            }
+        })
+        .await
+        .expect("sibling H2MUX streams deadlocked due to connection window hoarding");
 
         carrier.close();
         server_task.abort();

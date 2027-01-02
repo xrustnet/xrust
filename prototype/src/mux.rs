@@ -1003,17 +1003,23 @@ pub async fn relay(
             if let Some(id) = vision.take() {
                 let mut frame = Vec::new();
                 reply.append(&mut frame);
-                vision_first(&mut writer, id, &frame).await?;
+                timeout(WRITE_TIMEOUT, vision_first(&mut writer, id, &frame))
+                    .await
+                    .context("mux relay vision write timed out")??;
             } else {
-                write_queued(
-                    &mut writer,
-                    reply,
-                    &mut output,
-                    &mut batch,
-                    Reply::encoded,
-                    Reply::append,
+                timeout(
+                    WRITE_TIMEOUT,
+                    write_queued(
+                        &mut writer,
+                        reply,
+                        &mut output,
+                        &mut batch,
+                        Reply::encoded,
+                        Reply::append,
+                    ),
                 )
-                .await?;
+                .await
+                .context("mux relay write timed out")??;
             }
         }
         Ok::<_, anyhow::Error>(())
@@ -1298,13 +1304,19 @@ impl Drop for UdpSessionEntry {
     }
 }
 
+struct TcpSessionEntry {
+    tx: mpsc::Sender<Bytes>,
+    clean_eof: Arc<AtomicBool>,
+    peer_error: Arc<AtomicBool>,
+}
+
 enum ClientSession {
-    Tcp(Arc<mpsc::Sender<Bytes>>),
+    Tcp(Arc<TcpSessionEntry>),
     Udp(Arc<UdpSessionEntry>),
 }
 
 enum CachedSession {
-    Tcp(Weak<mpsc::Sender<Bytes>>),
+    Tcp(Weak<TcpSessionEntry>),
     Udp(Weak<UdpSessionEntry>),
 }
 
@@ -1370,6 +1382,7 @@ impl Drop for MuxTcpCleanup {
 #[allow(dead_code)]
 pub(crate) struct MuxTcpReadHalf {
     reader: ChannelReader,
+    clean_eof: Arc<AtomicBool>,
     _cleanup: Arc<MuxTcpCleanup>,
 }
 
@@ -1379,7 +1392,21 @@ impl AsyncRead for MuxTcpReadHalf {
         cx: &mut TaskContext<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().reader).poll_read(cx, buf)
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let before = buf.filled().len();
+        let this = self.get_mut();
+        match Pin::new(&mut this.reader).poll_read(cx, buf) {
+            Poll::Ready(Ok(())) if buf.filled().len() == before => {
+                if this.clean_eof.load(Ordering::Acquire) {
+                    Poll::Ready(Ok(()))
+                } else {
+                    Poll::Ready(Err(std::io::Error::from(ErrorKind::ConnectionReset)))
+                }
+            }
+            other => other,
+        }
     }
 }
 
@@ -1387,6 +1414,7 @@ impl AsyncRead for MuxTcpReadHalf {
 pub(crate) struct MuxTcpWriteHalf {
     cleanup: Arc<MuxTcpCleanup>,
     sender: ReserveSender<Bytes>,
+    peer_error: Arc<AtomicBool>,
     end_sent: bool,
 }
 
@@ -1401,6 +1429,13 @@ impl AsyncWrite for MuxTcpWriteHalf {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "mux stream shut down",
+            )));
+        }
+        if this.peer_error.load(Ordering::Acquire) {
+            this.sender.cancel_pending();
+            return Poll::Ready(Err(std::io::Error::new(
+                ErrorKind::BrokenPipe,
+                "mux peer reset stream",
             )));
         }
         if this.cleanup.worker.is_closed() {
@@ -1426,7 +1461,9 @@ impl AsyncWrite for MuxTcpWriteHalf {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        if !self.end_sent && self.cleanup.worker.is_closed() {
+        if !self.end_sent
+            && (self.peer_error.load(Ordering::Acquire) || self.cleanup.worker.is_closed())
+        {
             return Poll::Ready(Err(std::io::Error::new(
                 ErrorKind::BrokenPipe,
                 "mux worker closed",
@@ -1440,7 +1477,7 @@ impl AsyncWrite for MuxTcpWriteHalf {
         if this.end_sent {
             return Poll::Ready(Ok(()));
         }
-        if this.cleanup.worker.is_closed() {
+        if this.peer_error.load(Ordering::Acquire) || this.cleanup.worker.is_closed() {
             this.sender.cancel_pending();
             this.end_sent = true;
             return Poll::Ready(Ok(()));
@@ -1460,7 +1497,7 @@ impl Drop for MuxTcpWriteHalf {
     fn drop(&mut self) {
         if !self.end_sent {
             self.end_sent = true;
-            if !self.cleanup.worker.is_closed() {
+            if !self.peer_error.load(Ordering::Acquire) && !self.cleanup.worker.is_closed() {
                 self.sender
                     .try_send_best_effort(encode_end(self.cleanup.id, false));
             } else {
@@ -1582,7 +1619,14 @@ impl MuxWorker {
                                 last_session = None;
                             }
                             let mut map = sessions.lock().unwrap();
-                            if map.remove(&frame.id).is_some() {
+                            if let Some(session) = map.remove(&frame.id) {
+                                if let ClientSession::Tcp(entry) = &session {
+                                    if (frame.options & ERROR) != 0 {
+                                        entry.peer_error.store(true, Ordering::Release);
+                                    } else {
+                                        entry.clean_eof.store(true, Ordering::Release);
+                                    }
+                                }
                                 active.store(map.len(), Ordering::Relaxed);
                             }
                         }
@@ -1591,7 +1635,7 @@ impl MuxWorker {
                                 continue;
                             };
                             enum Dispatch {
-                                Tcp(Arc<mpsc::Sender<Bytes>>),
+                                Tcp(Arc<TcpSessionEntry>),
                                 Udp(Arc<UdpSessionEntry>),
                             }
                             let mut dispatch = match &last_session {
@@ -1606,12 +1650,12 @@ impl MuxWorker {
                             if dispatch.is_none() {
                                 let map = sessions.lock().unwrap();
                                 match map.get(&frame.id) {
-                                    Some(ClientSession::Tcp(tx)) => {
+                                    Some(ClientSession::Tcp(entry)) => {
                                         last_session = Some((
                                             frame.id,
-                                            CachedSession::Tcp(Arc::downgrade(tx)),
+                                            CachedSession::Tcp(Arc::downgrade(entry)),
                                         ));
-                                        dispatch = Some(Dispatch::Tcp(tx.clone()));
+                                        dispatch = Some(Dispatch::Tcp(entry.clone()));
                                     }
                                     Some(ClientSession::Udp(entry)) => {
                                         last_session = Some((
@@ -1631,7 +1675,7 @@ impl MuxWorker {
                                 }
                             }
                             let send_failed = match dispatch {
-                                Some(Dispatch::Tcp(tx)) => match tx.try_send(data) {
+                                Some(Dispatch::Tcp(entry)) => match entry.tx.try_send(data) {
                                     Ok(()) => false,
                                     Err(mpsc::error::TrySendError::Closed(_)) => true,
                                     Err(mpsc::error::TrySendError::Full(data)) => {
@@ -1641,7 +1685,7 @@ impl MuxWorker {
                                         tokio::select! {
                                             biased;
                                             _ = cancel.cancelled() => break,
-                                            res = tx.send(data) => res.is_err(),
+                                            res = entry.tx.send(data) => res.is_err(),
                                         }
                                     }
                                 },
@@ -1687,10 +1731,12 @@ impl MuxWorker {
             let closed = closed;
             tokio::spawn(async move {
                 let mut batch = Vec::new();
+                let mut clean_shutdown = true;
                 let idle = tokio::time::sleep(CLIENT_IDLE_TIMEOUT);
                 tokio::pin!(idle);
                 loop {
                     if cancel.is_cancelled() {
+                        clean_shutdown = false;
                         break;
                     }
                     let frame = match rx.try_recv() {
@@ -1699,7 +1745,10 @@ impl MuxWorker {
                         Err(mpsc::error::TryRecvError::Empty) => {
                             tokio::select! {
                                 biased;
-                                _ = cancel.cancelled() => break,
+                                _ = cancel.cancelled() => {
+                                    clean_shutdown = false;
+                                    break;
+                                }
                                 frame = rx.recv() => match frame {
                                     Some(frame) => frame,
                                     None => break,
@@ -1728,16 +1777,26 @@ impl MuxWorker {
                             }
                         }
                     };
-                    if write_frames(&mut writer, frame, &mut rx, &mut batch)
-                        .await
-                        .is_err()
-                    {
+                    let write_ok = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => false,
+                        res = timeout(
+                            WRITE_TIMEOUT,
+                            write_frames(&mut writer, frame, &mut rx, &mut batch),
+                        ) => matches!(res, Ok(Ok(()))),
+                    };
+                    if !write_ok {
+                        clean_shutdown = false;
                         break;
                     }
                     activity.store(true, Ordering::Relaxed);
                 }
-                if !cancel.is_cancelled() {
-                    let _ = writer.shutdown().await;
+                if clean_shutdown && !cancel.is_cancelled() {
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {}
+                        _ = timeout(WRITE_TIMEOUT, writer.shutdown()) => {}
+                    }
                 }
                 closed.store(true, Ordering::Release);
                 cancel.cancel();
@@ -1808,7 +1867,13 @@ impl MuxWorker {
         target: &Target,
     ) -> std::result::Result<Box<dyn Tunnel>, OpenError> {
         let (rx_tx, rx_rx) = mpsc::channel::<Bytes>(32);
-        let id = self.allocate_session(ClientSession::Tcp(Arc::new(rx_tx)))?;
+        let clean_eof = Arc::new(AtomicBool::new(false));
+        let peer_error = Arc::new(AtomicBool::new(false));
+        let id = self.allocate_session(ClientSession::Tcp(Arc::new(TcpSessionEntry {
+            tx: rx_tx,
+            clean_eof: Arc::clone(&clean_eof),
+            peer_error: Arc::clone(&peer_error),
+        })))?;
 
         let new_frame = encode_new_tcp(id, target, None);
         if self.tx.send(new_frame).await.is_err() {
@@ -1825,11 +1890,13 @@ impl MuxWorker {
         Ok(Box::new(MuxTcpStream {
             read: MuxTcpReadHalf {
                 reader: ChannelReader::new(rx_rx),
+                clean_eof,
                 _cleanup: Arc::clone(&cleanup),
             },
             write: MuxTcpWriteHalf {
                 cleanup,
                 sender: ReserveSender::new(self.tx.clone()),
+                peer_error,
                 end_sent: false,
             },
         }))
@@ -3327,5 +3394,268 @@ pub(crate) mod tests {
             shared_traffic.online().is_empty(),
             "server online map must return to zero after mux cycles"
         );
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_client_clean_end_returns_eof() {
+        let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+        let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+
+        let mut framer = FrameReader::new();
+        let new_frame = framer.read_frame(&mut server_end).await.unwrap().unwrap();
+        assert_eq!(new_frame.status, NEW);
+        let id = new_frame.id;
+
+        let mut wire = Vec::new();
+        put_response(&mut wire, id, None, Some(b"hello"), false);
+        put_response(&mut wire, id, None, None, false);
+        server_end.write_all(&wire).await.unwrap();
+
+        let mut got = Vec::new();
+        stream.read_to_end(&mut got).await.unwrap();
+        assert_eq!(got, b"hello");
+
+        worker.close();
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_client_end_error_returns_connection_reset_and_broken_pipe() {
+        let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+        let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+
+        let mut framer = FrameReader::new();
+        let new_frame = framer.read_frame(&mut server_end).await.unwrap().unwrap();
+        assert_eq!(new_frame.status, NEW);
+        let id = new_frame.id;
+
+        let mut wire = Vec::new();
+        put_response(&mut wire, id, None, Some(b"partial"), false);
+        put_response(&mut wire, id, None, None, true);
+        server_end.write_all(&wire).await.unwrap();
+
+        // Buffered bytes before END|ERROR are delivered first.
+        let mut head = [0u8; 7];
+        stream.read_exact(&mut head).await.unwrap();
+        assert_eq!(&head, b"partial");
+
+        // Subsequent read must return ConnectionReset, NOT clean EOF.
+        let mut tail = [0u8; 16];
+        let err = stream
+            .read(&mut tail)
+            .await
+            .expect_err("END|ERROR must surface ConnectionReset");
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+
+        // Subsequent writes must return BrokenPipe.
+        let werr = stream
+            .write_all(b"more")
+            .await
+            .expect_err("writes after END|ERROR must fail with BrokenPipe");
+        assert_eq!(werr.kind(), ErrorKind::BrokenPipe);
+
+        worker.close();
+    }
+
+    #[tokio::test]
+    async fn mux_tcp_client_abrupt_carrier_eof_and_reset_return_connection_reset() {
+        // (a) Abrupt carrier EOF without END frame.
+        {
+            let (client_end, mut server_end) = tokio::io::duplex(16 * 1024);
+            let worker = MuxWorker::spawn(Box::new(client_end), 4, 16);
+            let target = Target::socket("127.0.0.1:80".parse().unwrap());
+            let mut stream = worker.open_tcp(&target).await.unwrap();
+
+            let mut framer = FrameReader::new();
+            let new_frame = framer.read_frame(&mut server_end).await.unwrap().unwrap();
+            let id = new_frame.id;
+
+            let mut wire = Vec::new();
+            put_response(&mut wire, id, None, Some(b"cut"), false);
+            server_end.write_all(&wire).await.unwrap();
+            drop(server_end);
+
+            let mut head = [0u8; 3];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head, b"cut");
+
+            let mut buf = [0u8; 16];
+            let err = stream
+                .read(&mut buf)
+                .await
+                .expect_err("abrupt carrier EOF must return ConnectionReset");
+            assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+        }
+
+        // (b) Pool reset_connections() while stream is open.
+        {
+            let (client_end, server_end) = tokio::io::duplex(16 * 1024);
+            let pool = MuxPool::new(4);
+            let carrier = std::sync::Mutex::new(Some(client_end));
+            let target = Target::socket("127.0.0.1:80".parse().unwrap());
+            let mut stream = pool
+                .open_tcp(&target, || {
+                    let c = carrier.lock().unwrap().take();
+                    async move { Ok(Box::new(c.expect("single dial")) as Box<dyn Tunnel>) }
+                })
+                .await
+                .unwrap();
+
+            pool.reset_connections();
+            let mut buf = [0u8; 16];
+            let err = stream
+                .read(&mut buf)
+                .await
+                .expect_err("reset_connections() must return ConnectionReset");
+            assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+            drop(server_end);
+        }
+    }
+
+    struct StalledWriteTunnel {
+        write_entered: Arc<AtomicBool>,
+        on_drop: Option<tokio::sync::oneshot::Sender<()>>,
+    }
+
+    impl Drop for StalledWriteTunnel {
+        fn drop(&mut self) {
+            if let Some(tx) = self.on_drop.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    impl AsyncRead for StalledWriteTunnel {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for StalledWriteTunnel {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+            _buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            self.write_entered.store(true, Ordering::SeqCst);
+            Poll::Pending
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _cx: &mut TaskContext<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn mux_worker_writer_exits_promptly_on_cancel_while_write_stalled() {
+        let write_entered = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let tunnel = StalledWriteTunnel {
+            write_entered: Arc::clone(&write_entered),
+            on_drop: Some(drop_tx),
+        };
+        let worker = MuxWorker::spawn(Box::new(tunnel), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let _stream = worker.open_tcp(&target).await.unwrap();
+
+        timeout(Duration::from_secs(1), async {
+            while !write_entered.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("writer task should enter poll_write");
+
+        worker.close();
+        timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("stalled MuxWorker writer did not exit promptly on cancel")
+            .expect("drop channel closed");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mux_worker_writer_times_out_on_stalled_write() {
+        let write_entered = Arc::new(AtomicBool::new(false));
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let tunnel = StalledWriteTunnel {
+            write_entered: Arc::clone(&write_entered),
+            on_drop: Some(drop_tx),
+        };
+        let worker = MuxWorker::spawn(Box::new(tunnel), 4, 16);
+        let target = Target::socket("127.0.0.1:80".parse().unwrap());
+        let mut stream = worker.open_tcp(&target).await.unwrap();
+
+        while !write_entered.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::advance(WRITE_TIMEOUT + Duration::from_secs(1)).await;
+        timeout(Duration::from_secs(1), drop_rx)
+            .await
+            .expect("stalled MuxWorker writer must time out at WRITE_TIMEOUT")
+            .expect("drop channel closed");
+        assert!(worker.is_closed());
+
+        let mut buf = [0u8; 8];
+        let err = stream
+            .read(&mut buf)
+            .await
+            .expect_err("stream must see ConnectionReset after writer timeout");
+        assert_eq!(err.kind(), ErrorKind::ConnectionReset);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn mux_relay_times_out_on_stalled_writer() {
+        for vision in [None, Some(Uuid::new_v4())] {
+            let write_entered = Arc::new(AtomicBool::new(false));
+            let (mut client_w, server_r) = tokio::io::duplex(4096);
+            // Send KEEP for unknown session 99 to trigger an immediate END reply
+            // that parks inside vision_first or write_queued on StalledWriteTunnel.
+            client_w
+                .write_all(&encode_keep_tcp(99, b"x"))
+                .await
+                .unwrap();
+
+            let writer = StalledWriteTunnel {
+                write_entered: Arc::clone(&write_entered),
+                on_drop: None,
+            };
+            let ctx = test_mux_context("127.0.0.1:1".parse().unwrap());
+            let started = tokio::time::Instant::now();
+            let err = relay(server_r, writer, ctx, vision)
+                .await
+                .expect_err("mux::relay must time out when writer stalls");
+            assert!(
+                write_entered.load(Ordering::SeqCst),
+                "writer should have been polled before timing out"
+            );
+            assert!(
+                started.elapsed() >= WRITE_TIMEOUT,
+                "relay exited before WRITE_TIMEOUT: {:?}",
+                started.elapsed()
+            );
+            assert!(
+                err.to_string().contains("timed out"),
+                "unexpected error: {err}"
+            );
+            drop(client_w);
+        }
     }
 }

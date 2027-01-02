@@ -1121,6 +1121,7 @@ struct Losses {
     /// The share delivered in fixed-point, within `MIN_ACK_RATE_FP..=ACK_RATE_SCALE`.
     ack_rate_fp: u64,
     dirty: bool,
+    last_recompute_sec: u64,
 }
 
 impl Losses {
@@ -1130,6 +1131,7 @@ impl Losses {
             slots: [(u64::MAX, 0, 0); SLOTS],
             ack_rate_fp: ACK_RATE_SCALE,
             dirty: false,
+            last_recompute_sec: 0,
         }
     }
 
@@ -1152,11 +1154,13 @@ impl Losses {
 
     #[inline]
     fn recompute(&mut self, now: Instant) {
-        if !self.dirty {
+        let second = now.saturating_duration_since(self.start).as_secs();
+        if !self.dirty && (self.ack_rate_fp == ACK_RATE_SCALE || second == self.last_recompute_sec)
+        {
             return;
         }
         self.dirty = false;
-        let second = now.saturating_duration_since(self.start).as_secs();
+        self.last_recompute_sec = second;
         let (mut acked, mut lost) = (0u64, 0u64);
         for &(then, good, bad) in &self.slots {
             if then != u64::MAX && then + SLOTS as u64 >= second {
@@ -1256,6 +1260,9 @@ impl Brutal {
 
 impl Controller for Brutal {
     fn on_sent(&mut self, now: Instant, bytes: u64, last: u64) {
+        if self.compensate {
+            self.losses.recompute(now);
+        }
         self.refresh_cache();
         if !self.cached_active {
             self.bbr.on_sent(now, bytes, last);
@@ -1263,6 +1270,7 @@ impl Controller for Brutal {
     }
 
     fn on_packet_sent(&mut self, now: Instant, number: u64, bytes: u64, in_flight_before: u64) {
+        self.refresh_cache();
         if !self.cached_active {
             self.bbr
                 .on_packet_sent(now, number, bytes, in_flight_before);
@@ -2000,5 +2008,169 @@ mod tests {
         );
         assert!(certs.resolve_for_sni(Some("exact.example.test")).is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mq12_brutal_losses_age_out_after_quiet_period_without_new_samples() {
+        let start = Instant::now();
+        let mut losses = Losses::new(start);
+        // Loss burst drops ack_rate_fp to MIN_ACK_RATE_FP (0.8) and clears `dirty`.
+        losses.add(start, 50, 50);
+        assert_eq!(losses.ack_rate_fp, MIN_ACK_RATE_FP);
+        assert!(!losses.dirty);
+
+        // Advancing past the 5s window without any new ACKs/losses must age out the loss rate.
+        let after_quiet = start + Duration::from_secs(SLOTS as u64 + 1);
+        losses.recompute(after_quiet);
+        assert_eq!(
+            losses.ack_rate_fp, ACK_RATE_SCALE,
+            "stale loss rate must age back to 1.0 after quiet period"
+        );
+
+        // Also verify `Brutal::on_sent` drives `losses.recompute(now)` and refreshes window.
+        let rate = Arc::new(AtomicU64::new(125_000));
+        let mut brutal = Brutal {
+            rate: rate.clone(),
+            bbr: Arc::new(BbrConfig(Profile::Standard)).build(start, 1200),
+            compensate: true,
+            rtt: Duration::from_millis(50),
+            mtu: 1200,
+            losses: Losses::new(start),
+            cached_rate: 0,
+            cached_rtt: Duration::ZERO,
+            cached_ack_rate_fp: ACK_RATE_SCALE,
+            cached_mtu: 1200,
+            cached_window: 0,
+            cached_pacing_window: 0,
+            cached_active: false,
+        };
+        brutal.losses.add(start, 50, 50);
+        brutal.on_sent(start, 1200, 1);
+        let boosted_window = brutal.window();
+        // 125 kB/s * 50 ms / 0.8 = 7812 B -> window = 15624 B (> uncompensated 12500 B).
+        assert!(boosted_window > 12_500);
+
+        brutal.on_sent(after_quiet, 1200, 2);
+        assert_eq!(brutal.losses.ack_rate_fp, ACK_RATE_SCALE);
+        assert_eq!(brutal.window(), 12_500);
+    }
+
+    #[test]
+    fn mq12_brutal_on_packet_sent_refreshes_cache_before_bbr_dispatch() {
+        #[derive(Clone)]
+        struct RecordingController {
+            packet_sent_calls: Arc<AtomicU64>,
+            sent_calls: Arc<AtomicU64>,
+        }
+
+        impl Controller for RecordingController {
+            fn on_sent(&mut self, _now: Instant, _bytes: u64, _last: u64) {
+                self.sent_calls.fetch_add(1, Relaxed);
+            }
+
+            fn on_packet_sent(
+                &mut self,
+                _now: Instant,
+                _number: u64,
+                _bytes: u64,
+                _in_flight_before: u64,
+            ) {
+                self.packet_sent_calls.fetch_add(1, Relaxed);
+            }
+
+            fn on_packet_acked(&mut self, _number: u64, _bytes: u64) {}
+            fn on_packet_lost(&mut self, _number: u64, _bytes: u64) {}
+            fn on_event_end(
+                &mut self,
+                _now: Instant,
+                _in_flight: u64,
+                _rtt: &quinn_proto::RttEstimator,
+            ) {
+            }
+            fn on_ack(
+                &mut self,
+                _now: Instant,
+                _sent: Instant,
+                _bytes: u64,
+                _app_limited: bool,
+                _rtt: &quinn_proto::RttEstimator,
+            ) {
+            }
+            fn on_end_acks(
+                &mut self,
+                _now: Instant,
+                _in_flight: u64,
+                _app_limited: bool,
+                _largest: Option<u64>,
+            ) {
+            }
+            fn on_congestion_event(
+                &mut self,
+                _now: Instant,
+                _sent: Instant,
+                _persistent: bool,
+                _lost: u64,
+            ) {
+            }
+            fn on_mtu_update(&mut self, _mtu: u16) {}
+            fn window(&self) -> u64 {
+                12_000
+            }
+            fn pacing_window(&self) -> u64 {
+                12_000
+            }
+            fn initial_window(&self) -> u64 {
+                12_000
+            }
+            fn clone_box(&self) -> Box<dyn Controller> {
+                Box::new(self.clone())
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn Any> {
+                self
+            }
+        }
+
+        let now = Instant::now();
+        let packet_sent_calls = Arc::new(AtomicU64::new(0));
+        let sent_calls = Arc::new(AtomicU64::new(0));
+        let rate = Arc::new(AtomicU64::new(0));
+        let mut brutal = Brutal {
+            rate: rate.clone(),
+            bbr: Box::new(RecordingController {
+                packet_sent_calls: packet_sent_calls.clone(),
+                sent_calls: sent_calls.clone(),
+            }),
+            compensate: true,
+            rtt: Duration::from_millis(50),
+            mtu: 1200,
+            losses: Losses::new(now),
+            cached_rate: 0,
+            cached_rtt: Duration::from_millis(50),
+            cached_ack_rate_fp: ACK_RATE_SCALE,
+            cached_mtu: 1200,
+            cached_window: 0,
+            cached_pacing_window: 0,
+            cached_active: false,
+        };
+
+        // Flip rate from 0 -> >0 before quinn's `on_packet_sent` -> `on_sent` pair.
+        rate.store(125_000, Relaxed);
+        brutal.on_packet_sent(now, 1, 1200, 0);
+        brutal.on_sent(now, 1200, 1);
+        assert_eq!(
+            packet_sent_calls.load(Relaxed),
+            0,
+            "on_packet_sent must refresh_cache before forwarding to BBR"
+        );
+        assert_eq!(sent_calls.load(Relaxed), 0);
+        assert!(brutal.cached_active);
+
+        // Flip rate from >0 -> 0 before `on_packet_sent` -> `on_sent` pair.
+        rate.store(0, Relaxed);
+        brutal.on_packet_sent(now, 2, 1200, 0);
+        brutal.on_sent(now, 1200, 2);
+        assert_eq!(packet_sent_calls.load(Relaxed), 1);
+        assert_eq!(sent_calls.load(Relaxed), 1);
+        assert!(!brutal.cached_active);
     }
 }
