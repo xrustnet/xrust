@@ -682,6 +682,12 @@ impl ClashApiState {
         self.refresh_from_backend(backend);
     }
 
+    /// Builder helper that attaches a live [`crate::backend::Backend`].
+    pub(crate) fn with_backend(self, backend: &Arc<crate::backend::Backend>) -> Self {
+        self.attach_backend(backend);
+        self
+    }
+
     /// If no live backend is currently attached, upgrades the process-wide registered
     /// backend (if any) and attaches it.
     pub(crate) fn try_attach_registered_backend(&self) {
@@ -841,8 +847,20 @@ impl ClashApiState {
             .unwrap_or_else(|e| e.into_inner()) = Some(hook);
     }
 
-    /// Flushes the FakeDNS cache if a flush hook has been registered.
-    pub fn flush_fakeip_cache(&self) {
+    /// Resolve the live cache on each request: reload can add or remove FakeDNS.
+    pub fn flush_fakeip_cache(&self) -> bool {
+        let backend = self
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(crate::backend::Backend::Native(router)) = backend.as_deref()
+            && let Some(cache) = router.fakedns()
+        {
+            cache.flush();
+            return true;
+        }
         let hook = self
             .fakeip_flush_hook
             .read()
@@ -850,7 +868,9 @@ impl ClashApiState {
             .clone();
         if let Some(f) = hook {
             f();
+            return true;
         }
+        false
     }
 
     pub fn version(&self) -> &str {
@@ -1471,8 +1491,11 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
         (Method::GET, "/dns/query") => handle_dns_query(state, &query).await,
         (Method::GET, "/memory") => handle_memory(req, ctx),
         (Method::POST, "/cache/fakeip/flush") => {
-            state.flush_fakeip_cache();
-            empty_response(StatusCode::NO_CONTENT)
+            if state.flush_fakeip_cache() {
+                empty_response(StatusCode::NO_CONTENT)
+            } else {
+                json_error(StatusCode::SERVICE_UNAVAILABLE, "FakeDNS is not configured")
+            }
         }
         (Method::GET, "/rules") => {
             let rules = state.rules.read().unwrap_or_else(|e| e.into_inner());
@@ -4354,5 +4377,39 @@ mod tests {
         let _ = stop_tx.send(true);
         server.await.unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&ui_dir);
+    }
+
+    #[tokio::test]
+    async fn fakeip_flush_clears_live_router_fakedns_and_returns_503_when_absent() {
+        use crate::backend::Backend;
+
+        let dns = serde_json::from_value(serde_json::json!({
+            "servers": ["fakedns"],
+        }))
+        .unwrap();
+        let router =
+            crate::routing::Router::new(Default::default(), vec![], None, Some(dns)).unwrap();
+        let backend = Arc::new(Backend::Native(router));
+        let state = Arc::new(ClashApiState::new(None).with_backend(&backend));
+        let (addr, stop_tx, handle) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+
+        let flush = "POST /cache/fakeip/flush HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let Backend::Native(router) = backend.as_ref() else {
+            unreachable!()
+        };
+        let cache = router.fakedns().unwrap();
+        let ip = cache.resolve("old.test", true, false)[0];
+        assert_eq!(router.fakedns_lookup(ip).as_deref(), Some("old.test"));
+        assert_eq!(send_raw_http(addr, flush).await.0, 204);
+        assert_eq!(router.fakedns_lookup(ip), None);
+        assert_eq!(cache.resolve("new.test", true, false), vec![ip]);
+        assert_eq!(router.fakedns_lookup(ip).as_deref(), Some("new.test"));
+
+        drop(backend);
+        assert_eq!(send_raw_http(addr, flush).await.0, 503);
+
+        let _ = stop_tx.send(true);
+        handle.await.unwrap().unwrap();
     }
 }

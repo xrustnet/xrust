@@ -184,12 +184,16 @@ impl Pool {
         };
         let capacity = requested.min(max_hosts);
         ensure!(capacity > 0, "fakedns poolSize must be positive");
+        Ok(Self::empty(net, capacity))
+    }
+
+    fn empty(net: IpNet, capacity: usize) -> Self {
         let (base, is_v4) = match net {
             IpNet::V4(v4) => (u128::from(u32::from(v4.network())) + 1, true),
             IpNet::V6(v6) => (u128::from(v6.network()) + 1, false),
         };
         let touch_ring = Box::new(std::array::from_fn(|_| AtomicUsize::new(NO_SLOT)));
-        Ok(Self {
+        Self {
             net,
             base,
             capacity,
@@ -205,7 +209,7 @@ impl Pool {
                 cursor: 0,
                 drained_touch: 0,
             })),
-        })
+        }
     }
 
     #[inline]
@@ -480,6 +484,19 @@ impl FakeDns {
             },
             Ordering::Relaxed,
         );
+    }
+
+    /// Drop all mappings and pending LRU touches atomically with respect to queries and reload.
+    pub(crate) fn flush(&self) {
+        let mut pools = self.pools.write().unwrap();
+        let fresh: Vec<Arc<Pool>> = pools
+            .iter()
+            .map(|pool| Arc::new(Pool::empty(pool.net, pool.capacity)))
+            .collect();
+        self.bounds_gen.fetch_add(1, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        *pools = Arc::new(fresh);
+        self.bounds_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Existing DNS sessions keep this handle. Hold the pool write lock from

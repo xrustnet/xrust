@@ -203,48 +203,57 @@ impl RuleSet {
 
     /// Parse a sing-box JSON `"source"` rule-set from raw UTF-8 JSON bytes.
     pub fn from_source_json(bytes: &[u8]) -> Result<Self> {
-        let doc: SourceRuleSet =
-            serde_json::from_slice(bytes).context("failed to parse source rule-set JSON")?;
+        let doc: SourceRuleSet = serde_json::from_slice(bytes)
+            .map_err(|err| anyhow::anyhow!("failed to parse source rule-set JSON: {err}"))?;
         let version = doc.version.unwrap_or(1);
         ensure!(
             matches!(version, 1..=3),
             "unsupported source rule-set version: {version}"
         );
-        let mut coalesced_ip: Option<SourceRule> = None;
-        let mut coalesced_domain: Option<SourceRule> = None;
-        let mut other_rules: Vec<SourceRule> = Vec::new();
-        for raw in doc.rules {
+        let mut coalesced_ip: Option<(usize, SourceRule)> = None;
+        let mut coalesced_domain: Option<(usize, SourceRule)> = None;
+        let mut other_rules: Vec<(usize, SourceRule)> = Vec::new();
+        for (i, raw) in doc.rules.into_iter().enumerate() {
             if is_pure_dst_ip_source_rule(&raw) {
                 match &mut coalesced_ip {
-                    Some(acc) => acc.ip_cidr.0.extend(raw.ip_cidr.0),
-                    None => coalesced_ip = Some(raw),
+                    Some((_, acc)) => acc.ip_cidr.0.extend(raw.ip_cidr.0),
+                    None => coalesced_ip = Some((i, raw)),
                 }
             } else if is_pure_domain_source_rule(&raw) {
                 match &mut coalesced_domain {
-                    Some(acc) => {
+                    Some((_, acc)) => {
                         acc.domain.0.extend(raw.domain.0);
                         acc.domain_suffix.0.extend(raw.domain_suffix.0);
                         acc.domain_keyword.0.extend(raw.domain_keyword.0);
                         acc.domain_regex.0.extend(raw.domain_regex.0);
                     }
-                    None => coalesced_domain = Some(raw),
+                    None => coalesced_domain = Some((i, raw)),
                 }
             } else {
-                other_rules.push(raw);
+                other_rules.push((i, raw));
             }
         }
         let total = usize::from(coalesced_domain.is_some())
             + usize::from(coalesced_ip.is_some())
             + other_rules.len();
         let mut rules = Vec::with_capacity(total);
-        if let Some(raw) = coalesced_domain {
-            rules.push(compile_source_rule(raw, 0)?);
+        if let Some((i, raw)) = coalesced_domain {
+            rules.push(
+                compile_source_rule(raw, 0)
+                    .map_err(|err| anyhow::anyhow!("source rules[{i}]: {err:#}"))?,
+            );
         }
-        if let Some(raw) = coalesced_ip {
-            rules.push(compile_source_rule(raw, 0)?);
+        if let Some((i, raw)) = coalesced_ip {
+            rules.push(
+                compile_source_rule(raw, 0)
+                    .map_err(|err| anyhow::anyhow!("source rules[{i}]: {err:#}"))?,
+            );
         }
-        for raw in other_rules {
-            rules.push(compile_source_rule(raw, 0)?);
+        for (i, raw) in other_rules {
+            rules.push(
+                compile_source_rule(raw, 0)
+                    .map_err(|err| anyhow::anyhow!("source rules[{i}]: {err:#}"))?,
+            );
         }
         let has_dst_ip_cond = rules.iter().any(HeadlessRule::has_dst_ip_cond);
         let has_process_cond = rules.iter().any(HeadlessRule::has_process_cond);
@@ -1772,6 +1781,9 @@ where
     }
     match Helper::<T>::deserialize(deserializer)? {
         Helper::One(v) => Ok(vec![v]),
+        Helper::Many(v) if v.is_empty() => Err(serde::de::Error::custom(
+            "empty source rule criterion; supply at least one value",
+        )),
         Helper::Many(v) => Ok(v),
     }
 }
@@ -1780,18 +1792,25 @@ where
 struct SourceRuleSet {
     #[serde(default)]
     version: Option<u8>,
-    #[serde(default)]
     rules: Vec<SourceRule>,
 }
 
+// A missing field is optional, but explicit null must not select a different rule shape.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SourceRule {
-    #[serde(rename = "type", default)]
+    #[serde(rename = "type", default, deserialize_with = "present")]
     rule_type: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "present")]
     mode: Option<String>,
-    #[serde(default)]
-    rules: Vec<SourceRule>,
+    #[serde(default, deserialize_with = "present")]
+    rules: Option<Vec<SourceRule>>,
     #[serde(default)]
     invert: bool,
     #[serde(default)]
@@ -1822,8 +1841,6 @@ struct SourceRule {
     process_name: OneOrMany<String>,
     #[serde(default)]
     package_name: OneOrMany<String>,
-    #[serde(flatten)]
-    extra: HashMap<String, serde_json::Value>,
 }
 
 fn parse_port_range_str(raw: &str) -> Result<(u16, u16)> {
@@ -1846,22 +1863,17 @@ fn parse_port_range_str(raw: &str) -> Result<(u16, u16)> {
     Ok((lo, hi))
 }
 
-fn is_logical_source_rule(raw: &SourceRule) -> bool {
-    raw.rule_type
-        .as_deref()
-        .is_some_and(|t| t.eq_ignore_ascii_case("logical"))
-}
-
 fn is_default_source_rule_type(raw: &SourceRule) -> bool {
     raw.rule_type
         .as_deref()
-        .is_none_or(|t| t.is_empty() || t.eq_ignore_ascii_case("default"))
+        .is_none_or(|t| t.eq_ignore_ascii_case("default"))
 }
 
 fn is_pure_dst_ip_source_rule(raw: &SourceRule) -> bool {
     !raw.invert
         && is_default_source_rule_type(raw)
-        && raw.extra.is_empty()
+        && raw.mode.is_none()
+        && raw.rules.is_none()
         && !raw.ip_cidr.0.is_empty()
         && raw.domain.0.is_empty()
         && raw.domain_suffix.0.is_empty()
@@ -1878,18 +1890,37 @@ fn is_pure_dst_ip_source_rule(raw: &SourceRule) -> bool {
         && raw.package_name.0.is_empty()
 }
 
-fn has_indexable_domain_entry(raw: &str, strip_leading_dot: bool) -> bool {
-    let mut ok = false;
-    with_normalized_domain(raw, strip_leading_dot, |norm| {
-        ok = is_indexable(norm);
-    });
-    ok
+fn is_pure_domain_source_rule(raw: &SourceRule) -> bool {
+    !raw.invert
+        && is_default_source_rule_type(raw)
+        && raw.mode.is_none()
+        && raw.rules.is_none()
+        && raw.ip_cidr.0.is_empty()
+        && raw.source_ip_cidr.0.is_empty()
+        && raw.port.0.is_empty()
+        && raw.port_range.0.is_empty()
+        && raw.source_port.0.is_empty()
+        && raw.source_port_range.0.is_empty()
+        && raw.network.0.is_empty()
+        && raw.protocol.0.is_empty()
+        && raw.process_name.0.is_empty()
+        && raw.package_name.0.is_empty()
+        && (!raw.domain.0.is_empty()
+            || !raw.domain_suffix.0.is_empty()
+            || !raw.domain_keyword.0.is_empty()
+            || !raw.domain_regex.0.is_empty())
 }
 
-fn is_pure_domain_source_rule(raw: &SourceRule) -> bool {
-    if raw.invert
-        || !is_default_source_rule_type(raw)
-        || !raw.extra.is_empty()
+fn compile_source_rule(raw: SourceRule, depth: usize) -> Result<HeadlessRule> {
+    ensure!(
+        depth <= MAX_RULE_DEPTH,
+        "source rule-set nesting exceeds maximum depth ({MAX_RULE_DEPTH})"
+    );
+    let kind = raw.rule_type.as_deref().unwrap_or("default");
+    let has_criteria = !raw.domain.0.is_empty()
+        || !raw.domain_suffix.0.is_empty()
+        || !raw.domain_keyword.0.is_empty()
+        || !raw.domain_regex.0.is_empty()
         || !raw.ip_cidr.0.is_empty()
         || !raw.source_ip_cidr.0.is_empty()
         || !raw.port.0.is_empty()
@@ -1899,39 +1930,24 @@ fn is_pure_domain_source_rule(raw: &SourceRule) -> bool {
         || !raw.network.0.is_empty()
         || !raw.protocol.0.is_empty()
         || !raw.process_name.0.is_empty()
-        || !raw.package_name.0.is_empty()
-    {
-        return false;
-    }
-    !raw.domain_keyword.0.is_empty()
-        || !raw.domain_regex.0.is_empty()
-        || raw
-            .domain
-            .0
-            .iter()
-            .any(|d| has_indexable_domain_entry(d, false))
-        || raw
-            .domain_suffix
-            .0
-            .iter()
-            .any(|s| has_indexable_domain_entry(s, true))
-}
-
-fn compile_source_rule(raw: SourceRule, depth: usize) -> Result<HeadlessRule> {
-    ensure!(
-        depth <= MAX_RULE_DEPTH,
-        "source rule-set nesting exceeds maximum depth ({MAX_RULE_DEPTH})"
-    );
-    if is_logical_source_rule(&raw) {
+        || !raw.package_name.0.is_empty();
+    if kind.eq_ignore_ascii_case("logical") {
+        ensure!(
+            !has_criteria,
+            "logical rule cannot contain default criteria; put them in nested rules"
+        );
+        let rules = raw.rules.unwrap_or_default();
+        ensure!(!rules.is_empty(), "logical rule requires non-empty rules");
         let mode = match raw.mode.as_deref().map(str::to_ascii_lowercase).as_deref() {
             Some("and") => LogicalMode::And,
             Some("or") => LogicalMode::Or,
-            other => bail!("invalid logical rule mode: {other:?}"),
+            other => bail!("invalid logical rule mode: {other:?}; expected 'and' or 'or'"),
         };
-        let has_unsupported_cond = !raw.extra.is_empty();
-        let mut sub_rules = Vec::with_capacity(raw.rules.len());
-        for sub in raw.rules {
-            sub_rules.push(compile_source_rule(sub, depth + 1)?);
+        let has_unsupported_cond = false;
+        let mut sub_rules = Vec::with_capacity(rules.len());
+        for (i, sub) in rules.into_iter().enumerate() {
+            sub_rules
+                .push(compile_source_rule(sub, depth + 1).with_context(|| format!("rules[{i}]"))?);
         }
         let has_unsupported_child = sub_rules.iter().any(HeadlessRule::has_unsupported_cond);
         return Ok(HeadlessRule::Logical(LogicalRule {
@@ -1943,23 +1959,59 @@ fn compile_source_rule(raw: SourceRule, depth: usize) -> Result<HeadlessRule> {
         }));
     }
 
-    let has_unsupported_cond = !raw.extra.is_empty() || !is_default_source_rule_type(&raw);
+    ensure!(
+        kind.eq_ignore_ascii_case("default"),
+        "unsupported source rule type {kind:?}; expected default or logical"
+    );
+    ensure!(
+        raw.mode.is_none() && raw.rules.is_none(),
+        "mode and rules require type logical"
+    );
+    ensure!(
+        has_criteria,
+        "default rule requires at least one match criterion"
+    );
+    ensure!(
+        raw.network.0.iter().all(|n| n.trim() == n),
+        "network must not contain surrounding whitespace"
+    );
+    for (field, values) in [
+        ("domain_keyword", &raw.domain_keyword.0),
+        ("domain_regex", &raw.domain_regex.0),
+        ("network", &raw.network.0),
+        ("protocol", &raw.protocol.0),
+        ("process_name", &raw.process_name.0),
+        ("package_name", &raw.package_name.0),
+    ] {
+        ensure!(
+            values.iter().all(|s| !s.trim().is_empty()),
+            "{field} requires non-empty values"
+        );
+    }
+
+    let has_unsupported_cond = false;
     let has_raw_domain = !raw.domain.0.is_empty() || !raw.domain_suffix.0.is_empty();
 
     let mut domain_trie = DomainTrie::new();
-    for exact in &raw.domain.0 {
-        with_normalized_domain(exact, false, |lower| {
-            if is_indexable(lower) {
-                domain_trie.insert_exact(lower, ());
-            }
-        });
+    for exact in raw.domain.0 {
+        let lower = exact.trim_end_matches('.').to_ascii_lowercase();
+        ensure!(
+            is_indexable(&lower) && !lower.trim().is_empty(),
+            "invalid domain {exact:?}; expected non-empty domain labels"
+        );
+        domain_trie.insert_exact(&lower, ());
     }
-    for suffix in &raw.domain_suffix.0 {
-        with_normalized_domain(suffix, true, |stripped| {
-            if is_indexable(stripped) {
-                domain_trie.insert_suffix(stripped, ());
-            }
-        });
+    for suffix in raw.domain_suffix.0 {
+        let stripped = suffix
+            .strip_prefix('.')
+            .unwrap_or(&suffix)
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
+        ensure!(
+            is_indexable(&stripped) && !stripped.trim().is_empty(),
+            "invalid domain_suffix {suffix:?}; expected non-empty domain labels"
+        );
+        domain_trie.insert_suffix(&stripped, ());
     }
     domain_trie.seal();
 
@@ -3483,6 +3535,65 @@ mod tests {
     }
 
     #[test]
+    fn source_rules_reject_ignored_or_empty_conditions() {
+        for (rule, reason) in [
+            (r#"{"process_path":"/bin/test"}"#, "process_path"),
+            (r#"{"port":443,"domian":"test"}"#, "domian"),
+            (r#"{"type":"other","port":443}"#, "type"),
+            (r#"{}"#, "criterion"),
+            (r#"{"type":"default","invert":true}"#, "criterion"),
+            (r#"{"domain":[],"port":443}"#, "empty"),
+            (r#"{"domain":["test","bad..test"]}"#, "domain"),
+            (r#"{"domain_suffix":".","port":443}"#, "domain_suffix"),
+            (r#"{"domain_keyword":""}"#, "domain_keyword"),
+            (r#"{"network":""}"#, "network"),
+            (r#"{"network":"udp ","invert":true}"#, "network"),
+            (r#"{"port":443,"rules":[]}"#, "logical"),
+            (r#"{"mode":"or","port":443}"#, "logical"),
+            (r#"{"type":"logical","mode":"and","rules":[]}"#, "rules"),
+            (
+                r#"{"type":"logical","mode":"or","rules":[{}]}"#,
+                "criterion",
+            ),
+            (
+                r#"{"type":"logical","mode":"or","rules":[{"port":80}],"port":443}"#,
+                "criteria",
+            ),
+        ] {
+            let json = format!(r#"{{"rules":[{{"port":80}},{rule}]}}"#);
+            let err = RuleSet::from_source_json(json.as_bytes())
+                .err()
+                .expect(rule);
+            assert!(err.to_string().contains(reason), "{rule}: {err:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_source_reload_preserves_installed_rules() {
+        let file =
+            std::env::temp_dir().join(format!("xrust-srs-source-{}.json", std::process::id()));
+        std::fs::write(
+            &file,
+            br#"{"rules":[{"type":"default","domain":"example.org"}]}"#,
+        )
+        .unwrap();
+        let mgr = RuleSetManager::load_configs(vec![RuleSetConfig {
+            tag: "demo".into(),
+            kind: RuleSetKind::Local,
+            format: "source".into(),
+            path: Some(file.to_string_lossy().into_owned()),
+            ..RuleSetConfig::default()
+        }])
+        .unwrap();
+        let original = mgr.get("demo").unwrap();
+        std::fs::write(&file, br#"{"rules":[{"domian":"example.org"}]}"#).unwrap();
+        let result = mgr.update_one("demo").await;
+        std::fs::remove_file(file).unwrap();
+        assert!(result.is_err());
+        assert!(Arc::ptr_eq(&original, &mgr.get("demo").unwrap()));
+    }
+
+    #[test]
     fn source_json_rule_set_loads_and_matches() {
         let json = br#"{
             "version": 2,
@@ -4340,10 +4451,7 @@ mod tests {
                 }
             ]
         }"#;
-        let rs_json = RuleSet::from_source_json(json).unwrap();
-        assert!(!rs_json.has_dst_ip_cond());
-        assert!(!rs_json.matches(&probe_query));
-        assert!(!rs_json.matches_any_ip(&probe_query, &[IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4))]));
+        assert!(RuleSet::from_source_json(json).is_err());
     }
 
     #[test]

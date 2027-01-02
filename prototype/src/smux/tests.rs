@@ -417,6 +417,44 @@ async fn fuzz_wire() {
 }
 
 #[tokio::test]
+async fn h2mux_vision_end_precedes_plain_and_padded_settings() -> Result<()> {
+    let id = Uuid::from_bytes([0x42; 16]);
+    for (hello, padding) in [
+        (hello_proto(PROTO_H2MUX, false)?, false),
+        (vec![1, PROTO_H2MUX, 0], false),
+        (hello_proto(PROTO_H2MUX, true)?, true),
+    ] {
+        let (mut client, server) = tokio::io::duplex(8192);
+        let (r, w) = tokio::io::split(server);
+        let task = tokio::spawn(relay(
+            r,
+            w,
+            test_mux_context("127.0.0.1:1".parse()?),
+            Some(id),
+        ));
+        client.write_all(&hello).await?;
+        let mut frame = [0; 21];
+        timeout(Duration::from_secs(2), client.read_exact(&mut frame)).await??;
+        assert_eq!(&frame[..16], id.as_bytes());
+        assert_eq!(frame[16..], [crate::vision::END, 0, 0, 0, 0]);
+
+        let mut io: Box<dyn crate::backend::Tunnel> = if padding {
+            Box::new(PaddedIo::new(client))
+        } else {
+            Box::new(client)
+        };
+        io.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await?;
+        io.flush().await?;
+        let mut header = [0; 9];
+        timeout(Duration::from_secs(2), io.read_exact(&mut header)).await??;
+        assert_eq!(header[3..], [4, 0, 0, 0, 0, 0], "expected HTTP/2 SETTINGS");
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn h2mux_tcp_udp_and_padding_round_trip() -> Result<()> {
     let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let tcp_addr = tcp_listener.local_addr()?;
