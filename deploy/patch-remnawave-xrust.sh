@@ -2994,6 +2994,938 @@ ${PATCH_MARKER_START}
         return null;
     }
 
+    // =========================================================================
+    // TOML / YAML detection, parsing, serialization & paste reformatting
+    // =========================================================================
+    function detectConfigFormat(text) {
+        if (typeof text !== 'string') return 'json';
+        const cleaned = text.replace(/^\\uFEFF/, '');
+        const lines = cleaned.split(/\\r?\\n/);
+        let firstNonEmpty = '';
+        for (let i = 0; i < lines.length; i++) {
+            const t = lines[i].trim();
+            if (t) {
+                firstNonEmpty = t;
+                break;
+            }
+        }
+        if (!firstNonEmpty) return 'json';
+        if (firstNonEmpty.startsWith('{')) return 'json';
+        if (firstNonEmpty === '---' || firstNonEmpty.startsWith('--- ')) return 'yaml';
+
+        let tomlScore = 0;
+        let yamlScore = 0;
+        let scanned = 0;
+        for (let i = 0; i < lines.length && scanned < 60; i++) {
+            const t = lines[i].trim();
+            if (!t || t.startsWith('#')) continue;
+            scanned++;
+            if (/^\\[\\[?[A-Za-z0-9_."-]+(?:\\s*\\.\\s*[A-Za-z0-9_."-]+)*\\]\\]?\\s*(?:#.*)?$/.test(t)) {
+                return 'toml';
+            }
+            if (/^[A-Za-z0-9_."-]+(?:\\s*\\.\\s*[A-Za-z0-9_."-]+)*\\s*=/.test(t)) {
+                tomlScore++;
+            } else if (/^(?:-\\s+)?[A-Za-z0-9_."-]+\\s*:(?:\\s|$)/.test(t)) {
+                yamlScore++;
+            }
+        }
+        if (tomlScore > 0 && tomlScore >= yamlScore) return 'toml';
+        if (yamlScore > 0) return 'yaml';
+        if (firstNonEmpty.startsWith('[')) return 'json';
+        return 'json';
+    }
+
+    function stripInlineComment(line) {
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (inDouble) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === '\\\\') {
+                    escaped = true;
+                } else if (ch === '"') {
+                    inDouble = false;
+                }
+            } else if (inSingle) {
+                if (ch === "'") {
+                    inSingle = false;
+                }
+            } else {
+                if (ch === '"') {
+                    inDouble = true;
+                } else if (ch === "'") {
+                    inSingle = true;
+                } else if (ch === '#') {
+                    return line.slice(0, i);
+                }
+            }
+        }
+        return line;
+    }
+
+    function splitTopLevel(str, delim) {
+        const parts = [];
+        let start = 0;
+        let depthBrack = 0;
+        let depthBrace = 0;
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (inDouble) {
+                if (escaped) {
+                    escaped = false;
+                } else if (ch === '\\\\') {
+                    escaped = true;
+                } else if (ch === '"') {
+                    inDouble = false;
+                }
+            } else if (inSingle) {
+                if (ch === "'") {
+                    inSingle = false;
+                }
+            } else {
+                if (ch === '"') inDouble = true;
+                else if (ch === "'") inSingle = true;
+                else if (ch === '[') depthBrack++;
+                else if (ch === ']') depthBrack--;
+                else if (ch === '{') depthBrace++;
+                else if (ch === '}') depthBrace--;
+                else if (ch === delim && depthBrack === 0 && depthBrace === 0) {
+                    parts.push(str.slice(start, i));
+                    start = i + 1;
+                }
+            }
+        }
+        parts.push(str.slice(start));
+        return parts;
+    }
+
+    function parseTomlKeyPath(raw) {
+        const parts = [];
+        let cur = '';
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < raw.length; i++) {
+            const ch = raw[i];
+            if (inDouble) {
+                if (escaped) {
+                    escaped = false;
+                    cur += ch;
+                } else if (ch === '\\\\') {
+                    escaped = true;
+                    cur += ch;
+                } else if (ch === '"') {
+                    inDouble = false;
+                    cur += ch;
+                } else {
+                    cur += ch;
+                }
+            } else if (inSingle) {
+                if (ch === "'") inSingle = false;
+                cur += ch;
+            } else {
+                if (ch === '"') {
+                    inDouble = true;
+                    cur += ch;
+                } else if (ch === "'") {
+                    inSingle = true;
+                    cur += ch;
+                } else if (ch === '.') {
+                    parts.push(cur.trim());
+                    cur = '';
+                } else {
+                    cur += ch;
+                }
+            }
+        }
+        parts.push(cur.trim());
+        return parts.map((p) => {
+            if (!p) throw new Error('empty key segment');
+            if (p.startsWith('"') && p.endsWith('"')) return JSON.parse(p);
+            if (p.startsWith("'") && p.endsWith("'")) return p.slice(1, -1);
+            if (!/^[A-Za-z0-9_-]+$/.test(p)) throw new Error('invalid bare key "' + p + '"');
+            return p;
+        });
+    }
+
+    function parseTomlValue(raw) {
+        const s = raw.trim();
+        if (!s) throw new Error('expected value');
+        if (s === 'true') return true;
+        if (s === 'false') return false;
+        if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+            return JSON.parse(s);
+        }
+        if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+            return s.slice(1, -1);
+        }
+        if (s.startsWith('[')) {
+            if (!s.endsWith(']')) throw new Error('unterminated array');
+            const inner = s.slice(1, -1).trim();
+            if (!inner) return [];
+            const items = splitTopLevel(inner, ',');
+            const out = [];
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i].trim();
+                if (!it) continue;
+                out.push(parseTomlValue(it));
+            }
+            return out;
+        }
+        if (s.startsWith('{')) {
+            if (!s.endsWith('}')) throw new Error('unterminated inline table');
+            const inner = s.slice(1, -1).trim();
+            const obj = {};
+            if (!inner) return obj;
+            const pairs = splitTopLevel(inner, ',');
+            for (let i = 0; i < pairs.length; i++) {
+                const pair = pairs[i].trim();
+                if (!pair) continue;
+                const eqIdx = findTopLevelChar(pair, '=');
+                if (eqIdx === -1) throw new Error('expected "=" in inline table');
+                const kPath = parseTomlKeyPath(pair.slice(0, eqIdx).trim());
+                const v = parseTomlValue(pair.slice(eqIdx + 1));
+                setNestedValue(obj, kPath, v);
+            }
+            return obj;
+        }
+        if (/^[+-]?0x[0-9a-fA-F_]+$/.test(s)) {
+            return parseInt(s.replace(/_/g, ''), 16);
+        }
+        if (/^[+-]?\\d[\\d_]*$/.test(s)) {
+            return parseInt(s.replace(/_/g, ''), 10);
+        }
+        if (/^[+-]?\\d[\\d_]*(?:\\.\\d[\\d_]*)?(?:[eE][+-]?\\d[\\d_]*)?$/.test(s)) {
+            return parseFloat(s.replace(/_/g, ''));
+        }
+        throw new Error('invalid TOML value: ' + s);
+    }
+
+    function findTopLevelChar(str, target) {
+        let depthBrack = 0;
+        let depthBrace = 0;
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (inDouble) {
+                if (escaped) escaped = false;
+                else if (ch === '\\\\') escaped = true;
+                else if (ch === '"') inDouble = false;
+            } else if (inSingle) {
+                if (ch === "'") inSingle = false;
+            } else {
+                if (ch === '"') inDouble = true;
+                else if (ch === "'") inSingle = true;
+                else if (ch === '[') depthBrack++;
+                else if (ch === ']') depthBrack--;
+                else if (ch === '{') depthBrace++;
+                else if (ch === '}') depthBrace--;
+                else if (ch === target && depthBrack === 0 && depthBrace === 0) return i;
+            }
+        }
+        return -1;
+    }
+
+    function bracketBalance(str) {
+        let depthBrack = 0;
+        let depthBrace = 0;
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (inDouble) {
+                if (escaped) escaped = false;
+                else if (ch === '\\\\') escaped = true;
+                else if (ch === '"') inDouble = false;
+            } else if (inSingle) {
+                if (ch === "'") inSingle = false;
+            } else {
+                if (ch === '"') inDouble = true;
+                else if (ch === "'") inSingle = true;
+                else if (ch === '[') depthBrack++;
+                else if (ch === ']') depthBrack--;
+                else if (ch === '{') depthBrace++;
+                else if (ch === '}') depthBrace--;
+            }
+        }
+        return depthBrack + depthBrace;
+    }
+
+    function setNestedValue(target, path, val) {
+        let cur = target;
+        for (let i = 0; i < path.length - 1; i++) {
+            const seg = path[i];
+            if (cur[seg] === undefined) {
+                cur[seg] = {};
+            } else if (Array.isArray(cur[seg])) {
+                cur = cur[seg][cur[seg].length - 1];
+                continue;
+            } else if (typeof cur[seg] !== 'object' || cur[seg] === null) {
+                throw new Error('cannot traverse non-table "' + seg + '"');
+            }
+            cur = cur[seg];
+        }
+        cur[path[path.length - 1]] = val;
+    }
+
+    function parseToml(text) {
+        const root = {};
+        let current = root;
+        const lines = text.replace(/^\\uFEFF/, '').split(/\\r?\\n/);
+        for (let i = 0; i < lines.length; i++) {
+            const rawLine = stripInlineComment(lines[i]).trim();
+            if (!rawLine) continue;
+
+            if (rawLine.startsWith('[[') && rawLine.endsWith(']]')) {
+                const path = parseTomlKeyPath(rawLine.slice(2, -2).trim());
+                let cur = root;
+                for (let j = 0; j < path.length - 1; j++) {
+                    const seg = path[j];
+                    if (cur[seg] === undefined) cur[seg] = {};
+                    if (Array.isArray(cur[seg])) {
+                        cur = cur[seg][cur[seg].length - 1];
+                    } else {
+                        cur = cur[seg];
+                    }
+                }
+                const last = path[path.length - 1];
+                if (cur[last] === undefined) cur[last] = [];
+                if (!Array.isArray(cur[last])) {
+                    throw new Error('line ' + (i + 1) + ': "' + last + '" is not an array of tables');
+                }
+                const entry = {};
+                cur[last].push(entry);
+                current = entry;
+                continue;
+            }
+
+            if (rawLine.startsWith('[') && rawLine.endsWith(']')) {
+                const path = parseTomlKeyPath(rawLine.slice(1, -1).trim());
+                let cur = root;
+                for (let j = 0; j < path.length; j++) {
+                    const seg = path[j];
+                    if (cur[seg] === undefined) cur[seg] = {};
+                    if (Array.isArray(cur[seg])) {
+                        cur = cur[seg][cur[seg].length - 1];
+                    } else {
+                        cur = cur[seg];
+                    }
+                }
+                current = cur;
+                continue;
+            }
+
+            const eqIdx = findTopLevelChar(rawLine, '=');
+            if (eqIdx === -1) {
+                throw new Error('line ' + (i + 1) + ': expected "="');
+            }
+            const kPath = parseTomlKeyPath(rawLine.slice(0, eqIdx).trim());
+            let valStr = rawLine.slice(eqIdx + 1).trim();
+            while (bracketBalance(valStr) > 0 && i + 1 < lines.length) {
+                i++;
+                const nextPart = stripInlineComment(lines[i]).trim();
+                if (nextPart) valStr += ' ' + nextPart;
+            }
+            try {
+                const val = parseTomlValue(valStr);
+                setNestedValue(current, kPath, val);
+            } catch (e) {
+                throw new Error('line ' + (i + 1) + ': ' + (e && e.message ? e.message : String(e)));
+            }
+        }
+        return root;
+    }
+
+    function stripYamlComment(line) {
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < line.length; i++) {
+            const ch = line[i];
+            if (inDouble) {
+                if (escaped) escaped = false;
+                else if (ch === '\\\\') escaped = true;
+                else if (ch === '"') inDouble = false;
+            } else if (inSingle) {
+                if (ch === "'") {
+                    if (line[i + 1] === "'") { i++; continue; }
+                    inSingle = false;
+                }
+            } else {
+                if (ch === '"') inDouble = true;
+                else if (ch === "'") inSingle = true;
+                else if (ch === '#' && (i === 0 || /\\s/.test(line[i - 1]))) {
+                    return line.slice(0, i);
+                }
+            }
+        }
+        return line;
+    }
+
+    function findYamlColon(str) {
+        let depthBrack = 0;
+        let depthBrace = 0;
+        let inDouble = false;
+        let inSingle = false;
+        let escaped = false;
+        for (let i = 0; i < str.length; i++) {
+            const ch = str[i];
+            if (inDouble) {
+                if (escaped) escaped = false;
+                else if (ch === '\\\\') escaped = true;
+                else if (ch === '"') inDouble = false;
+            } else if (inSingle) {
+                if (ch === "'") {
+                    if (str[i + 1] === "'") { i++; continue; }
+                    inSingle = false;
+                }
+            } else {
+                if (ch === '"') inDouble = true;
+                else if (ch === "'") inSingle = true;
+                else if (ch === '[') depthBrack++;
+                else if (ch === ']') depthBrack--;
+                else if (ch === '{') depthBrace++;
+                else if (ch === '}') depthBrace--;
+                else if (ch === ':' && depthBrack === 0 && depthBrace === 0) {
+                    if (i + 1 === str.length || /\\s/.test(str[i + 1])) return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    function parseYamlScalar(raw) {
+        const s = raw.trim();
+        if (!s || s === 'null' || s === '~') return null;
+        if (s === 'true') return true;
+        if (s === 'false') return false;
+        if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) {
+            return JSON.parse(s);
+        }
+        if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) {
+            return s.slice(1, -1).replace(/''/g, "'");
+        }
+        if (s.startsWith('[')) {
+            if (!s.endsWith(']')) throw new Error('unterminated flow sequence');
+            const inner = s.slice(1, -1).trim();
+            if (!inner) return [];
+            const items = splitTopLevel(inner, ',');
+            const out = [];
+            for (let i = 0; i < items.length; i++) {
+                const it = items[i].trim();
+                if (!it) continue;
+                out.push(parseYamlScalar(it));
+            }
+            return out;
+        }
+        if (s.startsWith('{')) {
+            if (!s.endsWith('}')) throw new Error('unterminated flow mapping');
+            const inner = s.slice(1, -1).trim();
+            const obj = {};
+            if (!inner) return obj;
+            const pairs = splitTopLevel(inner, ',');
+            for (let i = 0; i < pairs.length; i++) {
+                const pair = pairs[i].trim();
+                if (!pair) continue;
+                const cIdx = findYamlColon(pair);
+                if (cIdx === -1) throw new Error('expected ":" in flow mapping');
+                const k = parseYamlKey(pair.slice(0, cIdx));
+                const v = parseYamlScalar(pair.slice(cIdx + 1));
+                obj[k] = v;
+            }
+            return obj;
+        }
+        if (/^[+-]?0x[0-9a-fA-F]+$/.test(s)) return parseInt(s, 16);
+        if (/^[+-]?\\d+$/.test(s)) return parseInt(s, 10);
+        if (/^[+-]?\\d+\\.\\d+(?:[eE][+-]?\\d+)?$/.test(s)) return parseFloat(s);
+        return s;
+    }
+
+    function parseYamlKey(raw) {
+        const s = raw.trim();
+        if (s.startsWith('"') && s.endsWith('"') && s.length >= 2) return JSON.parse(s);
+        if (s.startsWith("'") && s.endsWith("'") && s.length >= 2) return s.slice(1, -1).replace(/''/g, "'");
+        return s;
+    }
+
+    function parseYaml(text) {
+        const rawLines = text.replace(/^\\uFEFF/, '').split(/\\r?\\n/);
+        const lines = [];
+        for (let i = 0; i < rawLines.length; i++) {
+            const noComment = stripYamlComment(rawLines[i]).replace(/\\s+$/, '');
+            const trimmed = noComment.trim();
+            if (!trimmed || trimmed === '---' || trimmed === '...') continue;
+            const indent = noComment.length - noComment.trimStart().length;
+            lines.push({ indent, text: trimmed, lineNo: i + 1 });
+        }
+        if (lines.length === 0) return {};
+
+        let idx = 0;
+
+        function parseBlock(minIndent) {
+            if (idx >= lines.length) return null;
+            if (lines[idx].text === '-' || lines[idx].text.startsWith('- ')) {
+                return parseSeq(lines[idx].indent);
+            }
+            return parseMap(minIndent);
+        }
+
+        function parseSeq(seqIndent) {
+            const arr = [];
+            while (idx < lines.length) {
+                const cur = lines[idx];
+                if (cur.indent < seqIndent) break;
+                if (cur.indent > seqIndent) {
+                    throw new Error('line ' + cur.lineNo + ': unexpected indentation in sequence');
+                }
+                if (cur.text !== '-' && !cur.text.startsWith('- ')) break;
+                const rest = cur.text.length > 1 ? cur.text.slice(2).trim() : '';
+                idx++;
+                if (!rest) {
+                    if (idx < lines.length && lines[idx].indent > seqIndent) {
+                        arr.push(parseBlock(lines[idx].indent));
+                    } else {
+                        arr.push(null);
+                    }
+                    continue;
+                }
+                const cIdx = findYamlColon(rest);
+                if (cIdx !== -1 && !rest.startsWith('{') && !rest.startsWith('[')) {
+                    const obj = {};
+                    const k = parseYamlKey(rest.slice(0, cIdx));
+                    const valPart = rest.slice(cIdx + 1).trim();
+                    const itemIndent = seqIndent + 2;
+                    if (valPart) {
+                        obj[k] = parseYamlScalar(valPart);
+                    } else if (idx < lines.length && lines[idx].indent > itemIndent) {
+                        obj[k] = parseBlock(lines[idx].indent);
+                    } else {
+                        obj[k] = null;
+                    }
+                    while (idx < lines.length && lines[idx].indent >= itemIndent) {
+                        if (lines[idx].indent === itemIndent && (lines[idx].text === '-' || lines[idx].text.startsWith('- '))) {
+                            break;
+                        }
+                        const sub = lines[idx];
+                        const scIdx = findYamlColon(sub.text);
+                        if (scIdx === -1) {
+                            throw new Error('line ' + sub.lineNo + ': expected "key: value"');
+                        }
+                        const sk = parseYamlKey(sub.text.slice(0, scIdx));
+                        const sv = sub.text.slice(scIdx + 1).trim();
+                        idx++;
+                        if (sv) {
+                            obj[sk] = parseYamlScalar(sv);
+                        } else if (idx < lines.length && lines[idx].indent > sub.indent) {
+                            obj[sk] = parseBlock(lines[idx].indent);
+                        } else {
+                            obj[sk] = null;
+                        }
+                    }
+                    arr.push(obj);
+                } else {
+                    arr.push(parseYamlScalar(rest));
+                }
+            }
+            return arr;
+        }
+
+        function parseMap(mapIndent) {
+            const obj = {};
+            while (idx < lines.length) {
+                const cur = lines[idx];
+                if (cur.indent < mapIndent) break;
+                if (cur.indent > mapIndent) {
+                    throw new Error('line ' + cur.lineNo + ': unexpected indentation');
+                }
+                const cIdx = findYamlColon(cur.text);
+                if (cIdx === -1) {
+                    throw new Error('line ' + cur.lineNo + ': expected "key: value"');
+                }
+                const k = parseYamlKey(cur.text.slice(0, cIdx));
+                const valPart = cur.text.slice(cIdx + 1).trim();
+                idx++;
+                if (valPart) {
+                    obj[k] = parseYamlScalar(valPart);
+                } else if (idx < lines.length && lines[idx].indent > mapIndent) {
+                    obj[k] = parseBlock(lines[idx].indent);
+                } else if (idx < lines.length && lines[idx].indent === mapIndent && (lines[idx].text === '-' || lines[idx].text.startsWith('- '))) {
+                    obj[k] = parseSeq(mapIndent);
+                } else {
+                    obj[k] = null;
+                }
+            }
+            return obj;
+        }
+
+        return parseBlock(lines[0].indent);
+    }
+
+    function tomlKey(k) {
+        return /^[A-Za-z0-9_-]+$/.test(k) ? k : JSON.stringify(k);
+    }
+
+    function isPlainObject(v) {
+        return v !== null && typeof v === 'object' && !Array.isArray(v);
+    }
+
+    function tomlInlineValue(v) {
+        if (v === null || v === undefined) return '""';
+        if (typeof v === 'string') return JSON.stringify(v);
+        if (typeof v === 'number' || typeof v === 'boolean') return String(v);
+        if (Array.isArray(v)) {
+            return '[' + v.map(tomlInlineValue).join(', ') + ']';
+        }
+        if (isPlainObject(v)) {
+            const keys = Object.keys(v);
+            return '{ ' + keys.map((k) => tomlKey(k) + ' = ' + tomlInlineValue(v[k])).join(', ') + ' }';
+        }
+        return JSON.stringify(v);
+    }
+
+    function emitTomlTable(obj, prefix, sections) {
+        const scalarLines = [];
+        const subTables = [];
+        const arrayTables = [];
+        const keys = Object.keys(obj);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const v = obj[k];
+            if (v === undefined) continue;
+            if (isPlainObject(v)) {
+                subTables.push([k, v]);
+            } else if (Array.isArray(v) && v.length > 0 && v.every(isPlainObject)) {
+                arrayTables.push([k, v]);
+            } else {
+                scalarLines.push(tomlKey(k) + ' = ' + tomlInlineValue(v));
+            }
+        }
+        if (scalarLines.length > 0) {
+            sections.push(scalarLines.join('\\n'));
+        }
+        for (let i = 0; i < subTables.length; i++) {
+            const [k, v] = subTables[i];
+            const fullKey = prefix ? prefix + '.' + tomlKey(k) : tomlKey(k);
+            const subSections = [];
+            emitTomlTable(v, fullKey, subSections);
+            if (subSections.length === 0) {
+                sections.push('[' + fullKey + ']');
+            } else if (subSections[0].startsWith('[')) {
+                sections.push(subSections.join('\\n\\n'));
+            } else {
+                sections.push('[' + fullKey + ']\\n' + subSections[0]);
+                for (let j = 1; j < subSections.length; j++) {
+                    sections.push(subSections[j]);
+                }
+            }
+        }
+        for (let i = 0; i < arrayTables.length; i++) {
+            const [k, arr] = arrayTables[i];
+            const fullKey = prefix ? prefix + '.' + tomlKey(k) : tomlKey(k);
+            for (let j = 0; j < arr.length; j++) {
+                const itemSections = [];
+                emitTomlTable(arr[j], fullKey, itemSections);
+                if (itemSections.length === 0) {
+                    sections.push('[[' + fullKey + ']]');
+                } else if (itemSections[0].startsWith('[')) {
+                    sections.push('[[' + fullKey + ']]\\n\\n' + itemSections.join('\\n\\n'));
+                } else {
+                    sections.push('[[' + fullKey + ']]\\n' + itemSections[0]);
+                    for (let m = 1; m < itemSections.length; m++) {
+                        sections.push(itemSections[m]);
+                    }
+                }
+            }
+        }
+    }
+
+    function toToml(value, opts) {
+        const arrayTableKey = opts && opts.arrayTableKey ? opts.arrayTableKey : '';
+        if (arrayTableKey) {
+            const items = Array.isArray(value) ? value : [value];
+            const blocks = [];
+            for (let i = 0; i < items.length; i++) {
+                const sections = [];
+                emitTomlTable(items[i], arrayTableKey, sections);
+                if (sections.length === 0) {
+                    blocks.push('[[' + arrayTableKey + ']]');
+                } else if (sections[0].startsWith('[')) {
+                    blocks.push('[[' + arrayTableKey + ']]\\n\\n' + sections.join('\\n\\n'));
+                } else {
+                    blocks.push('[[' + arrayTableKey + ']]\\n' + sections[0]);
+                    for (let j = 1; j < sections.length; j++) {
+                        blocks.push(sections[j]);
+                    }
+                }
+            }
+            return blocks.join('\\n\\n');
+        }
+        const sections = [];
+        emitTomlTable(value, '', sections);
+        return sections.join('\\n\\n');
+    }
+
+    function yamlKey(k) {
+        if (/^[A-Za-z0-9_.-]+$/.test(k) && !/^(?:true|false|null|~|yes|no|on|off)$/i.test(k)) {
+            return k;
+        }
+        return JSON.stringify(k);
+    }
+
+    function yamlScalar(v) {
+        if (v === null || v === undefined) return 'null';
+        if (typeof v === 'boolean' || typeof v === 'number') return String(v);
+        if (typeof v === 'string') {
+            if (
+                v === '' ||
+                /^(?:true|false|null|~|yes|no|on|off)$/i.test(v) ||
+                /^[+-]?\\d+(?:\\.\\d+)?$/.test(v) ||
+                /[\\r\\n:#\\[\\]{},&*!|>'"%@\\x60]/.test(v) ||
+                /^\\s|\\s$/.test(v) ||
+                /^[-?]\\s/.test(v)
+            ) {
+                return JSON.stringify(v);
+            }
+            return v;
+        }
+        return JSON.stringify(v);
+    }
+
+    function formatYamlValue(v, indent) {
+        const pad = ' '.repeat(indent);
+        if (Array.isArray(v)) {
+            if (v.length === 0) return '[]';
+            const lines = [];
+            for (let i = 0; i < v.length; i++) {
+                const item = v[i];
+                if (isPlainObject(item)) {
+                    const keys = Object.keys(item);
+                    if (keys.length === 0) {
+                        lines.push(pad + '- {}');
+                    } else {
+                        for (let j = 0; j < keys.length; j++) {
+                            const k = keys[j];
+                            const val = item[k];
+                            const prefix = j === 0 ? pad + '- ' : pad + '  ';
+                            if (isPlainObject(val) && Object.keys(val).length > 0) {
+                                lines.push(prefix + yamlKey(k) + ':');
+                                lines.push(formatYamlValue(val, indent + 4));
+                            } else if (Array.isArray(val) && val.length > 0) {
+                                lines.push(prefix + yamlKey(k) + ':');
+                                lines.push(formatYamlValue(val, indent + 4));
+                            } else {
+                                const rendered = isPlainObject(val) ? '{}' : Array.isArray(val) ? '[]' : yamlScalar(val);
+                                lines.push(prefix + yamlKey(k) + ': ' + rendered);
+                            }
+                        }
+                    }
+                } else if (Array.isArray(item)) {
+                    if (item.length === 0) {
+                        lines.push(pad + '- []');
+                    } else {
+                        lines.push(pad + '-');
+                        lines.push(formatYamlValue(item, indent + 2));
+                    }
+                } else {
+                    lines.push(pad + '- ' + yamlScalar(item));
+                }
+            }
+            return lines.join('\\n');
+        }
+        if (isPlainObject(v)) {
+            const keys = Object.keys(v);
+            if (keys.length === 0) return '{}';
+            const lines = [];
+            for (let i = 0; i < keys.length; i++) {
+                const k = keys[i];
+                const val = v[k];
+                if (val === undefined) continue;
+                if (isPlainObject(val) && Object.keys(val).length > 0) {
+                    lines.push(pad + yamlKey(k) + ':');
+                    lines.push(formatYamlValue(val, indent + 2));
+                } else if (Array.isArray(val) && val.length > 0) {
+                    lines.push(pad + yamlKey(k) + ':');
+                    lines.push(formatYamlValue(val, indent + 2));
+                } else {
+                    const rendered = isPlainObject(val) ? '{}' : Array.isArray(val) ? '[]' : yamlScalar(val);
+                    lines.push(pad + yamlKey(k) + ': ' + rendered);
+                }
+            }
+            return lines.join('\\n');
+        }
+        return pad + yamlScalar(v);
+    }
+
+    function toYaml(value, opts) {
+        const indent = opts && typeof opts.indent === 'number' && opts.indent > 0 ? opts.indent : 0;
+        const asListItem = Boolean(opts && opts.asListItem);
+        if (asListItem) {
+            const items = Array.isArray(value) ? value : [value];
+            return formatYamlValue(items, indent);
+        }
+        return formatYamlValue(value, indent);
+    }
+
+    function parseJsonLenient(text) {
+        const trimmed = text.trim();
+        if (!trimmed || (!trimmed.startsWith('{') && !trimmed.startsWith('['))) {
+            return { ok: false, value: null };
+        }
+        try {
+            return { ok: true, value: JSON.parse(trimmed) };
+        } catch (_) {
+            const noTrailing = trimmed.replace(/,\\s*([}\\]])/g, '$1');
+            try {
+                return { ok: true, value: JSON.parse(noTrailing) };
+            } catch (_2) {
+                return { ok: false, value: null };
+            }
+        }
+    }
+
+    function inferSnippetKind(obj) {
+        if (!isPlainObject(obj)) return 'generic';
+        if ('inbounds' in obj || 'outbounds' in obj || 'routing' in obj) {
+            return 'full';
+        }
+        if (typeof obj.protocol === 'string') {
+            if ('listen' in obj || 'port' in obj) return 'inbound';
+            return 'outbound';
+        }
+        if ('outboundTag' in obj || 'balancerTag' in obj) {
+            return 'rule';
+        }
+        return 'generic';
+    }
+
+    globalThis.__xrustReformatPastedConfig = function (docText, pastedText, indent) {
+        if (typeof docText !== 'string' || typeof pastedText !== 'string') return null;
+        const docFormat = detectConfigFormat(docText);
+        if (docFormat !== 'toml' && docFormat !== 'yaml') return null;
+        const parsedRes = parseJsonLenient(pastedText);
+        if (!parsedRes.ok || parsedRes.value === null || typeof parsedRes.value !== 'object') {
+            return null;
+        }
+        const val = parsedRes.value;
+        const normIndent = typeof indent === 'number' && indent >= 0 ? indent : 0;
+
+        if (Array.isArray(val)) {
+            if (val.length === 0 || !val.every(isPlainObject)) return null;
+            const kind = inferSnippetKind(val[0]);
+            if (docFormat === 'toml') {
+                const keyMap = { outbound: 'outbounds', inbound: 'inbounds', rule: 'routing.rules' };
+                const arrayTableKey = keyMap[kind];
+                if (!arrayTableKey) return null;
+                return toToml(val, { arrayTableKey });
+            }
+            return toYaml(val, { asListItem: true, indent: normIndent });
+        }
+
+        const kind = inferSnippetKind(val);
+        if (docFormat === 'toml') {
+            if (kind === 'outbound') return toToml(val, { arrayTableKey: 'outbounds' });
+            if (kind === 'inbound') return toToml(val, { arrayTableKey: 'inbounds' });
+            if (kind === 'rule') return toToml(val, { arrayTableKey: 'routing.rules' });
+            return toToml(val);
+        }
+        if (kind === 'outbound' || kind === 'inbound' || kind === 'rule') {
+            return toYaml(val, { asListItem: true, indent: normIndent });
+        }
+        return toYaml(val, { asListItem: false, indent: normIndent });
+    };
+
+    function installConfigPasteReformatter() {
+        if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return;
+        if (globalThis.__XRUST_PASTE_REFORMATTER_INSTALLED__) return;
+        globalThis.__XRUST_PASTE_REFORMATTER_INSTALLED__ = true;
+
+        document.addEventListener('paste', (ev) => {
+            try {
+                const cd = ev.clipboardData;
+                if (!cd) return;
+                const pasted = cd.getData('text/plain');
+                if (!pasted) return;
+
+                const monacoEditorNs = globalThis.monaco && globalThis.monaco.editor;
+                if (monacoEditorNs && typeof monacoEditorNs.getModels === 'function') {
+                    let activeEditor = null;
+                    if (typeof monacoEditorNs.getEditors === 'function') {
+                        const editors = monacoEditorNs.getEditors();
+                        for (let i = 0; i < editors.length; i++) {
+                            if (editors[i] && typeof editors[i].hasTextFocus === 'function' && editors[i].hasTextFocus()) {
+                                activeEditor = editors[i];
+                                break;
+                            }
+                        }
+                    }
+                    const model = (activeEditor && typeof activeEditor.getModel === 'function' && activeEditor.getModel())
+                        || monacoEditorNs.getModels()[0];
+                    if (model && typeof model.getValue === 'function') {
+                        const docText = model.getValue();
+                        const sel = activeEditor && typeof activeEditor.getSelection === 'function'
+                            ? activeEditor.getSelection()
+                            : null;
+                        let indent = 0;
+                        if (sel && typeof model.getLineContent === 'function') {
+                            const lineText = model.getLineContent(sel.startLineNumber) || '';
+                            const m = lineText.match(/^(\\s*)/);
+                            if (m) indent = m[1].length;
+                        }
+                        const reformatted = globalThis.__xrustReformatPastedConfig(docText, pasted, indent);
+                        if (reformatted !== null) {
+                            ev.preventDefault();
+                            ev.stopPropagation();
+                            if (activeEditor && sel && typeof activeEditor.executeEdits === 'function') {
+                                activeEditor.executeEdits('xrust-paste-reformat', [{
+                                    range: sel,
+                                    text: reformatted,
+                                    forceMoveMarkers: true,
+                                }]);
+                            } else if (typeof document.execCommand === 'function') {
+                                document.execCommand('insertText', false, reformatted);
+                            }
+                            return;
+                        }
+                    }
+                }
+
+                const target = ev.target;
+                if (target && target.tagName === 'TEXTAREA' && typeof target.value === 'string') {
+                    const docText = target.value;
+                    const start = typeof target.selectionStart === 'number' ? target.selectionStart : docText.length;
+                    const end = typeof target.selectionEnd === 'number' ? target.selectionEnd : start;
+                    const lineStart = docText.lastIndexOf('\\n', start - 1) + 1;
+                    const linePrefix = docText.slice(lineStart, start);
+                    const m = linePrefix.match(/^(\\s*)/);
+                    const indent = m ? m[1].length : 0;
+                    const reformatted = globalThis.__xrustReformatPastedConfig(docText, pasted, indent);
+                    if (reformatted !== null) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        target.value = docText.slice(0, start) + reformatted + docText.slice(end);
+                        const nextPos = start + reformatted.length;
+                        target.selectionStart = nextPos;
+                        target.selectionEnd = nextPos;
+                        target.dispatchEvent(new Event('input', { bubbles: true }));
+                    }
+                }
+            } catch (_) {
+                // fail-open: never break normal paste
+            }
+        }, true);
+    }
+
+    installConfigPasteReformatter();
+
     function wrapXrayParseConfig(origFn) {
         if (typeof origFn !== 'function' || origFn.__xrustWrapped) return origFn;
         const wrapped = function (rawJson) {
@@ -3004,7 +3936,22 @@ ${PATCH_MARKER_START}
             try {
                 parsed = JSON.parse(rawJson);
             } catch (_) {
-                return origFn.call(this, rawJson);
+                const fmt = detectConfigFormat(rawJson);
+                if (fmt === 'toml') {
+                    try {
+                        parsed = parseToml(rawJson);
+                    } catch (e) {
+                        return 'TOML parse error: ' + (e && e.message ? e.message : String(e));
+                    }
+                } else if (fmt === 'yaml') {
+                    try {
+                        parsed = parseYaml(rawJson);
+                    } catch (e) {
+                        return 'YAML parse error: ' + (e && e.message ? e.message : String(e));
+                    }
+                } else {
+                    return origFn.call(this, rawJson);
+                }
             }
             const xrustErr = validateAndSanitizeXrust(parsed);
             if (xrustErr) return xrustErr;
