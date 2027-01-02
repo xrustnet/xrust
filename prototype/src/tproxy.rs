@@ -684,6 +684,10 @@ pub fn bind_tproxy_tcp_listener_with_options(
         sock.set_only_v6(v6only)?;
     }
     set_ip_transparent(&sock, addr.is_ipv6())?;
+    #[cfg(target_os = "linux")]
+    if addr.is_ipv6() && !v6only {
+        set_ip_transparent(&sock, false)?;
+    }
     if let Some(opts) = options {
         crate::address::apply_tcp_listener_options(&sock, opts)?;
     }
@@ -713,6 +717,11 @@ pub fn bind_tproxy_udp_socket(
     }
     set_ip_transparent(&sock, addr.is_ipv6())?;
     set_recv_orig_dst_addr(&sock, addr.is_ipv6())?;
+    #[cfg(target_os = "linux")]
+    if addr.is_ipv6() && !v6only {
+        set_ip_transparent(&sock, false)?;
+        set_recv_orig_dst_addr(&sock, false)?;
+    }
     if let Some(m) = mark
         && m != 0
     {
@@ -872,6 +881,48 @@ pub const DEFAULT_RECV_BATCH_SIZE: usize = 32;
 
 const DEFAULT_MAX_DATAGRAM: usize = 65_535;
 
+/// Computes a 64-byte cache-line-aligned slot stride that avoids exact 4 KiB
+/// multiples to prevent L1d/L2 cache-set aliasing across consecutive batch slots.
+#[inline]
+fn compute_slot_stride(buf_size: usize) -> usize {
+    let buf_size = buf_size.max(1);
+    let mut stride = buf_size
+        .checked_add(63)
+        .expect("UdpRecvBatch slot stride overflow")
+        & !63;
+    if stride % 4096 == 0 {
+        stride = stride
+            .checked_add(64)
+            .expect("UdpRecvBatch slot stride overflow");
+    }
+    stride
+}
+
+#[cfg(not(target_os = "linux"))]
+struct UninitSliceBuf<'a> {
+    buf: &'a mut [std::mem::MaybeUninit<u8>],
+    written: usize,
+}
+
+#[cfg(not(target_os = "linux"))]
+unsafe impl bytes::BufMut for UninitSliceBuf<'_> {
+    #[inline]
+    fn remaining_mut(&self) -> usize {
+        self.buf.len() - self.written
+    }
+
+    #[inline]
+    unsafe fn advance_mut(&mut self, cnt: usize) {
+        debug_assert!(cnt <= self.remaining_mut());
+        self.written += cnt;
+    }
+
+    #[inline]
+    fn chunk_mut(&mut self) -> &mut bytes::buf::UninitSlice {
+        bytes::buf::UninitSlice::uninit(&mut self.buf[self.written..])
+    }
+}
+
 /// Properly aligned ancillary-data scratch buffer for `recvmsg` / `recvmmsg`.
 /// Held inside `MaybeUninit` so we never zero-fill it per datagram.
 #[cfg(target_os = "linux")]
@@ -951,8 +1002,9 @@ impl<T> Drop for RawBuf<T> {
 }
 
 /// Reusable batched UDP receiver backed by Linux `recvmmsg` with `MaybeUninit`
-/// payload, peer-address, and ancillary-data buffers (falling back to single
-/// `recv_from` into a `MaybeUninit` buffer on non-Linux platforms).
+/// payload, peer-address, and ancillary-data buffers (falling back to
+/// `poll_recv_from` + non-blocking `try_recv_buf_from` draining into
+/// `MaybeUninit` buffers on non-Linux platforms).
 ///
 /// Allocates all scratch buffers once and pre-initializes invariant `iovec` /
 /// `mmsghdr` pointers in the constructor so the receive loop performs zero
@@ -961,6 +1013,7 @@ impl<T> Drop for RawBuf<T> {
 pub struct UdpRecvBatch {
     batch_size: usize,
     buf_size: usize,
+    slot_stride: usize,
     parsed: Vec<ParsedMeta>,
     #[cfg(target_os = "linux")]
     with_orig_dst: bool,
@@ -1002,15 +1055,12 @@ impl UdpRecvBatch {
 
     fn with_orig_dst(batch_size: usize, max_datagram: usize, with_orig_dst: bool) -> Self {
         let buf_size = max_datagram.max(1);
-        #[cfg(target_os = "linux")]
+        let slot_stride = compute_slot_stride(buf_size);
         let effective_batch = batch_size.max(1);
         #[cfg(not(target_os = "linux"))]
-        let effective_batch: usize = {
-            let _ = (batch_size, with_orig_dst);
-            1
-        };
+        let _ = with_orig_dst;
         let total_bytes = effective_batch
-            .checked_mul(buf_size)
+            .checked_mul(slot_stride)
             .expect("UdpRecvBatch buffer size overflow");
         let payloads = RawBuf::from_boxed_slice(Box::new_uninit_slice(total_bytes));
 
@@ -1019,6 +1069,7 @@ impl UdpRecvBatch {
             let mut batch = Self {
                 batch_size: effective_batch,
                 buf_size,
+                slot_stride,
                 parsed: Vec::with_capacity(effective_batch),
                 with_orig_dst,
                 dirty_slots: 0,
@@ -1051,6 +1102,7 @@ impl UdpRecvBatch {
             Self {
                 batch_size: effective_batch,
                 buf_size,
+                slot_stride,
                 parsed: Vec::with_capacity(effective_batch),
                 payloads,
             }
@@ -1091,7 +1143,7 @@ impl UdpRecvBatch {
 
     #[inline]
     fn packet_from_meta(&self, meta: ParsedMeta) -> RecvPacket<'_> {
-        let offset = meta.slot * self.buf_size;
+        let offset = meta.slot * self.slot_stride;
         // SAFETY: `recv_from` verified that the kernel wrote `meta.len <= self.buf_size`
         // bytes into `self.payloads[offset..offset + meta.len]`.
         let data = unsafe {
@@ -1108,6 +1160,7 @@ impl UdpRecvBatch {
     fn init_headers(&mut self) {
         let count = self.batch_size;
         let buf_size = self.buf_size;
+        let slot_stride = self.slot_stride;
         let with_orig_dst = self.with_orig_dst;
         let payloads_ptr = self.payloads.as_mut_ptr();
         let iovecs_ptr = self.iovecs.as_mut_ptr();
@@ -1115,14 +1168,14 @@ impl UdpRecvBatch {
         let cmsgs_ptr = self.cmsgs.as_mut_ptr();
         let namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         for i in 0..count {
-            // SAFETY: `i < count == self.batch_size`; `payloads` has `count * buf_size`
+            // SAFETY: `i < count == self.batch_size`; `payloads` has `count * slot_stride`
             // elements, `iovecs` and `addrs` have `count` elements, and `cmsgs` has
             // `count` elements whenever `with_orig_dst` is true. All four buffers are
             // owned by `RawBuf`, so moving `self` never invalidates these heap pointers.
             unsafe {
                 let iov = iovecs_ptr.add(i);
                 iov.write(libc::iovec {
-                    iov_base: payloads_ptr.add(i * buf_size).cast(),
+                    iov_base: payloads_ptr.add(i * slot_stride).cast(),
                     iov_len: buf_size,
                 });
                 let hdr = &mut self.headers[i];
@@ -1183,26 +1236,35 @@ impl UdpRecvBatch {
         let with_orig_dst = self.with_orig_dst;
         let received = socket
             .async_io(tokio::io::Interest::READABLE, || {
-                self.reset_dirty_headers();
-                let n = unsafe {
-                    libc::recvmmsg(
-                        fd,
-                        self.headers.as_mut_ptr(),
-                        self.batch_size as libc::c_uint,
-                        libc::MSG_DONTWAIT as _,
-                        std::ptr::null_mut(),
-                    )
-                };
-                if n < 0 {
-                    let err = std::io::Error::last_os_error();
-                    if err.kind() != std::io::ErrorKind::WouldBlock {
-                        self.dirty_slots = self.batch_size;
+                loop {
+                    self.reset_dirty_headers();
+                    let n = unsafe {
+                        libc::recvmmsg(
+                            fd,
+                            self.headers.as_mut_ptr(),
+                            self.batch_size as libc::c_uint,
+                            libc::MSG_DONTWAIT as _,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if n < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            self.dirty_slots = self.batch_size;
+                            continue;
+                        }
+                        if err.kind() != std::io::ErrorKind::WouldBlock {
+                            self.dirty_slots = self.batch_size;
+                        }
+                        return Err(err);
                     }
-                    return Err(err);
+                    if n == 0 {
+                        return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                    }
+                    let received = (n as usize).min(self.batch_size);
+                    self.dirty_slots = received;
+                    return Ok(received);
                 }
-                let received = (n as usize).min(self.batch_size);
-                self.dirty_slots = received;
-                Ok(received)
             })
             .await
             .context(if with_orig_dst {
@@ -1238,24 +1300,52 @@ impl UdpRecvBatch {
         Ok(self.parsed.len())
     }
 
-    /// Non-Linux fallback receiving a single datagram into the internal
-    /// `MaybeUninit` buffer. Cancellation-safe.
+    /// Non-Linux fallback receiving a first datagram via `poll_recv_from` into
+    /// slot 0 and draining up to `batch_size - 1` additional ready datagrams
+    /// via non-blocking `try_recv_buf_from`. Cancellation-safe.
     #[cfg(not(target_os = "linux"))]
     pub async fn recv_from(&mut self, socket: &UdpSocket) -> Result<usize> {
         self.parsed.clear();
-        let mut read_buf =
-            tokio::io::ReadBuf::uninit(&mut self.payloads.as_mut_slice()[..self.buf_size]);
-        let peer = std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut read_buf))
-            .await
-            .context("UDP recv_from failed")?;
-        let len = read_buf.filled().len();
-        self.parsed.push(ParsedMeta {
-            slot: 0,
-            len,
-            peer,
-            orig_dst: None,
-        });
-        Ok(1)
+        let buf_size = self.buf_size;
+        let slot_stride = self.slot_stride;
+        let batch_size = self.batch_size;
+        {
+            let mut read_buf =
+                tokio::io::ReadBuf::uninit(&mut self.payloads.as_mut_slice()[..buf_size]);
+            let peer = std::future::poll_fn(|cx| socket.poll_recv_from(cx, &mut read_buf))
+                .await
+                .context("UDP recv_from failed")?;
+            let len = read_buf.filled().len();
+            self.parsed.push(ParsedMeta {
+                slot: 0,
+                len,
+                peer,
+                orig_dst: None,
+            });
+        }
+        for slot in 1..batch_size {
+            let offset = slot * slot_stride;
+            loop {
+                let mut uninit_buf = UninitSliceBuf {
+                    buf: &mut self.payloads.as_mut_slice()[offset..offset + buf_size],
+                    written: 0,
+                };
+                match socket.try_recv_buf_from(&mut uninit_buf) {
+                    Ok((len, peer)) => {
+                        self.parsed.push(ParsedMeta {
+                            slot,
+                            len: len.min(buf_size),
+                            peer,
+                            orig_dst: None,
+                        });
+                        break;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return Ok(self.parsed.len()),
+                }
+            }
+        }
+        Ok(self.parsed.len())
     }
 }
 
@@ -1283,17 +1373,25 @@ pub async fn recv_from_with_orig_dst(
             };
             let mut cmsg_buf = MaybeUninit::<CmsgBuf>::uninit();
             let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
-            msg.msg_name = src_storage.as_mut_ptr().cast();
-            msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-            msg.msg_iov = &mut iov;
-            msg.msg_iovlen = 1 as _;
-            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
-            msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+            let n = loop {
+                msg.msg_name = src_storage.as_mut_ptr().cast();
+                msg.msg_namelen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1 as _;
+                msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+                msg.msg_controllen = std::mem::size_of::<CmsgBuf>() as _;
+                msg.msg_flags = 0;
 
-            let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
-            if n < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
+                let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_DONTWAIT) };
+                if n >= 0 {
+                    break n as usize;
+                }
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            };
 
             let peer = unsafe { sockaddr_from_raw(src_storage.as_ptr(), msg.msg_namelen as usize) }
                 .ok_or_else(|| {
@@ -1301,7 +1399,7 @@ pub async fn recv_from_with_orig_dst(
                 })?;
 
             let orig_dst = unsafe { extract_orig_dst(&msg) };
-            Ok((n as usize, peer, orig_dst))
+            Ok((n, peer, orig_dst))
         })
         .await
         .context("recvmsg(IP_ORIGDSTADDR) failed")
@@ -1660,5 +1758,62 @@ mod tests {
             }
         }
         assert_eq!(got2, round2.iter().map(|p| p.to_vec()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn udp_recv_batch_slot_stride_is_aligned_and_avoids_4k_aliasing() {
+        assert_eq!(compute_slot_stride(1), 64);
+        assert_eq!(compute_slot_stride(64), 64);
+        assert_eq!(compute_slot_stride(65), 128);
+        assert_eq!(compute_slot_stride(2048), 2048);
+        assert_eq!(compute_slot_stride(4096), 4160);
+        assert_eq!(compute_slot_stride(DEFAULT_MAX_DATAGRAM), 65_600);
+        assert_eq!(compute_slot_stride(65_536), 65_600);
+
+        let batch = UdpRecvBatch::with_default_capacity();
+        assert_eq!(batch.batch_capacity(), DEFAULT_RECV_BATCH_SIZE);
+        assert_eq!(batch.buf_size, DEFAULT_MAX_DATAGRAM);
+        assert_eq!(batch.slot_stride, 65_600);
+        assert_eq!(batch.slot_stride % 64, 0);
+        assert_ne!(batch.slot_stride % 4096, 0);
+    }
+
+    #[tokio::test]
+    async fn udp_recv_batch_drains_multiple_ready_packets_in_one_call() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client.local_addr().unwrap();
+
+        let payloads: &[&[u8]] = &[b"p0", b"p1-longer", b"p2", b"p3-final"];
+        for p in payloads {
+            client.send_to(p, server_addr).await.unwrap();
+        }
+        // Yield briefly so all loopback datagrams sit in the socket receive queue.
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+
+        let mut batch = UdpRecvBatch::new(8, 2048);
+        assert_eq!(batch.batch_capacity(), 8);
+
+        let mut received = Vec::new();
+        let mut first_batch_len = 0usize;
+        while received.len() < payloads.len() {
+            let n = batch.recv_from(&server).await.unwrap();
+            if first_batch_len == 0 {
+                first_batch_len = n;
+            }
+            for pkt in batch.iter() {
+                assert_eq!(pkt.peer, client_addr);
+                received.push(pkt.data.to_vec());
+            }
+        }
+        assert!(
+            first_batch_len >= 2,
+            "expected batched drain of queued datagrams, got first_batch_len={first_batch_len}"
+        );
+        assert_eq!(
+            received,
+            payloads.iter().map(|p| p.to_vec()).collect::<Vec<_>>()
+        );
     }
 }
