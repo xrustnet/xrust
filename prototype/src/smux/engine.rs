@@ -2,16 +2,16 @@
 //! One reader and FIFO writer per carrier. A full inbox can briefly delay the reader.
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use anyhow::{Result, bail, ensure};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
-use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use bytes::{Buf, BufMut, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_util::sync::{CancellationToken, PollSender};
 use uuid::Uuid;
@@ -26,7 +26,6 @@ const TABLE_MASK: usize = TABLE_CAP - 1;
 const EMPTY_SLOT: u8 = 0;
 const WINDOW: usize = 256 * 1024;
 const CHUNK: usize = 16 * 1024;
-const WRITE_SLAB_CAP: usize = 64 * 1024;
 const MAX_IOV: usize = 16;
 const CREDIT_TIMEOUT: Duration = Duration::from_millis(125);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -34,26 +33,21 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 type Chunk = Bytes;
 
 #[inline]
-fn encode_into_slab(slab: &mut BytesMut, cmd: u8, id: u32, payload: &[u8]) -> Bytes {
+fn encode_frame(cmd: u8, id: u32, payload: &[u8]) -> Bytes {
     let needed = 8 + payload.len();
-    if slab.capacity() < needed {
-        slab.reserve(needed.max(WRITE_SLAB_CAP));
-    }
-    slab.put_u8(1);
-    slab.put_u8(cmd);
-    slab.put_u16_le(payload.len() as u16);
-    slab.put_u32_le(id);
-    slab.extend_from_slice(payload);
-    slab.split().freeze()
+    crate::quic::with_tx_slab(needed, |slab| {
+        slab.put_u8(1);
+        slab.put_u8(cmd);
+        slab.put_u16_le(payload.len() as u16);
+        slab.put_u32_le(id);
+        slab.extend_from_slice(payload);
+        slab.split().freeze()
+    })
 }
 
 #[inline]
 fn encode_control(cmd: u8, id: u32) -> Bytes {
-    let mut hdr = [0u8; 8];
-    hdr[0] = 1;
-    hdr[1] = cmd;
-    hdr[4..8].copy_from_slice(&id.to_le_bytes());
-    Bytes::copy_from_slice(&hdr)
+    encode_frame(cmd, id, &[])
 }
 
 enum OverflowItem {
@@ -188,6 +182,7 @@ struct DeliverCache {
 
 pub(super) struct Session {
     streams: Mutex<StreamTable>,
+    stream_count: AtomicUsize,
     output: mpsc::Sender<Bytes>,
     pub(super) closed: CancellationToken,
     active: AtomicBool,
@@ -242,7 +237,6 @@ impl Drop for StreamReadHalf {
 pub(super) struct StreamWriteHalf {
     state: Arc<StreamState>,
     output: PollSender<Bytes>,
-    slab: BytesMut,
     write_closed: bool,
     fin: CancellationToken,
     abort: CancellationToken,
@@ -377,7 +371,7 @@ impl AsyncWrite for StreamWriteHalf {
         ready!(self.output.poll_reserve(cx)).map_err(|_| io::ErrorKind::BrokenPipe)?;
         let n = buf.len().min(CHUNK);
         let id = self.state.id;
-        let frame = encode_into_slab(&mut self.slab, DATA, id, &buf[..n]);
+        let frame = encode_frame(DATA, id, &buf[..n]);
         self.output
             .send_item(frame)
             .map_err(|_| io::ErrorKind::BrokenPipe)?;
@@ -399,7 +393,7 @@ impl AsyncWrite for StreamWriteHalf {
                 }
                 if ready!(self.output.poll_reserve(cx)).is_ok() {
                     let id = self.state.id;
-                    let frame = encode_into_slab(&mut self.slab, HALF_CLOSE, id, &[]);
+                    let frame = encode_control(HALF_CLOSE, id);
                     let _ = self.output.send_item(frame);
                 }
                 self.write_closed = true;
@@ -440,17 +434,18 @@ impl AsyncWrite for Stream {
     }
 }
 
-// Erase the recursive server -> backend -> SMUX client future at the
-// per-stream boundary. Children are owned by the reader, never detached.
-fn handle<'a>(
+// Children are spawned into the reader's `JoinSet`, never detached.
+// Returns a boxed future to break the recursive `Send` auto-trait cycle between
+// `smux::Client::open` -> `Session::read` -> `handle` -> outbound dial -> `smux::Client::open`.
+fn handle(
     stream: Stream,
-    context: &'a mux::Context,
-    first: &'a Semaphore,
+    context: Arc<mux::Context>,
+    first: Arc<Semaphore>,
     brutal: Option<BrutalConfig>,
     fd: Option<super::CarrierSocket>,
-    brutal_done: &'a AtomicBool,
-    carrier_close: &'a CancellationToken,
-) -> BoxFuture<'a, ()> {
+    brutal_done: Arc<AtomicBool>,
+    carrier_close: CancellationToken,
+) -> Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
         let abort = stream.write.abort.clone();
         let fin = stream.read.fin.clone();
@@ -458,12 +453,12 @@ fn handle<'a>(
             _ = super::serve_stream_io(
                 stream,
                 Some(fin.clone()),
-                context,
-                first,
+                &context,
+                &first,
                 brutal,
                 fd,
-                brutal_done,
-                carrier_close,
+                &brutal_done,
+                &carrier_close,
             ) => (),
             _ = abort.cancelled() => (),
             // Let a request immediately followed by FIN drain to its backend.
@@ -482,6 +477,7 @@ impl Session {
         (
             Arc::new(Self {
                 streams: Mutex::default(),
+                stream_count: AtomicUsize::new(0),
                 output,
                 closed: CancellationToken::new(),
                 active: AtomicBool::new(false),
@@ -499,7 +495,9 @@ impl Session {
     }
 
     fn remove_stream(&self, id: u32) {
-        if let Some(inbox) = self.streams.lock().unwrap().remove(id) {
+        let mut streams = self.streams.lock().unwrap();
+        if let Some(inbox) = streams.remove(id) {
+            self.stream_count.store(streams.len(), Ordering::Relaxed);
             inbox.bypass_blocked.store(true, Ordering::Release);
         }
     }
@@ -507,14 +505,7 @@ impl Session {
     // Reserve room for FIN before admission. Even a dropped stream always puts
     // its close behind all accepted writes, without spawning a cleanup task.
     pub(super) fn admit(self: &Arc<Self>, id: u32) -> Result<Option<Stream>> {
-        let mut streams = self.streams.lock().unwrap();
-        if streams.contains_key(id) {
-            return Ok(None);
-        }
-        ensure!(
-            streams.len() < LIMIT && !self.closed.is_cancelled(),
-            "SMUX carrier full or closed"
-        );
+        ensure!(!self.closed.is_cancelled(), "SMUX carrier full or closed");
         let close = self
             .output
             .clone()
@@ -525,18 +516,27 @@ impl Session {
         let fin = CancellationToken::new();
         let peer_half_closed = Arc::new(AtomicBool::new(false));
         let abort = CancellationToken::new();
-        streams.insert(
-            id,
-            Inbox {
-                sender: Some(sender),
-                window: Arc::clone(&window),
-                fin: fin.clone(),
-                peer_half_closed: peer_half_closed.clone(),
-                abort: abort.clone(),
-                overflow: None,
-                bypass_blocked: Arc::new(AtomicBool::new(false)),
-            },
-        );
+        let inbox = Inbox {
+            sender: Some(sender),
+            window: Arc::clone(&window),
+            fin: fin.clone(),
+            peer_half_closed: peer_half_closed.clone(),
+            abort: abort.clone(),
+            overflow: None,
+            bypass_blocked: Arc::new(AtomicBool::new(false)),
+        };
+        {
+            let mut streams = self.streams.lock().unwrap();
+            if streams.contains_key(id) {
+                return Ok(None);
+            }
+            ensure!(
+                streams.len() < LIMIT && !self.closed.is_cancelled(),
+                "SMUX carrier full or closed"
+            );
+            streams.insert(id, inbox);
+            self.stream_count.store(streams.len(), Ordering::Relaxed);
+        }
         let state = Arc::new(StreamState {
             session: self.clone(),
             id,
@@ -556,7 +556,6 @@ impl Session {
             write: StreamWriteHalf {
                 state,
                 output: PollSender::new(self.output.clone()),
-                slab: BytesMut::new(),
                 write_closed: false,
                 fin,
                 abort,
@@ -564,8 +563,9 @@ impl Session {
         }))
     }
 
+    #[inline]
     pub(super) fn count(&self) -> usize {
-        self.streams.lock().unwrap().len()
+        self.stream_count.load(Ordering::Relaxed)
     }
 
     pub(super) fn open(self: &Arc<Self>, id: u32, request: &[u8]) -> Result<Stream> {
@@ -578,18 +578,20 @@ impl Session {
         let stream = self
             .admit(id)?
             .ok_or_else(|| anyhow::anyhow!("duplicate SMUX id"))?;
-        let mut frames = BytesMut::with_capacity(16 + request.len());
-        frames.put_u8(1);
-        frames.put_u8(OPEN);
-        frames.put_u16_le(0);
-        frames.put_u32_le(id);
-        frames.put_u8(1);
-        frames.put_u8(DATA);
-        frames.put_u16_le(request.len() as u16);
-        frames.put_u32_le(id);
-        frames.extend_from_slice(request);
+        let frames = crate::quic::with_tx_slab(16 + request.len(), |slab| {
+            slab.put_u8(1);
+            slab.put_u8(OPEN);
+            slab.put_u16_le(0);
+            slab.put_u32_le(id);
+            slab.put_u8(1);
+            slab.put_u8(DATA);
+            slab.put_u16_le(request.len() as u16);
+            slab.put_u32_le(id);
+            slab.extend_from_slice(request);
+            slab.split().freeze()
+        });
         self.output
-            .try_send(frames.freeze())
+            .try_send(frames)
             .map_err(|_| anyhow::anyhow!("SMUX writer busy"))?;
         Ok(stream)
     }
@@ -818,56 +820,62 @@ impl Session {
     async fn read(
         self: &Arc<Self>,
         mut frames: Frames<impl AsyncRead + Unpin>,
-        server: Option<&mux::Context>,
+        server: Option<Arc<mux::Context>>,
         brutal: Option<BrutalConfig>,
         fd: Option<super::CarrierSocket>,
     ) -> Result<()> {
-        let first = Semaphore::new(1);
-        let brutal_done = AtomicBool::new(false);
-        let mut children = FuturesUnordered::<BoxFuture<'_, ()>>::new();
+        let first = Arc::new(Semaphore::new(1));
+        let brutal_done = Arc::new(AtomicBool::new(false));
+        let mut children = JoinSet::<()>::new();
         let mut cache: Option<DeliverCache> = None;
+        let mut fast_frames = 0u32;
         loop {
-            // Keep both the partial read and credit wait pinned while polling
-            // the handlers that can release credit.
-            let mut next = std::pin::pin!(async {
-                let (cmd, id, data) = frames.next_bytes().await?;
-                self.mark_active();
-                if cmd == HALF_CLOSE {
-                    ensure!(
-                        self.logical_half_close,
-                        "smux half-close frame received without negotiation"
-                    );
-                    ensure!(id != 0 && data.is_empty(), "invalid SMUX half-close frame");
+            let (cmd, id, data) = if let Some(frame) = frames.try_next_bytes()? {
+                fast_frames += 1;
+                if fast_frames >= 32 {
+                    fast_frames = 0;
+                    while children.try_join_next().is_some() {}
                 }
-                if cmd != OPEN {
-                    self.deliver(id, cmd, data, &mut cache).await;
-                }
-                Ok::<_, anyhow::Error>((cmd, id))
-            });
-            let (cmd, id) = loop {
-                tokio::select! {
-                    result = &mut next => break result?,
-                    _ = children.next(), if !children.is_empty() => (),
+                frame
+            } else {
+                fast_frames = 0;
+                while children.try_join_next().is_some() {}
+                let mut next = std::pin::pin!(frames.next_bytes());
+                loop {
+                    tokio::select! {
+                        result = &mut next => break result?,
+                        _ = children.join_next(), if !children.is_empty() => (),
+                    }
                 }
             };
+
+            self.mark_active();
+            if cmd == HALF_CLOSE {
+                ensure!(
+                    self.logical_half_close,
+                    "smux half-close frame received without negotiation"
+                );
+                ensure!(id != 0 && data.is_empty(), "invalid SMUX half-close frame");
+            }
             if cmd != OPEN {
+                self.deliver(id, cmd, data, &mut cache).await;
                 continue;
             }
             ensure!(
                 (id % 2 == 1) == server.is_some(),
                 "wrong SMUX opener parity"
             );
-            if let Some(context) = server {
+            if let Some(context) = &server {
                 match self.admit(id) {
                     Ok(Some(stream)) => {
-                        children.push(handle(
+                        children.spawn(handle(
                             stream,
-                            context,
-                            &first,
+                            Arc::clone(context),
+                            Arc::clone(&first),
                             brutal,
                             fd.clone(),
-                            &brutal_done,
-                            &self.closed,
+                            Arc::clone(&brutal_done),
+                            self.closed.clone(),
                         ));
                         continue;
                     }
@@ -887,7 +895,7 @@ impl Session {
         writer: impl AsyncWrite + Unpin,
         queue: mpsc::Receiver<Bytes>,
         padding: bool,
-        server: Option<&mux::Context>,
+        server: Option<Arc<mux::Context>>,
         vision: Option<Uuid>,
     ) -> Result<()> {
         self.run_with_brutal(reader, writer, queue, padding, server, vision, None, None)
@@ -901,17 +909,22 @@ impl Session {
         mut writer: impl AsyncWrite + Unpin,
         mut queue: mpsc::Receiver<Bytes>,
         padding: bool,
-        server: Option<&mux::Context>,
+        server: Option<Arc<mux::Context>>,
         mut vision: Option<Uuid>,
         brutal: Option<BrutalConfig>,
         fd: Option<super::CarrierSocket>,
     ) -> Result<()> {
         let write = async {
             const MAX_BATCH: usize = 64 * 1024;
+            const MAX_UNFLUSHED_BATCHES: usize = 4;
+            const MAX_UNFLUSHED_BYTES: usize = 256 * 1024;
             let mut left = if padding { PAD_RECORDS } else { 0 };
             let mut frames: Vec<Bytes> = Vec::with_capacity(MAX_IOV);
+            let mut scratch = Vec::new();
             let write_timer = tokio::time::sleep(WRITE_TIMEOUT);
             tokio::pin!(write_timer);
+            let mut unflushed_batches = 0usize;
+            let mut unflushed_bytes = 0usize;
             while let Some(first) = queue.recv().await {
                 let first = if left > 0 {
                     left -= 1;
@@ -925,6 +938,8 @@ impl Session {
                         crate::vless::vision_first(&mut writer, id, &first),
                     )
                     .await??;
+                    unflushed_batches = 0;
+                    unflushed_bytes = 0;
                     self.mark_active();
                     continue;
                 }
@@ -946,13 +961,29 @@ impl Session {
                         Err(_) => break,
                     }
                 }
-                write_batch_vectored(&mut writer, &mut frames, write_timer.as_mut()).await?;
+                unflushed_batches += 1;
+                unflushed_bytes += total_bytes;
+                let should_flush = queue.is_empty()
+                    || unflushed_batches >= MAX_UNFLUSHED_BATCHES
+                    || unflushed_bytes >= MAX_UNFLUSHED_BYTES;
+                write_batch_vectored(
+                    &mut writer,
+                    &mut frames,
+                    &mut scratch,
+                    should_flush,
+                    write_timer.as_mut(),
+                )
+                .await?;
+                if should_flush {
+                    unflushed_batches = 0;
+                    unflushed_bytes = 0;
+                }
                 frames.clear();
                 self.mark_active();
             }
             Ok(())
         };
-        let idle = server.map_or(Duration::from_secs(300), |ctx| {
+        let idle = server.as_deref().map_or(Duration::from_secs(300), |ctx| {
             ctx.traffic.policy.conn_idle_timeout()
         });
         // Avoid per-frame `clock_gettime`: readers/writers flip `self.active`
@@ -986,7 +1017,9 @@ impl Session {
             _ = self.closed.cancelled() => Ok(()),
         };
         self.closed.cancel();
-        self.streams.lock().unwrap().clear();
+        let mut streams = self.streams.lock().unwrap();
+        streams.clear();
+        self.stream_count.store(0, Ordering::Relaxed);
         result
     }
 }
@@ -994,20 +1027,72 @@ impl Session {
 async fn write_batch_vectored<W: AsyncWrite + Unpin>(
     writer: &mut W,
     frames: &mut [Bytes],
+    scratch: &mut Vec<u8>,
+    should_flush: bool,
     mut timer: Pin<&mut tokio::time::Sleep>,
 ) -> io::Result<()> {
     let mut start = 0usize;
+    while start < frames.len() && frames[start].is_empty() {
+        start += 1;
+    }
+    let vectored = writer.is_write_vectored();
+    let mut coalesced = false;
+    let mut scratch_pos = 0usize;
+    if !vectored && frames.len().saturating_sub(start) > 1 {
+        scratch.clear();
+        let total: usize = frames[start..].iter().map(Bytes::len).sum();
+        scratch.reserve(total);
+        for frame in &frames[start..] {
+            scratch.extend_from_slice(frame);
+        }
+        coalesced = true;
+    }
+
     let mut flushing = false;
     let mut timer_armed = false;
-    let vectored = writer.is_write_vectored();
 
-    std::future::poll_fn(|cx| {
+    let res = std::future::poll_fn(|cx| {
         loop {
             if !flushing {
+                if coalesced {
+                    if scratch_pos >= scratch.len() {
+                        if !should_flush {
+                            return Poll::Ready(Ok(()));
+                        }
+                        flushing = true;
+                        continue;
+                    }
+                    match Pin::new(&mut *writer).poll_write(cx, &scratch[scratch_pos..]) {
+                        Poll::Ready(Ok(0)) => {
+                            return Poll::Ready(Err(io::Error::from(io::ErrorKind::WriteZero)));
+                        }
+                        Poll::Ready(Ok(n)) => {
+                            scratch_pos += n;
+                            continue;
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Pending => {
+                            if !timer_armed {
+                                timer
+                                    .as_mut()
+                                    .reset(tokio::time::Instant::now() + WRITE_TIMEOUT);
+                                timer_armed = true;
+                            }
+                            if timer.as_mut().poll(cx).is_ready() {
+                                return Poll::Ready(Err(io::Error::from(io::ErrorKind::TimedOut)));
+                            }
+                            return Poll::Pending;
+                        }
+                    }
+                }
+
                 while start < frames.len() && frames[start].is_empty() {
                     start += 1;
                 }
                 if start == frames.len() {
+                    if !should_flush {
+                        return Poll::Ready(Ok(()));
+                    }
                     flushing = true;
                     continue;
                 }
@@ -1074,7 +1159,15 @@ async fn write_batch_vectored<W: AsyncWrite + Unpin>(
             }
         }
     })
-    .await
+    .await;
+
+    if coalesced {
+        scratch.clear();
+        if scratch.capacity() > 128 * 1024 {
+            *scratch = Vec::new();
+        }
+    }
+    res
 }
 
 #[cfg(test)]
@@ -1141,6 +1234,7 @@ mod tests {
     async fn write_batch_vectored_handles_partial_writes_and_fallback() {
         let timer = tokio::time::sleep(WRITE_TIMEOUT);
         tokio::pin!(timer);
+        let mut scratch = Vec::new();
 
         // 1. Vectored writer with partial writes across slice boundaries.
         let mut vw = MockBatchWriter {
@@ -1156,14 +1250,14 @@ mod tests {
             Bytes::from_static(b"smux "),
             Bytes::from_static(b"vectored!"),
         ];
-        write_batch_vectored(&mut vw, &mut frames, timer.as_mut())
+        write_batch_vectored(&mut vw, &mut frames, &mut scratch, true, timer.as_mut())
             .await
             .unwrap();
         assert_eq!(vw.out, b"hello smux vectored!");
         assert!(vw.vectored_calls > 0);
         assert_eq!(vw.flushes, 1);
 
-        // 2. Non-vectored writer falls back to poll_write cleanly.
+        // 2. Non-vectored writer coalesces frames into scratch and handles partial writes.
         let mut sw = MockBatchWriter {
             vectored: false,
             max_write: 4,
@@ -1177,13 +1271,30 @@ mod tests {
             Bytes::from_static(b"back "),
             Bytes::from_static(b"path"),
         ];
-        write_batch_vectored(&mut sw, &mut frames, timer.as_mut())
+        write_batch_vectored(&mut sw, &mut frames, &mut scratch, true, timer.as_mut())
             .await
             .unwrap();
         assert_eq!(sw.out, b"fallback path");
         assert_eq!(sw.vectored_calls, 0);
         assert!(sw.write_calls >= 3);
         assert_eq!(sw.flushes, 1);
+
+        // 3. `should_flush = false` skips `poll_flush` and coalesces into 1 write.
+        let mut sw2 = MockBatchWriter {
+            vectored: false,
+            max_write: 1024,
+            vectored_calls: 0,
+            write_calls: 0,
+            flushes: 0,
+            out: Vec::new(),
+        };
+        let mut frames = vec![Bytes::from_static(b"one-"), Bytes::from_static(b"two")];
+        write_batch_vectored(&mut sw2, &mut frames, &mut scratch, false, timer.as_mut())
+            .await
+            .unwrap();
+        assert_eq!(sw2.out, b"one-two");
+        assert_eq!(sw2.write_calls, 1);
+        assert_eq!(sw2.flushes, 0);
     }
 
     #[tokio::test]

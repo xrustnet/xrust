@@ -616,11 +616,8 @@ impl GrpcWrite {
         cx: &mut Context<'_>,
         probe_len: usize,
     ) -> Poll<io::Result<usize>> {
-        let mut cap = self.send.capacity();
-        if cap < probe_len {
-            self.send.reserve_capacity(probe_len);
-            cap = self.send.capacity();
-        }
+        self.send.reserve_capacity(probe_len);
+        let cap = self.send.capacity();
         if cap != 0 {
             return Poll::Ready(Ok(cap));
         }
@@ -628,12 +625,7 @@ impl GrpcWrite {
             Poll::Ready(Some(Ok(n))) => Poll::Ready(Ok(n)),
             Poll::Ready(Some(Err(err))) => Poll::Ready(Err(io::Error::other(err))),
             Poll::Ready(None) => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
-            Poll::Pending => {
-                if self.outgoing.capacity() != 0 {
-                    self.outgoing = BytesMut::new();
-                }
-                Poll::Pending
-            }
+            Poll::Pending => Poll::Pending,
         }
     }
 
@@ -657,11 +649,8 @@ impl GrpcWrite {
 
     fn poll_flush_pending_send(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while !self.pending_write.is_empty() {
+            self.send.reserve_capacity(self.pending_write.len());
             let mut cap = self.send.capacity();
-            if cap < self.pending_write.len() {
-                self.send.reserve_capacity(self.pending_write.len());
-                cap = self.send.capacity();
-            }
             if cap == 0 {
                 cap = match self.send.poll_capacity(cx) {
                     Poll::Ready(Some(Ok(n))) => n,
@@ -669,12 +658,7 @@ impl GrpcWrite {
                     Poll::Ready(None) => {
                         return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
                     }
-                    Poll::Pending => {
-                        if self.outgoing.capacity() != 0 {
-                            self.outgoing = BytesMut::new();
-                        }
-                        return Poll::Pending;
-                    }
+                    Poll::Pending => return Poll::Pending,
                 };
             }
             if cap != 0 {
@@ -1204,12 +1188,19 @@ impl AsyncWrite for GrpcWrite {
                 let remaining_payload = MULTI_HUNK_DATA - payload_written;
                 let mut take = slice.len().min(MULTI_CHUNK).min(remaining_payload);
                 let field_overhead = 1 + prost::length_delimiter_len(take);
-                if count != 0 && frame_bytes + field_overhead + take > frame_cap {
-                    if frame_cap <= frame_bytes + 3 {
-                        break 'outer;
-                    }
-                    take = take.min(frame_cap - frame_bytes - 3);
-                    if take == 0 {
+                if frame_bytes + field_overhead + take > frame_cap {
+                    if frame_cap > frame_bytes + 3 {
+                        take = take.min(frame_cap - frame_bytes - 3);
+                        if take == 0 {
+                            if count == 0 {
+                                take = 1;
+                            } else {
+                                break 'outer;
+                            }
+                        }
+                    } else if count == 0 {
+                        take = 1;
+                    } else {
                         break 'outer;
                     }
                 }
@@ -1246,6 +1237,7 @@ impl AsyncWrite for GrpcWrite {
         ready!(self.poll_flush_pending_send(cx))?;
         if !self.shutdown_sent {
             self.shutdown_sent = true;
+            self.outgoing = BytesMut::new();
             if self.is_server {
                 let mut trailers = HeaderMap::new();
                 trailers.insert("grpc-status", HeaderValue::from_static("0"));

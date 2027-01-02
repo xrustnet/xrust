@@ -187,7 +187,7 @@ fn brutal_request() -> Result<Vec<u8>> {
 }
 
 enum PickResult {
-    Smux(Stream),
+    Smux(Arc<Session>, u32),
     H2Mux(Arc<H2Carrier>, ActiveGuard),
     NeedNew(CancellationToken),
 }
@@ -208,7 +208,7 @@ impl Client {
         *pool = Pool::default();
     }
 
-    fn try_pick_existing(&self, request: &[u8]) -> Result<PickResult> {
+    fn try_pick_existing(&self) -> Result<PickResult> {
         let mut pool = self.pool.lock().unwrap();
         pool.entries.retain(|c| !c.is_closed());
         let full = pool.entries.len() >= self.carriers;
@@ -216,7 +216,12 @@ impl Client {
             && (full || carrier.count() < self.threshold)
         {
             match carrier {
-                Carrier::Smux { .. } => Ok(PickResult::Smux(carrier.open_smux(request)?)),
+                Carrier::Smux { session, last_id } => {
+                    *last_id = last_id
+                        .checked_add(2)
+                        .ok_or_else(|| anyhow::anyhow!("SMUX IDs exhausted"))?;
+                    Ok(PickResult::Smux(Arc::clone(session), *last_id))
+                }
                 Carrier::H2Mux(h2) => Ok(PickResult::H2Mux(h2.clone(), h2.acquire_slot())),
             }
         } else {
@@ -242,10 +247,12 @@ impl Client {
         put_socks_target(&mut request, target)?;
         // Fast path checks existing healthy carriers without contending on
         // `self.opening`; slow path serializes carrier creation and double-checks
-        // the pool before dialing, dropping `opening` before `h2.open()`.
+        // the pool before dialing, dropping `opening` before opening streams.
         timeout(HANDSHAKE, async {
-            match self.try_pick_existing(&request)? {
-                PickResult::Smux(stream) => return Ok(Box::new(stream) as Box<dyn Tunnel>),
+            match self.try_pick_existing()? {
+                PickResult::Smux(session, id) => {
+                    return Ok(Box::new(session.open(id, &request)?) as Box<dyn Tunnel>);
+                }
                 PickResult::H2Mux(h2, slot) => {
                     let stream = h2.open_with_slot(&request, slot).await?;
                     return Ok(Box::new(stream) as Box<dyn Tunnel>);
@@ -254,8 +261,11 @@ impl Client {
             }
 
             let guard = self.opening.lock().await;
-            let reset = match self.try_pick_existing(&request)? {
-                PickResult::Smux(stream) => return Ok(Box::new(stream) as Box<dyn Tunnel>),
+            let reset = match self.try_pick_existing()? {
+                PickResult::Smux(session, id) => {
+                    drop(guard);
+                    return Ok(Box::new(session.open(id, &request)?) as Box<dyn Tunnel>);
+                }
                 PickResult::H2Mux(h2, slot) => {
                     drop(guard);
                     let stream = h2.open_with_slot(&request, slot).await?;
@@ -387,7 +397,7 @@ impl Client {
                     let padding = self.padding;
                     let run_session = session.clone();
                     tokio::spawn(async move {
-                        let (r, w) = tokio::io::split(tunnel);
+                        let (r, w) = crate::split_boxed_tunnel(tunnel);
                         let _ = run_session.run(r, w, queue, padding, None, None).await;
                     });
                     if let Some(brutal_cfg) = self.brutal {
@@ -399,9 +409,9 @@ impl Client {
                         )
                         .await??;
                     }
+                    let stream = carrier.open_smux(&request)?;
                     let mut pool = self.pool.lock().unwrap();
                     ensure!(!reset.is_cancelled(), "SMUX pool reset");
-                    let stream = carrier.open_smux(&request)?;
                     pool.entries.push(carrier);
                     Ok(Box::new(stream) as Box<dyn Tunnel>)
                 }

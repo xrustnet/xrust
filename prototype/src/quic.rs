@@ -940,7 +940,7 @@ pub(crate) fn with_tx_slab<R>(needed: usize, f: impl FnOnce(&mut bytes::BytesMut
     TX_SLAB.with(|cell| {
         let mut slab = cell.borrow_mut();
         slab.clear();
-        if slab.capacity() < needed {
+        if slab.capacity() < needed && !slab.try_reclaim(needed) {
             *slab = bytes::BytesMut::with_capacity(needed.max(TX_SLAB_CAP));
         }
         f(&mut slab)
@@ -1120,6 +1120,7 @@ struct Losses {
     slots: [(u64, u64, u64); SLOTS],
     /// The share delivered in fixed-point, within `MIN_ACK_RATE_FP..=ACK_RATE_SCALE`.
     ack_rate_fp: u64,
+    dirty: bool,
 }
 
 impl Losses {
@@ -1128,6 +1129,7 @@ impl Losses {
             start,
             slots: [(u64::MAX, 0, 0); SLOTS],
             ack_rate_fp: ACK_RATE_SCALE,
+            dirty: false,
         }
     }
 
@@ -1136,7 +1138,8 @@ impl Losses {
         self.ack_rate_fp as f64 / ACK_RATE_SCALE as f64
     }
 
-    fn add(&mut self, now: Instant, acked: u64, lost: u64) {
+    #[inline]
+    fn record(&mut self, now: Instant, acked: u64, lost: u64) {
         let second = now.saturating_duration_since(self.start).as_secs();
         let slot = &mut self.slots[second as usize % SLOTS];
         if slot.0 != second {
@@ -1144,6 +1147,16 @@ impl Losses {
         }
         slot.1 += acked;
         slot.2 += lost;
+        self.dirty = true;
+    }
+
+    #[inline]
+    fn recompute(&mut self, now: Instant) {
+        if !self.dirty {
+            return;
+        }
+        self.dirty = false;
+        let second = now.saturating_duration_since(self.start).as_secs();
         let (mut acked, mut lost) = (0u64, 0u64);
         for &(then, good, bad) in &self.slots {
             if then != u64::MAX && then + SLOTS as u64 >= second {
@@ -1162,6 +1175,12 @@ impl Losses {
             };
             scaled.clamp(MIN_ACK_RATE_FP, ACK_RATE_SCALE)
         };
+    }
+
+    #[cfg(test)]
+    fn add(&mut self, now: Instant, acked: u64, lost: u64) {
+        self.record(now, acked, lost);
+        self.recompute(now);
     }
 }
 
@@ -1263,6 +1282,10 @@ impl Controller for Brutal {
     }
 
     fn on_event_end(&mut self, now: Instant, in_flight: u64, rtt: &quinn_proto::RttEstimator) {
+        self.rtt = rtt.get();
+        if self.compensate {
+            self.losses.recompute(now);
+        }
         self.refresh_cache();
         if !self.cached_active {
             self.bbr.on_event_end(now, in_flight, rtt);
@@ -1279,9 +1302,8 @@ impl Controller for Brutal {
     ) {
         self.rtt = rtt.get();
         if self.compensate {
-            self.losses.add(now, 1, 0);
+            self.losses.record(now, 1, 0);
         }
-        self.refresh_cache();
         if !self.cached_active {
             self.bbr.on_ack(now, sent, bytes, app_limited, rtt);
         }
@@ -1294,6 +1316,10 @@ impl Controller for Brutal {
         app_limited: bool,
         largest: Option<u64>,
     ) {
+        if self.compensate {
+            self.losses.recompute(now);
+        }
+        self.refresh_cache();
         if !self.cached_active {
             self.bbr.on_end_acks(now, in_flight, app_limited, largest);
         }
@@ -1301,7 +1327,8 @@ impl Controller for Brutal {
 
     fn on_congestion_event(&mut self, now: Instant, sent: Instant, persistent: bool, lost: u64) {
         if self.compensate {
-            self.losses.add(now, 0, lost.div_ceil(self.mtu.max(1)));
+            self.losses.record(now, 0, lost.div_ceil(self.mtu.max(1)));
+            self.losses.recompute(now);
         }
         self.refresh_cache();
         if !self.cached_active {

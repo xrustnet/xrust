@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Context as _, Result};
-use bytes::{Buf, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +23,8 @@ const H2_SERVER_INITIAL_WINDOW: u32 = 4 << 20;
 const H2_CONNECTION_WINDOW: u32 = 16 << 20;
 const H2_CLIENT_MAX_FRAME_SIZE: u32 = 64 * 1024;
 const H2_MAX_SEND_BUFFER_SIZE: usize = 256 * 1024;
-const H2_WRITE_SLAB_CAP: usize = 128 * 1024;
+const H2_BULK_THRESHOLD: usize = 16 * 1024;
+const H2_BULK_RESERVE: usize = 128 * 1024;
 
 pub(super) struct ActiveGuard(Arc<AtomicUsize>);
 
@@ -56,7 +57,7 @@ pub(super) struct H2ReadHalf {
 
 pub(super) struct H2WriteHalf {
     send: h2::SendStream<Bytes>,
-    slab: BytesMut,
+    known_empty: bool,
     write_closed: bool,
     _active: Option<Arc<ActiveGuard>>,
 }
@@ -201,11 +202,22 @@ impl AsyncWrite for H2WriteHalf {
             return Poll::Ready(Ok(0));
         }
 
-        let mut cap = self.send.capacity();
+        let reserve_target = if buf.len() >= H2_BULK_THRESHOLD {
+            buf.len().max(H2_BULK_RESERVE)
+        } else {
+            buf.len()
+        };
+
+        let mut cap = if self.known_empty {
+            0
+        } else {
+            self.send.capacity()
+        };
         if cap == 0 {
-            self.send.reserve_capacity(buf.len());
+            self.send.reserve_capacity(reserve_target);
             cap = self.send.capacity();
             if cap == 0 {
+                self.known_empty = false;
                 cap = match ready!(self.send.poll_capacity(cx)) {
                     None => {
                         return Poll::Ready(Err(io::Error::new(
@@ -220,11 +232,11 @@ impl AsyncWrite for H2WriteHalf {
         }
 
         let n = cap.min(buf.len());
-        if self.slab.capacity() < n {
-            self.slab.reserve(n.max(H2_WRITE_SLAB_CAP));
-        }
-        self.slab.extend_from_slice(&buf[..n]);
-        let payload = self.slab.split().freeze();
+        self.known_empty = cap <= n;
+        let payload = crate::quic::with_tx_slab(n, |slab| {
+            slab.extend_from_slice(&buf[..n]);
+            slab.split().freeze()
+        });
         self.send.send_data(payload, false).map_err(h2_err)?;
         Poll::Ready(Ok(n))
     }
@@ -266,7 +278,7 @@ impl H2ServerStream {
             },
             write: H2WriteHalf {
                 send,
-                slab: BytesMut::new(),
+                known_empty: true,
                 write_closed: false,
                 _active: None,
             },
@@ -325,7 +337,7 @@ impl H2ClientStream {
             },
             write: H2WriteHalf {
                 send,
-                slab: BytesMut::new(),
+                known_empty: true,
                 write_closed: false,
                 _active: Some(active),
             },
@@ -539,19 +551,20 @@ impl H2Carrier {
 
 async fn write_all_h2(send: &mut h2::SendStream<Bytes>, mut data: &[u8]) -> Result<()> {
     while !data.is_empty() {
+        send.reserve_capacity(data.len());
         let mut cap = send.capacity();
         if cap == 0 {
-            send.reserve_capacity(data.len());
-            cap = send.capacity();
-            if cap == 0 {
-                cap = poll_fn(|cx| send.poll_capacity(cx))
-                    .await
-                    .context("h2mux send stream closed before request written")?
-                    .context("h2mux send stream capacity error")?;
-            }
+            cap = poll_fn(|cx| send.poll_capacity(cx))
+                .await
+                .context("h2mux send stream closed before request written")?
+                .context("h2mux send stream capacity error")?;
         }
         let n = cap.min(data.len());
-        send.send_data(Bytes::copy_from_slice(&data[..n]), false)
+        let payload = crate::quic::with_tx_slab(n, |slab| {
+            slab.extend_from_slice(&data[..n]);
+            slab.split().freeze()
+        });
+        send.send_data(payload, false)
             .context("h2mux send request bytes")?;
         data = &data[n..];
     }
