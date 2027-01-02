@@ -174,24 +174,25 @@ fn blake2b_256_one_block(block: &[u8; 128], total_len: usize) -> [u8; 32] {
     out
 }
 
-/// Fused copy + 32-byte repeating XOR (`dst[i] = src[i] ^ key[i & 31]`).
-/// `dst.len()` MUST equal `src.len()`.
+/// Fused copy + 32-byte repeating XOR into uninitialized storage
+/// (`dst[i] = src[i] ^ key[i & 31]`). `dst.len()` MUST equal `src.len()`.
 #[inline]
-fn xor_copy_into(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
+fn xor_copy_into_uninit(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>], key: &[u8; 32]) {
     debug_assert_eq!(src.len(), dst.len());
     let len = src.len();
+    let dst_ptr = dst.as_mut_ptr().cast::<u8>();
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime-checked AVX2 support; src/dst have identical length `len`.
             unsafe {
-                xor_copy_avx2(src.as_ptr(), dst.as_mut_ptr(), len, key);
+                xor_copy_avx2(src.as_ptr(), dst_ptr, len, key);
             }
             return;
         }
         // SAFETY: SSE2 is baseline on x86_64; src/dst have identical length `len`.
         unsafe {
-            xor_copy_sse2(src.as_ptr(), dst.as_mut_ptr(), len, key);
+            xor_copy_sse2(src.as_ptr(), dst_ptr, len, key);
         }
         return;
     }
@@ -199,14 +200,30 @@ fn xor_copy_into(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
     {
         // SAFETY: NEON is mandatory on aarch64; src/dst have identical length `len`.
         unsafe {
-            xor_copy_neon(src.as_ptr(), dst.as_mut_ptr(), len, key);
+            xor_copy_neon(src.as_ptr(), dst_ptr, len, key);
         }
         return;
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        xor_copy_swar(src, dst, key);
+        xor_copy_swar_uninit(src, dst, key);
     }
+}
+
+/// Fused copy + 32-byte repeating XOR (`dst[i] = src[i] ^ key[i & 31]`).
+/// `dst.len()` MUST equal `src.len()`.
+#[cfg(test)]
+#[inline]
+fn xor_copy_into(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
+    debug_assert_eq!(src.len(), dst.len());
+    // SAFETY: `MaybeUninit<u8>` has identical layout to `u8` and only writes to `dst`.
+    let dst_uninit = unsafe {
+        std::slice::from_raw_parts_mut(
+            dst.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(),
+            dst.len(),
+        )
+    };
+    xor_copy_into_uninit(src, dst_uninit, key);
 }
 
 /// Fused left-shift + 32-byte repeating XOR inside `buf` (`dst_off <= src_off`):
@@ -368,7 +385,7 @@ unsafe fn xor_copy_neon(src: *const u8, dst: *mut u8, len: usize, key: &[u8; 32]
 }
 
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn xor_copy_swar(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
+fn xor_copy_swar_uninit(src: &[u8], dst: &mut [std::mem::MaybeUninit<u8>], key: &[u8; 32]) {
     let k0 = u64::from_ne_bytes(key[0..8].try_into().unwrap());
     let k1 = u64::from_ne_bytes(key[8..16].try_into().unwrap());
     let k2 = u64::from_ne_bytes(key[16..24].try_into().unwrap());
@@ -376,20 +393,21 @@ fn xor_copy_swar(src: &[u8], dst: &mut [u8], key: &[u8; 32]) {
     let (sc, sr) = src.as_chunks::<32>();
     let (dc, dr) = dst.as_chunks_mut::<32>();
     for (s, d) in sc.iter().zip(dc.iter_mut()) {
-        d[0..8]
-            .copy_from_slice(&(u64::from_ne_bytes(s[0..8].try_into().unwrap()) ^ k0).to_ne_bytes());
-        d[8..16].copy_from_slice(
-            &(u64::from_ne_bytes(s[8..16].try_into().unwrap()) ^ k1).to_ne_bytes(),
-        );
-        d[16..24].copy_from_slice(
-            &(u64::from_ne_bytes(s[16..24].try_into().unwrap()) ^ k2).to_ne_bytes(),
-        );
-        d[24..32].copy_from_slice(
-            &(u64::from_ne_bytes(s[24..32].try_into().unwrap()) ^ k3).to_ne_bytes(),
-        );
+        let w0 = (u64::from_ne_bytes(s[0..8].try_into().unwrap()) ^ k0).to_ne_bytes();
+        let w1 = (u64::from_ne_bytes(s[8..16].try_into().unwrap()) ^ k1).to_ne_bytes();
+        let w2 = (u64::from_ne_bytes(s[16..24].try_into().unwrap()) ^ k2).to_ne_bytes();
+        let w3 = (u64::from_ne_bytes(s[24..32].try_into().unwrap()) ^ k3).to_ne_bytes();
+        // SAFETY: `d` is a 32-byte `MaybeUninit<u8>` array, disjoint from stack words.
+        unsafe {
+            let p = d.as_mut_ptr().cast::<u8>();
+            std::ptr::copy_nonoverlapping(w0.as_ptr(), p, 8);
+            std::ptr::copy_nonoverlapping(w1.as_ptr(), p.add(8), 8);
+            std::ptr::copy_nonoverlapping(w2.as_ptr(), p.add(16), 8);
+            std::ptr::copy_nonoverlapping(w3.as_ptr(), p.add(24), 8);
+        }
     }
     for ((d, &s), &k) in dr.iter_mut().zip(sr).zip(key) {
-        *d = s ^ k;
+        d.write(s ^ k);
     }
 }
 
@@ -739,20 +757,26 @@ impl Obfs {
         hasher.finalize().into()
     }
 
-    /// Appends the salt and the obfuscated `packet` in a single fused copy+XOR pass.
+    /// Appends the salt and the obfuscated `packet` in a single fused copy+XOR pass
+    /// without zero-initializing the output region first.
     #[inline]
     fn seal(&self, packet: &[u8], out: &mut Vec<u8>) {
         let mut salt = [0u8; SALT];
         let _ = crate::shadowsocks::fill_random(&mut salt);
         let key = self.derive_key(&salt);
+        let add = SALT + packet.len();
+        out.reserve(add);
         let start = out.len();
-        out.resize(start + SALT + packet.len(), 0);
-        out[start..start + SALT].copy_from_slice(&salt);
-        xor_copy_into(
-            packet,
-            &mut out[start + SALT..start + SALT + packet.len()],
-            &key,
-        );
+        let spare = &mut out.spare_capacity_mut()[..add];
+        // SAFETY: `salt` and `spare[..SALT]` are disjoint and `SALT` bytes long.
+        unsafe {
+            std::ptr::copy_nonoverlapping(salt.as_ptr(), spare.as_mut_ptr().cast::<u8>(), SALT);
+        }
+        xor_copy_into_uninit(packet, &mut spare[SALT..], &key);
+        // SAFETY: both `spare[..SALT]` and `spare[SALT..add]` have been initialized.
+        unsafe {
+            out.set_len(start + add);
+        }
     }
 
     /// Writes a random salt into `buf[salt_pos..salt_pos + SALT]` and XORs
@@ -1721,6 +1745,8 @@ impl Masked {
                 return Ok(());
             }
             out.clear();
+            let segs = transmit.contents.len().div_ceil(segment).max(1);
+            out.reserve(transmit.contents.len() + segs * SALT);
             for packet in transmit.contents.chunks(segment) {
                 obfs.seal(packet, out);
             }

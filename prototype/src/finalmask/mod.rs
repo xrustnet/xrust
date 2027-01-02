@@ -27,8 +27,56 @@ pub use crypto::CRYPTO;
 
 use crate::xhttp_config::Range;
 
-const READ_SCRATCH_LEN: usize = 16 * 1024;
+const READ_SCRATCH_MIN: usize = 16 * 1024;
+const READ_SCRATCH_MAX: usize = 64 * 1024;
 const WRITE_BUF_KEEP: usize = 128 * 1024;
+const FINALMASK_BUF_POOL_LIMIT: usize = 8;
+const FINALMASK_BUF_BUCKET: usize = 16 * 1024;
+
+#[inline]
+fn align_mask_cap(min_cap: usize) -> usize {
+    let clamped = min_cap.max(FINALMASK_BUF_BUCKET);
+    (clamped + (FINALMASK_BUF_BUCKET - 1)) & !(FINALMASK_BUF_BUCKET - 1)
+}
+
+thread_local! {
+    static FINALMASK_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_mask_buf(min_cap: usize) -> Vec<u8> {
+    let target = align_mask_cap(min_cap);
+    let reused = FINALMASK_BUF_POOL.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+            Some(pool.swap_remove(idx))
+        } else {
+            pool.pop()
+        }
+    });
+    if let Some(mut buf) = reused {
+        buf.clear();
+        if buf.capacity() < min_cap {
+            buf.reserve_exact(target);
+        }
+        return buf;
+    }
+    Vec::with_capacity(target)
+}
+
+fn release_mask_buf(buf: &mut Vec<u8>) {
+    let mut old = std::mem::take(buf);
+    let cap = old.capacity();
+    if (FINALMASK_BUF_BUCKET..=WRITE_BUF_KEEP).contains(&cap) {
+        old.clear();
+        let _ = FINALMASK_BUF_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < FINALMASK_BUF_POOL_LIMIT {
+                pool.push(old);
+            }
+        });
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -332,12 +380,10 @@ impl Fragment {
         is_server: bool,
     ) -> MaskedTcpStream<S> {
         let session = self.masks.session(is_server);
-        let has_codecs = session.has_codecs();
         MaskedTcpStream {
             inner,
             pipeline: self.clone(),
             session,
-            has_codecs,
             write_count: 0,
             queue: VecDeque::new(),
             sleep: None,
@@ -391,8 +437,6 @@ pub struct MaskedTcpStream<S> {
     pipeline: Arc<Fragment>,
     /// Preambles and codecs of the non-`fragment` masks.
     session: TcpSession,
-    /// Cached `session.has_codecs()` (immutable for the lifetime of the stream).
-    has_codecs: bool,
     write_count: usize,
     /// Queued `(chunk, offset, delay_after)` segments waiting to be flushed to `inner`.
     queue: VecDeque<(Vec<u8>, usize, Duration)>,
@@ -419,6 +463,14 @@ pub struct MaskedTcpStream<S> {
     /// wakes the other.
     read_waker: Option<Waker>,
     write_waker: Option<Waker>,
+}
+
+impl<S> Drop for MaskedTcpStream<S> {
+    fn drop(&mut self) {
+        release_mask_buf(&mut self.read_scratch);
+        release_mask_buf(&mut self.read_decoded);
+        release_mask_buf(&mut self.write_buf);
+    }
 }
 
 impl<S> MaskedTcpStream<S> {
@@ -498,13 +550,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MaskedTcpStream<S> {
             && !this.needs_handshake(false)
             && !this.session.transforms_reads()
         {
-            // Free the 16 KiB handshake/preamble scratch buffer once steady-state
+            // Return scratch/decoded buffers to the pool once steady-state
             // passthrough begins.
             if this.read_scratch.capacity() > 0 {
-                this.read_scratch = Vec::new();
+                release_mask_buf(&mut this.read_scratch);
             }
             if this.read_decoded.capacity() > 0 {
-                this.read_decoded = Vec::new();
+                release_mask_buf(&mut this.read_decoded);
                 this.read_pos = 0;
             }
             return Pin::new(&mut this.inner).poll_read(cx, buf);
@@ -526,18 +578,46 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for MaskedTcpStream<S> {
                 return Poll::Ready(Ok(()));
             }
 
-            if this.read_scratch.is_empty() {
-                this.read_scratch.resize(READ_SCRATCH_LEN, 0);
+            let want = buf.remaining().clamp(READ_SCRATCH_MIN, READ_SCRATCH_MAX);
+            if this.read_scratch.capacity() < want {
+                release_mask_buf(&mut this.read_scratch);
+                this.read_scratch = take_mask_buf(want);
+            } else {
+                this.read_scratch.clear();
             }
-            let mut read_buf = ReadBuf::new(&mut this.read_scratch);
-            ready!(Pin::new(&mut this.inner).poll_read(cx, &mut read_buf))?;
-            let n = read_buf.filled().len();
+            let spare = this.read_scratch.spare_capacity_mut();
+            let take = spare.len().min(READ_SCRATCH_MAX);
+            let mut read_buf = ReadBuf::uninit(&mut spare[..take]);
+            let polled = Pin::new(&mut this.inner).poll_read(cx, &mut read_buf);
+            let n = match polled {
+                Poll::Pending => {
+                    release_mask_buf(&mut this.read_scratch);
+                    if this.read_pos >= this.read_decoded.len() {
+                        this.read_pos = 0;
+                        release_mask_buf(&mut this.read_decoded);
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(err)) => {
+                    release_mask_buf(&mut this.read_scratch);
+                    return Poll::Ready(Err(err));
+                }
+                Poll::Ready(Ok(())) => read_buf.filled().len(),
+            };
             if n == 0 {
+                release_mask_buf(&mut this.read_scratch);
+                if this.read_pos >= this.read_decoded.len() {
+                    this.read_pos = 0;
+                    release_mask_buf(&mut this.read_decoded);
+                }
                 return Poll::Ready(Ok(()));
+            }
+            if this.session.has_codecs() && this.read_decoded.capacity() == 0 {
+                this.read_decoded = take_mask_buf(n.min(READ_SCRATCH_MAX));
             }
             let r = this
                 .session
-                .decode(&this.read_scratch[..n], &mut this.read_decoded);
+                .decode(read_buf.filled(), &mut this.read_decoded);
             // Also after an Err: a server's `errors[i]` goes out first.
             this.collect_handshake_writes();
             if let Err(e) = r {
@@ -657,20 +737,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
             if !self.needs_handshake(write_half) {
                 break Poll::Ready(Ok(()));
             }
-            if self.read_scratch.is_empty() {
-                self.read_scratch.resize(READ_SCRATCH_LEN, 0);
+            if self.read_scratch.capacity() < READ_SCRATCH_MIN {
+                release_mask_buf(&mut self.read_scratch);
+                self.read_scratch = take_mask_buf(READ_SCRATCH_MIN);
+            } else {
+                self.read_scratch.clear();
             }
-            let mut read_buf = ReadBuf::new(&mut self.read_scratch);
+            let spare = self.read_scratch.spare_capacity_mut();
+            let take = spare.len().min(READ_SCRATCH_MIN);
+            let mut read_buf = ReadBuf::uninit(&mut spare[..take]);
             let polled = Pin::new(&mut self.inner).poll_read(cx, &mut read_buf);
             let n = read_buf.filled().len();
             match polled {
-                Poll::Pending => break Poll::Pending,
+                Poll::Pending => {
+                    release_mask_buf(&mut self.read_scratch);
+                    break Poll::Pending;
+                }
                 Poll::Ready(Err(e)) => {
+                    release_mask_buf(&mut self.read_scratch);
                     self.session.on_read_closed();
                     self.collect_handshake_writes();
                     self.fail(e.kind(), e.to_string());
                 }
                 Poll::Ready(Ok(())) if n == 0 => {
+                    release_mask_buf(&mut self.read_scratch);
                     self.session.on_read_closed();
                     self.collect_handshake_writes();
                     self.fail(
@@ -681,7 +771,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> MaskedTcpStream<S> {
                 Poll::Ready(Ok(())) => {
                     let r = self
                         .session
-                        .decode(&self.read_scratch[..n], &mut self.read_decoded);
+                        .decode(read_buf.filled(), &mut self.read_decoded);
                     self.collect_handshake_writes();
                     if let Err(e) = r {
                         self.fail(io::ErrorKind::InvalidData, e.to_string());
@@ -745,14 +835,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
         this.write_count += 1;
         let count = this.write_count;
 
-        let has_codecs = this.has_codecs;
+        let has_codecs = this.session.has_codecs();
         if has_codecs {
-            this.write_buf.clear();
+            if this.write_buf.capacity() == 0 {
+                this.write_buf = take_mask_buf(buf.len().min(READ_SCRATCH_MAX));
+            } else {
+                this.write_buf.clear();
+            }
             this.write_pos = 0;
             if let Err(e) = this.session.encode_into(buf, &mut this.write_buf) {
                 this.write_buf.clear();
                 return Poll::Ready(Err(e.into()));
             }
+        } else if this.write_buf.capacity() > 0 {
+            release_mask_buf(&mut this.write_buf);
+            this.write_pos = 0;
         }
         let wire_buf: &[u8] = if has_codecs { &this.write_buf } else { buf };
 
@@ -851,9 +948,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
             .iter()
             .any(|f| f.applies_to_write(next_count));
 
+        let has_codecs = this.session.has_codecs();
         // Direct vectored passthrough when no codecs, no active fragment rule,
         // and no queued preamble/handshake bytes remain.
-        if !this.has_codecs && !frag_applies && this.queue.is_empty() {
+        if !has_codecs && !frag_applies && this.queue.is_empty() {
+            if this.write_buf.capacity() > 0 {
+                release_mask_buf(&mut this.write_buf);
+                this.write_pos = 0;
+            }
             let written = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
             if matches!(written, Poll::Ready(Ok(_))) {
                 this.write_count = next_count;
@@ -869,9 +971,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
 
         // Codec-only multi-slice write: encode each slice directly into
         // `write_buf` without an extra staging allocation.
-        if this.has_codecs && !frag_applies {
+        if has_codecs && !frag_applies {
             this.write_count = next_count;
-            this.write_buf.clear();
+            if this.write_buf.capacity() == 0 {
+                this.write_buf = take_mask_buf(total_len.min(READ_SCRATCH_MAX));
+            } else {
+                this.write_buf.clear();
+            }
             this.write_pos = 0;
             for slice in bufs {
                 if !slice.is_empty() {
@@ -901,11 +1007,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for MaskedTcpStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain(cx))?;
+        release_mask_buf(&mut self.write_buf);
+        self.write_pos = 0;
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain(cx))?;
+        release_mask_buf(&mut self.write_buf);
+        self.write_pos = 0;
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }

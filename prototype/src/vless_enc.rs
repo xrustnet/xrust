@@ -50,7 +50,11 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 const MAX_NONCE: [u8; 12] = [255; 12];
 const MAX_RECORD_PLAIN: usize = 8192;
 const MAX_WRITE_BATCH_PLAIN: usize = 8 * MAX_RECORD_PLAIN;
-const READ_AHEAD_CAP: usize = 64 * 1024;
+/// Fits a full 8-record write batch (`8 * (5 + 8192 + 16) = 65,704` B) in one
+/// read without splitting record #8 and matches `write_buf`'s 80 KiB pool bucket.
+const READ_AHEAD_CAP: usize = 80 * 1024;
+/// Sequential AES-256-CTR keystream cache size for small header XORs (`random` mode).
+const CTR_KS_CACHE_LEN: usize = 128;
 
 /// Go's `blake3.DeriveKey(out, string(ctx), key)` over a byte context, using
 /// `blake3`'s SIMD backend for the material stage.
@@ -177,6 +181,10 @@ impl AeadState {
 
 struct AesCtr {
     cipher: StreamingEncryptingKey,
+    /// Cached keystream bytes generated in 128-byte (8 AES block) bursts for
+    /// small `xor_in_place` calls (5-byte record headers in `random` mode).
+    ks: [u8; CTR_KS_CACHE_LEN],
+    ks_pos: usize,
 }
 
 impl AesCtr {
@@ -190,22 +198,58 @@ impl AesCtr {
         let cipher =
             StreamingEncryptingKey::less_safe_ctr(unbound, EncryptionContext::Iv128(iv_arr.into()))
                 .map_err(|_| anyhow!("AES-256-CTR init failed"))?;
-        Ok(Self { cipher })
+        Ok(Self {
+            cipher,
+            ks: [0u8; CTR_KS_CACHE_LEN],
+            ks_pos: CTR_KS_CACHE_LEN,
+        })
     }
 
-    fn xor_in_place(&mut self, data: &mut [u8]) -> Result<()> {
+    fn refill_ks(&mut self) -> Result<()> {
+        static ZEROS: [u8; CTR_KS_CACHE_LEN] = [0u8; CTR_KS_CACHE_LEN];
+        let mut out = [0u8; CTR_KS_CACHE_LEN + 16];
+        let updated = self
+            .cipher
+            .less_safe_update(&ZEROS, &mut out)
+            .map_err(|_| anyhow!("AES-256-CTR update failed"))?;
+        let written = updated.written();
+        ensure!(
+            written.len() == CTR_KS_CACHE_LEN,
+            "AES-256-CTR length mismatch"
+        );
+        self.ks.copy_from_slice(written);
+        self.ks_pos = 0;
+        Ok(())
+    }
+
+    fn xor_in_place(&mut self, mut data: &mut [u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
+        // Always consume any cached keystream first so the stream stays
+        // bit-exact with AES-256-CTR across mixed small and large calls.
+        let cached = CTR_KS_CACHE_LEN - self.ks_pos;
+        if cached > 0 {
+            let take = cached.min(data.len());
+            for (b, &k) in data[..take]
+                .iter_mut()
+                .zip(&self.ks[self.ks_pos..self.ks_pos + take])
+            {
+                *b ^= k;
+            }
+            self.ks_pos += take;
+            data = &mut data[take..];
+            if data.is_empty() {
+                return Ok(());
+            }
+        }
         if data.len() <= 32 {
-            let mut out = [0u8; 32 + 16];
-            let updated = self
-                .cipher
-                .less_safe_update(data, &mut out[..data.len() + 16])
-                .map_err(|_| anyhow!("AES-256-CTR update failed"))?;
-            let written = updated.written();
-            ensure!(written.len() == data.len(), "AES-256-CTR length mismatch");
-            data.copy_from_slice(written);
+            self.refill_ks()?;
+            let len = data.len();
+            for (b, &k) in data.iter_mut().zip(&self.ks[..len]) {
+                *b ^= k;
+            }
+            self.ks_pos = len;
             return Ok(());
         }
         const CHUNK_SIZE: usize = 1024;
@@ -1328,8 +1372,10 @@ impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
             }
             self.write_pos += n;
         }
+        // Keep `write_buf` hot across consecutive writes; `poll_flush`,
+        // `poll_shutdown`, and `Drop` return it to `ENC_BUF_POOL` when idle.
+        self.write_buf.clear();
         self.write_pos = 0;
-        release_enc_buf(&mut self.write_buf);
         Poll::Ready(Ok(()))
     }
 }
@@ -1351,6 +1397,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         let pre_len = this.pre_write.as_ref().map_or(0, Vec::len);
         let needed = pre_len + total + num_records * (5 + 16);
         if this.write_buf.capacity() < needed {
+            release_enc_buf(&mut this.write_buf);
             this.write_buf = take_enc_buf(needed);
         } else {
             this.write_buf.clear();
@@ -1426,6 +1473,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
         let pre_len = this.pre_write.as_ref().map_or(0, Vec::len);
         let needed = pre_len + total + num_records * (5 + 16);
         if this.write_buf.capacity() < needed {
+            release_enc_buf(&mut this.write_buf);
             this.write_buf = take_enc_buf(needed);
         } else {
             this.write_buf.clear();
@@ -1502,11 +1550,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain_write(cx))?;
+        release_enc_buf(&mut self.write_buf);
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain_write(cx))?;
+        release_enc_buf(&mut self.write_buf);
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
@@ -2146,5 +2196,43 @@ mod tests {
                 tokio::join!(client_task, server_task);
             }
         }
+    }
+
+    #[test]
+    fn aes_ctr_keystream_cache_matches_single_shot_stream() {
+        let key = b"aes-ctr-cache-test-key-material!";
+        let iv = [0x42u8; 16];
+        let payload: Vec<u8> = (0..4096usize).map(|i| (i * 31 + 7) as u8).collect();
+
+        // Reference: single-shot AES-256-CTR transform over the entire buffer.
+        let mut reference = payload.clone();
+        let mut ctr_ref = AesCtr::new(key, &iv).unwrap();
+        ctr_ref.xor_in_place(&mut reference).unwrap();
+
+        // Chunked: mix of 5-byte headers, partial headers, 32/33/127/128/129/256-byte
+        // blocks crossing the 128-byte keystream cache boundary repeatedly.
+        let mut chunked = payload.clone();
+        let mut ctr_chunked = AesCtr::new(key, &iv).unwrap();
+        let sizes = [
+            5, 5, 5, 2, 3, 1, 4, 5, 32, 33, 5, 127, 5, 128, 5, 129, 256, 5, 5, 5, 17, 64, 5,
+        ];
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < chunked.len() {
+            let take = sizes[idx % sizes.len()].min(chunked.len() - pos);
+            ctr_chunked
+                .xor_in_place(&mut chunked[pos..pos + take])
+                .unwrap();
+            pos += take;
+            idx += 1;
+        }
+        assert_eq!(chunked, reference);
+
+        // Decrypting with a fresh stream in 5-byte steps recovers exact plaintext.
+        let mut ctr_dec = AesCtr::new(key, &iv).unwrap();
+        for chunk in chunked.chunks_mut(5) {
+            ctr_dec.xor_in_place(chunk).unwrap();
+        }
+        assert_eq!(chunked, payload);
     }
 }

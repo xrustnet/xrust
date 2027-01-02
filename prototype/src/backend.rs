@@ -843,6 +843,7 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionCascadeStream<Io> {
             return Poll::Ready(Ok(()));
         }
 
+        let start_len = dst.filled().len();
         loop {
             match &mut this.vision_read {
                 CascadeReadState::Uuid { buf, pos } => {
@@ -870,7 +871,17 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionCascadeStream<Io> {
                 CascadeReadState::Header { buf, pos } => {
                     let start = *pos;
                     let mut rb = ReadBuf::new(&mut buf[start..]);
-                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut rb))?;
+                    match Pin::new(&mut this.stream).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return if start == 0 {
@@ -906,11 +917,29 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionCascadeStream<Io> {
                 CascadeReadState::Content { cmd, left, padding } => {
                     let limit = (*left).min(dst.remaining());
                     let before = dst.filled().len();
-                    let mut limited = dst.take(limit);
-                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut limited))?;
-                    let n = limited.filled().len();
-                    let init = limited.initialized().len();
-                    drop(limited);
+                    let read_res = {
+                        let mut limited = dst.take(limit);
+                        match Pin::new(&mut this.stream).poll_read(cx, &mut limited) {
+                            Poll::Ready(Ok(())) => {
+                                let n = limited.filled().len();
+                                let init = limited.initialized().len();
+                                Poll::Ready(Ok((n, init)))
+                            }
+                            Poll::Ready(Err(err)) => Poll::Ready(Err(err)),
+                            Poll::Pending => Poll::Pending,
+                        }
+                    };
+                    let (n, init) = match read_res {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(pair)) => pair,
+                    };
                     // SAFETY: `limited` initialized `init` bytes in `dst`'s unfilled region.
                     unsafe { dst.assume_init(init) };
                     dst.advance(n);
@@ -931,13 +960,25 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionCascadeStream<Io> {
                             this.finish_read_frame(c);
                         }
                     }
-                    return Poll::Ready(Ok(()));
+                    if dst.remaining() == 0 {
+                        return Poll::Ready(Ok(()));
+                    }
                 }
                 CascadeReadState::Padding { cmd, left } => {
-                    let mut discard = [0u8; 2048];
-                    let limit = (*left).min(discard.len());
-                    let mut rb = ReadBuf::new(&mut discard[..limit]);
-                    ready!(Pin::new(&mut this.stream).poll_read(cx, &mut rb))?;
+                    let mut scratch = [std::mem::MaybeUninit::<u8>::uninit(); 1024];
+                    let limit = (*left).min(scratch.len());
+                    let mut rb = ReadBuf::uninit(&mut scratch[..limit]);
+                    match Pin::new(&mut this.stream).poll_read(cx, &mut rb) {
+                        Poll::Pending => {
+                            return if dst.filled().len() > start_len {
+                                Poll::Ready(Ok(()))
+                            } else {
+                                Poll::Pending
+                            };
+                        }
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {}
+                    }
                     let n = rb.filled().len();
                     if n == 0 {
                         return Poll::Ready(Err(std::io::Error::new(
@@ -953,14 +994,22 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for VisionCascadeStream<Io> {
                 }
                 CascadeReadState::Passthrough => {
                     let before = dst.filled().len();
-                    ready!(Pin::new(&mut this.stream).poll_read(cx, dst))?;
-                    if !this.encoder.finished() {
-                        let after = dst.filled().len();
-                        if after > before {
-                            this.encoder.observe(&dst.filled()[before..after]);
+                    match Pin::new(&mut this.stream).poll_read(cx, dst) {
+                        Poll::Pending if dst.filled().len() > start_len => {
+                            return Poll::Ready(Ok(()));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                        Poll::Ready(Ok(())) => {
+                            if !this.encoder.finished() {
+                                let after = dst.filled().len();
+                                if after > before {
+                                    this.encoder.observe(&dst.filled()[before..after]);
+                                }
+                            }
+                            return Poll::Ready(Ok(()));
                         }
                     }
-                    return Poll::Ready(Ok(()));
                 }
             }
         }
@@ -1022,11 +1071,29 @@ impl<Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite for VisionCascadeStream<Io> 
         if this.direct_tx || (this.header.is_none() && this.encoder.finished()) {
             return Pin::new(&mut this.stream).poll_write_vectored(cx, bufs);
         }
-        let first = bufs
-            .iter()
-            .find(|b| !b.is_empty())
-            .map_or(&[][..], |b| &**b);
-        self.poll_write(cx, first)
+        let mut non_empty = bufs.iter().filter(|b| !b.is_empty());
+        let Some(first) = non_empty.next() else {
+            return Poll::Ready(Ok(0));
+        };
+        if non_empty.next().is_none() {
+            return self.poll_write(cx, first);
+        }
+        let mut staged = crate::half_close::take_scratch_buf();
+        let mut take = 0usize;
+        for slice in bufs {
+            if slice.is_empty() {
+                continue;
+            }
+            let n = slice.len().min((64 * 1024) - take);
+            if n == 0 {
+                break;
+            }
+            staged.extend_from_slice(&slice[..n]);
+            take += n;
+        }
+        let res = self.poll_write(cx, &staged);
+        crate::half_close::give_scratch_buf(staged);
+        res
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {

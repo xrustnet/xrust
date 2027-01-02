@@ -115,7 +115,7 @@ impl Encoder {
                 return self.finish_tls_padding_into(data, split, out);
             }
             if self.tls_record_remaining > 0 && self.tls_record_is_app_data {
-                out.reserve(estimate_padded_cap(data.len()));
+                reserve_padded(out, estimate_padded_cap(data.len()));
                 for_each_reshaped(data, |buffer, _| {
                     self.pad(out, buffer, CONTINUE, true);
                 });
@@ -125,7 +125,7 @@ impl Encoder {
                 };
             }
         }
-        out.reserve(estimate_padded_cap(data.len()));
+        reserve_padded(out, estimate_padded_cap(data.len()));
         let long = self.is_tls;
         let mut stopped = false;
         for_each_reshaped(data, |buffer, is_last| {
@@ -241,7 +241,7 @@ impl Encoder {
         } else {
             estimate_padded_cap(prefix_len) + (data.len() - prefix_len)
         };
-        out.reserve(reserve);
+        reserve_padded(out, reserve);
         let mut first = true;
         for_each_reshaped(&data[..prefix_len], |buffer, is_last| {
             let command = match (is_last, self.direct_allowed) {
@@ -316,7 +316,7 @@ impl Encoder {
         let pl = (padding as u16).to_be_bytes();
         let header = [command, cl[0], cl[1], pl[0], pl[1]];
         let user_len = if self.user.is_some() { 16 } else { 0 };
-        out.reserve(user_len + header.len() + content.len() + padding);
+        reserve_padded(out, user_len + header.len() + content.len() + padding);
         if let Some(user) = self.user.take() {
             out.extend_from_slice(user.as_bytes());
         }
@@ -371,11 +371,18 @@ fn complete_record_prefix(data: &[u8]) -> usize {
     pos
 }
 
+#[inline]
+fn reserve_padded(out: &mut Vec<u8>, additional: usize) {
+    if out.capacity() - out.len() < additional {
+        out.reserve_exact(additional);
+    }
+}
+
 fn estimate_padded_cap(data_len: usize) -> usize {
     if data_len < MAX_CONTENT {
         data_len + 21 + SEED[1] + SEED[2]
     } else {
-        data_len + 2 * BUFFER
+        data_len + data_len.div_ceil(BUFFER) * (2 * (5 + SEED[3])) + 21 + SEED[1] + SEED[2]
     }
 }
 

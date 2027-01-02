@@ -36,11 +36,15 @@ const MAX_READ_BACKLOG: usize = 256 * 1024;
 
 /// Socket reads start this small and grow while they keep filling it.
 const MIN_READ: usize = 4 * 1024;
-const MAX_READ: usize = 64 * 1024;
+/// Fits four full 16 KiB TLS 1.3 records (65,556 B) in one read and matches
+/// `MAX_WRITE`'s 80 KiB pool bucket.
+const MAX_READ: usize = 80 * 1024;
 
-const TLS_BUF_POOL_LIMIT: usize = 3;
+const TLS_BUF_POOL_LIMIT: usize = 8;
+const TLS_BUF_SMALL_MAX: usize = 32 * 1024;
 const TLS_BUF_MAX_CAP: usize = 96 * 1024;
 const TLS_BUF_BUCKET: usize = 16 * 1024;
+const TAIL_BUF_POOL_LIMIT: usize = 8;
 
 #[inline]
 fn align_tls_cap(min_cap: usize) -> usize {
@@ -90,20 +94,41 @@ fn ring_aead_is_faster() -> bool {
 }
 
 thread_local! {
-    static TLS_BUF_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled TLS buffers sized `16..=32 KiB` (handshake / small plaintext spill).
+    static TLS_SMALL_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled TLS buffers sized `> 32..=96 KiB` (bulk RX/TX records).
+    static TLS_LARGE_POOL: std::cell::RefCell<Vec<Vec<u8>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Pooled 1 KiB tail coalescing buffers so active streams avoid heap alloc/free
+    /// and stack zero-fill while idle streams hold 0 B.
+    static TAIL_BUF_POOL: std::cell::RefCell<Vec<Box<[u8; MIN_TAIL_RECORD]>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn pop_matching_buf(
+    pool: &'static std::thread::LocalKey<std::cell::RefCell<Vec<Vec<u8>>>>,
+    min_cap: usize,
+    allow_smaller: bool,
+) -> Option<Vec<u8>> {
+    pool.with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
+            Some(pool.swap_remove(idx))
+        } else if allow_smaller {
+            pool.pop()
+        } else {
+            None
+        }
+    })
 }
 
 fn take_tls_buf(min_cap: usize) -> Vec<u8> {
     let target = align_tls_cap(min_cap);
-    let reused = TLS_BUF_POOL.with(|pool| {
-        let mut pool = pool.borrow_mut();
-        if let Some(idx) = pool.iter().position(|b| b.capacity() >= min_cap) {
-            Some(pool.swap_remove(idx))
-        } else {
-            pool.pop()
-        }
-    });
-    if let Some(mut buf) = reused {
+    let pool = if target <= TLS_BUF_SMALL_MAX {
+        &TLS_SMALL_POOL
+    } else {
+        &TLS_LARGE_POOL
+    };
+    if let Some(mut buf) = pop_matching_buf(pool, min_cap, true) {
         buf.clear();
         if buf.capacity() < min_cap {
             buf.reserve_exact(target);
@@ -114,13 +139,16 @@ fn take_tls_buf(min_cap: usize) -> Vec<u8> {
 }
 
 /// Room for what is left of a record once the caller's buffer is full: a
-/// pooled buffer if one is free, else just enough. That rest waits for the
-/// caller's next read, which on a new flow comes only after its target has been
-/// dialled; a full-size buffer per flow then adds up across a burst of
-/// handshakes, and the heap keeps that peak.
+/// pooled small buffer if one is free, else just enough. Pulling from
+/// `TLS_SMALL_POOL` for `size <= 32 KiB` prevents plaintext spill from
+/// stealing 80 KiB bulk TX/RX buffers.
 fn take_plaintext_buf(size: usize) -> Vec<u8> {
-    TLS_BUF_POOL
-        .with(|pool| pool.borrow_mut().pop())
+    let pool = if size <= TLS_BUF_SMALL_MAX {
+        &TLS_SMALL_POOL
+    } else {
+        &TLS_LARGE_POOL
+    };
+    pop_matching_buf(pool, size, false)
         .map(|mut buf| {
             buf.clear();
             buf
@@ -130,14 +158,128 @@ fn take_plaintext_buf(size: usize) -> Vec<u8> {
 
 fn release_tls_buf(buf: &mut Vec<u8>) {
     let mut old = std::mem::take(buf);
-    if old.capacity() >= 16 * 1024 && old.capacity() <= TLS_BUF_MAX_CAP {
-        old.clear();
-        let _ = TLS_BUF_POOL.try_with(|pool| {
-            let mut pool = pool.borrow_mut();
-            if pool.len() < TLS_BUF_POOL_LIMIT {
-                pool.push(old);
+    let cap = old.capacity();
+    if !(16 * 1024..=TLS_BUF_MAX_CAP).contains(&cap) {
+        return;
+    }
+    old.clear();
+    let pool = if cap <= TLS_BUF_SMALL_MAX {
+        &TLS_SMALL_POOL
+    } else {
+        &TLS_LARGE_POOL
+    };
+    let _ = pool.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < TLS_BUF_POOL_LIMIT {
+            pool.push(old);
+        }
+    });
+}
+
+fn take_tail_buf() -> Box<[u8; MIN_TAIL_RECORD]> {
+    TAIL_BUF_POOL
+        .with(|pool| pool.borrow_mut().pop())
+        .unwrap_or_else(|| Box::new([0u8; MIN_TAIL_RECORD]))
+}
+
+fn release_tail_buf(buf: Box<[u8; MIN_TAIL_RECORD]>) {
+    let _ = TAIL_BUF_POOL.try_with(|pool| {
+        let mut pool = pool.borrow_mut();
+        if pool.len() < TAIL_BUF_POOL_LIMIT {
+            pool.push(buf);
+        }
+    });
+}
+
+/// Guard holding a pooled `MIN_TAIL_RECORD` buffer during `seal_chunks`,
+/// automatically returning it to `TAIL_BUF_POOL` on drop unless reused.
+struct TailBufGuard(Option<Box<[u8; MIN_TAIL_RECORD]>>);
+
+impl Drop for TailBufGuard {
+    fn drop(&mut self) {
+        if let Some(buf) = self.0.take() {
+            release_tail_buf(buf);
+        }
+    }
+}
+
+/// Pooled tail coalescing buffer holding `< MIN_TAIL_RECORD` bytes of plaintext
+/// between consecutive bulk writes (0 B when idle, zero stack zeroing).
+#[derive(Default)]
+struct TailPlain {
+    buf: Option<Box<[u8; MIN_TAIL_RECORD]>>,
+    len: usize,
+}
+
+impl TailPlain {
+    const fn new() -> Self {
+        Self { buf: None, len: 0 }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn take_buf(&mut self) -> Option<(TailBufGuard, usize)> {
+        let len = self.len;
+        self.len = 0;
+        let buf = self.buf.take()?;
+        if len == 0 {
+            release_tail_buf(buf);
+            return None;
+        }
+        Some((TailBufGuard(Some(buf)), len))
+    }
+
+    fn store_from_chunks(
+        &mut self,
+        reusable: Option<Box<[u8; MIN_TAIL_RECORD]>>,
+        chunks: &[&[u8]],
+        mut start: usize,
+        len: usize,
+    ) {
+        debug_assert!(len <= MIN_TAIL_RECORD);
+        let mut buf = reusable
+            .or_else(|| self.buf.take())
+            .unwrap_or_else(take_tail_buf);
+        let mut dst_pos = 0;
+        let mut remaining = len;
+        for &chunk in chunks {
+            if remaining == 0 {
+                break;
             }
-        });
+            if start >= chunk.len() {
+                start -= chunk.len();
+                continue;
+            }
+            let take = (chunk.len() - start).min(remaining);
+            buf[dst_pos..dst_pos + take].copy_from_slice(&chunk[start..start + take]);
+            dst_pos += take;
+            start = 0;
+            remaining -= take;
+        }
+        debug_assert_eq!(remaining, 0);
+        self.buf = Some(buf);
+        self.len = len;
+    }
+
+    fn release(&mut self) {
+        self.len = 0;
+        if let Some(buf) = self.buf.take() {
+            release_tail_buf(buf);
+        }
+    }
+}
+
+impl Drop for TailPlain {
+    fn drop(&mut self) {
+        self.release();
     }
 }
 
@@ -245,10 +387,18 @@ impl Input {
         needed: usize,
         max_read: Option<usize>,
     ) -> Poll<io::Result<usize>> {
+        if self.start == self.filled && self.start != 0 {
+            self.bytes.clear();
+            (self.start, self.record, self.end, self.filled) = (0, 0, 0, 0);
+        }
         let cap = self.bytes.capacity();
-        if self.record + needed.max(1) > cap || self.filled == cap {
+        if self.record + needed.max(1) > cap
+            || self.filled == cap
+            || (self.filled == 0 && max_read.is_none() && cap < self.target)
+        {
             let size = (self.record - self.start + needed).max(self.target);
             if self.start == self.filled && self.bytes.is_empty() {
+                release_tls_buf(&mut self.bytes);
                 self.bytes = take_tls_buf(size);
                 self.record = 0;
                 self.filled = 0;
@@ -369,7 +519,7 @@ pub struct TlsStream<Side: SideData = ServerSide, Io = TcpStream> {
     plaintext_offset: usize,
     outgoing: PooledBuf,
     write_offset: usize,
-    tail_plain: Vec<u8>,
+    tail_plain: TailPlain,
     direct_read: Arc<AtomicBool>,
     direct_write: Arc<AtomicBool>,
     splice_boundary: Option<Arc<AtomicBool>>,
@@ -848,9 +998,7 @@ impl<Side: KtlsSide> TlsStream<Side, TcpStream> {
                 }
                 self.outgoing.release();
                 self.write_offset = 0;
-                if self.tail_plain.capacity() > 0 {
-                    self.tail_plain = Vec::new();
-                }
+                self.tail_plain.release();
                 self.conn = TlsState::Ktls(Box::new(meta));
                 if let Some(at_boundary) = &self.splice_boundary {
                     at_boundary.store(self.read_boundary(), Ordering::Relaxed);
@@ -897,7 +1045,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             plaintext_offset: 0,
             outgoing: PooledBuf(outgoing),
             write_offset: 0,
-            tail_plain: Vec::new(),
+            tail_plain: TailPlain::new(),
             direct_read: Arc::new(AtomicBool::new(false)),
             direct_write: Arc::new(AtomicBool::new(false)),
             splice_boundary: None,
@@ -1118,24 +1266,15 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
             }
         }
 
-        let mut tail_stack = [0u8; MIN_TAIL_RECORD];
-        let tail_overflow: Vec<u8>;
-        let tail_slice: &[u8] = if self.tail_plain.is_empty() {
-            &[]
-        } else if self.tail_plain.len() <= MIN_TAIL_RECORD {
-            let n = self.tail_plain.len();
-            tail_stack[..n].copy_from_slice(&self.tail_plain);
-            self.tail_plain.clear();
-            &tail_stack[..n]
-        } else {
-            tail_overflow = std::mem::take(&mut self.tail_plain);
-            &tail_overflow[..]
-        };
+        let mut held = self.tail_plain.take_buf();
+        let tail_len = held.as_ref().map_or(0, |(_, n)| *n);
 
         let mut all_chunks: [&[u8]; MAX_WRITE_SLICES + 1] = [&[]; MAX_WRITE_SLICES + 1];
         let mut count = 0;
-        if !tail_slice.is_empty() {
-            all_chunks[count] = tail_slice;
+        if let Some((ref guard, n)) = held
+            && let Some(ref buf) = guard.0
+        {
+            all_chunks[count] = &buf[..n];
             count += 1;
         }
         for &chunk in chunks {
@@ -1171,7 +1310,12 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         let rem = total - start;
         if rem > 0 {
             if allow_tail_hold && start > 0 && rem < MIN_TAIL_RECORD {
-                copy_chunk_range(active_chunks, start, rem, &mut self.tail_plain);
+                // `start >= WRITE_RECORD > MIN_TAIL_RECORD >= tail_len`, so the
+                // new tail lies strictly inside `chunks` and we can reuse `held`.
+                let chunks_start = start - tail_len;
+                let reusable = held.take().and_then(|(mut guard, _)| guard.0.take());
+                self.tail_plain
+                    .store_from_chunks(reusable, chunks, chunks_start, rem);
             } else {
                 let end = total;
                 let plaintext = match active_chunks {
@@ -1193,9 +1337,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if !self.tail_plain.is_empty() {
             self.seal_chunks(&[], 0, false)?;
         }
-        if self.tail_plain.capacity() > 0 {
-            self.tail_plain = Vec::new();
-        }
+        self.tail_plain.release();
         Ok(())
     }
 
@@ -1203,9 +1345,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         if self.direct_write.load(Ordering::Relaxed) {
             // The wire now carries the inner stream; an outer record would corrupt it.
             // Release now-dead TLS write buffers back to the pool so Vision direct connections stay slim.
-            if self.tail_plain.capacity() > 0 {
-                self.tail_plain = Vec::new();
-            }
+            self.tail_plain.release();
             if self.outgoing.capacity() > 0 {
                 self.outgoing.release();
             }
@@ -1228,24 +1368,6 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> TlsStream<Side,
         self.write_offset = 0;
         Poll::Ready(Ok(()))
     }
-}
-
-fn copy_chunk_range(chunks: &[&[u8]], mut start: usize, mut remaining: usize, dst: &mut Vec<u8>) {
-    dst.reserve(remaining);
-    for &chunk in chunks {
-        if remaining == 0 {
-            break;
-        }
-        if start >= chunk.len() {
-            start -= chunk.len();
-            continue;
-        }
-        let take = (chunk.len() - start).min(remaining);
-        dst.extend_from_slice(&chunk[start..start + take]);
-        start = 0;
-        remaining -= take;
-    }
-    debug_assert_eq!(remaining, 0);
 }
 
 impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncRead for TlsStream<Side, Io> {
@@ -1432,9 +1554,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             ))),
             TlsState::Userspace(_) => {
                 if stream.direct_write.load(Ordering::Relaxed) {
-                    if stream.tail_plain.capacity() > 0 {
-                        stream.tail_plain = Vec::new();
-                    }
+                    stream.tail_plain.release();
                 } else {
                     stream.flush_tail_plain()?;
                 }
@@ -1462,9 +1582,7 @@ impl<Side: SideData + Unpin, Io: AsyncRead + AsyncWrite + Unpin> AsyncWrite
             TlsState::Userspace(_) => {}
         }
         if stream.direct_write.load(Ordering::Relaxed) {
-            if stream.tail_plain.capacity() > 0 {
-                stream.tail_plain = Vec::new();
-            }
+            stream.tail_plain.release();
         } else if !stream.closing {
             stream.flush_tail_plain()?;
             if let TlsState::Userspace(conn) = &mut stream.conn {
@@ -2104,12 +2222,14 @@ mod receive_tests {
         );
         server.plaintext.clear();
 
-        server.tail_plain = vec![4, 5, 6];
+        server
+            .tail_plain
+            .store_from_chunks(None, &[&[4, 5, 6]], 0, 3);
         assert!(
             !server.can_extract_ktls_preconditions(),
             "unsealed tail_plain MUST block kTLS activation"
         );
-        server.tail_plain.clear();
+        server.tail_plain.release();
 
         // 3. Attempting activation on non-Linux falls back cleanly to userspace TLS;
         //    on Linux with kernel kTLS support, activates bidirectionally and transfers data.
