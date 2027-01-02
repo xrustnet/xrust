@@ -29,8 +29,8 @@ pub const MAX_BUF_SIZE: usize = 1024 * 1024;
 pub const DEFAULT_BUF_SIZE: usize = 64 * 1024;
 /// Maximum number of fixed registered buffers per ring.
 pub const MAX_REGISTERED_BUFFERS: usize = 64;
-/// Default number of fixed registered buffers per ring.
-pub const DEFAULT_REGISTERED_BUFFERS: usize = 1;
+/// Default number of fixed registered buffers per ring (2 enables double-buffered `SEND_ZC`).
+pub const DEFAULT_REGISTERED_BUFFERS: usize = 2;
 
 fn default_true() -> bool {
     true
@@ -425,6 +425,8 @@ mod imp {
     /// Minimum write size (bytes) before using `IORING_OP_SEND_ZC`; smaller
     /// writes use `WRITE_FIXED`/`WRITE` to avoid extra notification CQE overhead.
     const SEND_ZC_MIN_BYTES: usize = 4096;
+    /// Flush accumulated `written(burst)` notifications every 1 MiB (matching `splice.rs`).
+    const BURST_FLUSH_THRESHOLD: usize = 1 << 20;
 
     /// Process-wide sticky disable if the running kernel rejects `IORING_OP_SEND_ZC`.
     static SEND_ZC_UNSUPPORTED: std::sync::atomic::AtomicBool =
@@ -650,12 +652,14 @@ mod imp {
         req_sqpoll: bool,
         req_buf_size: usize,
         req_registered: bool,
+        req_buf_count: usize,
         req_send_zc: bool,
         buffers: Vec<Box<[u8]>>,
         registered: bool,
         send_zc: bool,
         tainted: bool,
         in_flight: Option<u64>,
+        pending_notif: [Option<u64>; 2],
         next_user_data: u64,
     }
 
@@ -666,12 +670,18 @@ mod imp {
         static RING_POOL: RefCell<Vec<Ring>> = const { RefCell::new(Vec::new()) };
     }
 
+    fn desired_send_zc(cfg: &IoUringConfig) -> bool {
+        cfg.send_zc && cfg.registered_buffers >= 2 && !SEND_ZC_UNSUPPORTED.load(Ordering::Relaxed)
+    }
+
     struct RingLease(Option<Ring>);
 
     impl RingLease {
         fn acquire(config: &IoUringConfig) -> io::Result<Self> {
             let cfg = config.sanitized();
             let req_registered = cfg.registered_buffers > 0;
+            let req_send_zc = desired_send_zc(&cfg);
+            let req_buf_count = if req_send_zc { 2 } else { 1 };
             let reused = RING_POOL.with(|pool| {
                 let mut pool = pool.borrow_mut();
                 pool.iter()
@@ -680,7 +690,8 @@ mod imp {
                             && r.req_sqpoll == cfg.sqpoll
                             && r.req_buf_size == cfg.buf_size
                             && r.req_registered == req_registered
-                            && r.req_send_zc == cfg.send_zc
+                            && r.req_buf_count == req_buf_count
+                            && r.req_send_zc == req_send_zc
                     })
                     .map(|idx| pool.swap_remove(idx))
             });
@@ -699,7 +710,7 @@ mod imp {
     impl Drop for RingLease {
         fn drop(&mut self) {
             if let Some(mut ring) = self.0.take() {
-                if ring.in_flight.is_some() {
+                if ring.has_pending() {
                     ring.cancel_in_flight();
                 }
                 if !ring.tainted {
@@ -758,8 +769,11 @@ mod imp {
             let sqes_len = (params.sq_entries as usize) * size_of::<IoUringSqe>();
             let sqes = MmapRegion::map(fd.as_raw_fd(), sqes_len, IORING_OFF_SQES)?;
 
-            // Each ring only uses buffer index 0 in copy_shaped; avoid pinning unused fixed buffers.
-            let buf_count = 1usize;
+            // Double-buffer when `SEND_ZC` is enabled with >=2 registered buffers so reads
+            // on slot `1-i` overlap with DMA/ACK `NOTIF` on slot `i`. When `<2` registered
+            // buffers are configured, disable `send_zc` and use `IORING_OP_WRITE_FIXED`/`WRITE`.
+            let use_send_zc = desired_send_zc(&cfg);
+            let buf_count = if use_send_zc { 2usize } else { 1usize };
             let mut buffers: Vec<Box<[u8]>> = (0..buf_count)
                 .map(|_| vec![0u8; cfg.buf_size].into_boxed_slice())
                 .collect();
@@ -797,12 +811,14 @@ mod imp {
                 req_sqpoll: cfg.sqpoll,
                 req_buf_size: cfg.buf_size,
                 req_registered: cfg.registered_buffers > 0,
-                req_send_zc: cfg.send_zc,
+                req_buf_count: buf_count,
+                req_send_zc: use_send_zc,
                 buffers,
                 registered,
-                send_zc: cfg.send_zc && !SEND_ZC_UNSUPPORTED.load(Ordering::Relaxed),
+                send_zc: use_send_zc,
                 tainted: false,
                 in_flight: None,
+                pending_notif: [None; 2],
                 next_user_data: 1,
             })
         }
@@ -868,6 +884,10 @@ mod imp {
             Ok(())
         }
 
+        fn has_pending(&self) -> bool {
+            self.in_flight.is_some() || self.pending_notif.iter().any(Option::is_some)
+        }
+
         fn try_reap(&mut self, expected_user_data: u64) -> io::Result<Option<(i32, u32)>> {
             unsafe {
                 let cq_base = self.cq_base();
@@ -876,31 +896,52 @@ mod imp {
                 let cq_mask = *(cq_base.add(self.cq_off.ring_mask as usize) as *const u32);
                 let cqes = cq_base.add(self.cq_off.cqes as usize) as *const IoUringCqe;
 
-                let c_head = cq_head.load(Ordering::Relaxed);
-                if c_head == cq_tail.load(Ordering::Acquire) {
-                    return Ok(None);
-                }
-                let cqe = ptr::read(cqes.add((c_head & cq_mask) as usize));
-                cq_head.store(c_head.wrapping_add(1), Ordering::Release);
-                if cqe.user_data != expected_user_data {
+                loop {
+                    let c_head = cq_head.load(Ordering::Relaxed);
+                    if c_head == cq_tail.load(Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    let cqe = ptr::read(cqes.add((c_head & cq_mask) as usize));
+                    cq_head.store(c_head.wrapping_add(1), Ordering::Release);
+
+                    if cqe.user_data == expected_user_data {
+                        if self.in_flight == Some(expected_user_data) {
+                            self.in_flight = None;
+                        }
+                        if (cqe.flags & IORING_CQE_F_NOTIF) != 0
+                            || (cqe.flags & IORING_CQE_F_MORE) == 0
+                        {
+                            for slot in &mut self.pending_notif {
+                                if *slot == Some(expected_user_data) {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                        return Ok(Some((cqe.res, cqe.flags)));
+                    }
+
+                    // Out-of-order `IORING_CQE_F_NOTIF` CQE for a previously completed
+                    // double-buffered `IORING_OP_SEND_ZC` slot: reap it cleanly and keep going.
+                    if let Some(slot) = self
+                        .pending_notif
+                        .iter_mut()
+                        .find(|s| **s == Some(cqe.user_data))
+                    {
+                        if (cqe.flags & IORING_CQE_F_NOTIF) != 0
+                            || (cqe.flags & IORING_CQE_F_MORE) == 0
+                        {
+                            *slot = None;
+                        }
+                        continue;
+                    }
+
                     self.tainted = true;
                     return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
                 }
-                // If `IORING_CQE_F_MORE` is set (e.g. `IORING_OP_SEND_ZC` awaiting
-                // its `IORING_CQE_F_NOTIF` buffer-release CQE), keep `in_flight`
-                // armed until the final notification CQE is reaped.
-                if (cqe.flags & IORING_CQE_F_MORE) == 0 {
-                    self.in_flight = None;
-                }
-                Ok(Some((cqe.res, cqe.flags)))
             }
         }
 
-        fn cancel_in_flight(&mut self) {
-            let Some(target) = self.in_flight.take() else {
-                return;
-            };
-            self.tainted = true;
+        fn submit_cancel_target(&mut self, target: u64) {
             let cancel_ud = self.next_user_data;
             self.next_user_data = self.next_user_data.wrapping_add(1);
             let sqe = IoUringSqe {
@@ -927,6 +968,41 @@ mod imp {
                     let _ = sys_io_uring_enter(self.fd.as_raw_fd(), 1, 0, 0);
                 }
             }
+        }
+
+        fn cancel_in_flight(&mut self) {
+            let mut targets = [None; 3];
+            targets[0] = self.in_flight.take();
+            targets[1] = self.pending_notif[0].take();
+            targets[2] = self.pending_notif[1].take();
+            if targets.iter().all(Option::is_none) {
+                return;
+            }
+            self.tainted = true;
+            for target in targets.into_iter().flatten() {
+                self.submit_cancel_target(target);
+            }
+        }
+
+        async fn wait_slot_notif(
+            &mut self,
+            async_fd: &AsyncFd<RawFd>,
+            slot: usize,
+        ) -> io::Result<()> {
+            while let Some(ud) = self.pending_notif[slot] {
+                let (_res, flags) = self.await_cqe(async_fd, ud).await?;
+                if (flags & IORING_CQE_F_NOTIF) != 0 || (flags & IORING_CQE_F_MORE) == 0 {
+                    self.pending_notif[slot] = None;
+                }
+            }
+            Ok(())
+        }
+
+        async fn drain_all_notifs(&mut self, async_fd: &AsyncFd<RawFd>) -> io::Result<()> {
+            for slot in 0..self.pending_notif.len() {
+                self.wait_slot_notif(async_fd, slot).await?;
+            }
+            Ok(())
         }
 
         async fn await_cqe(
@@ -964,6 +1040,9 @@ mod imp {
             buf_idx: usize,
             max_len: usize,
         ) -> io::Result<usize> {
+            // Wait for any in-flight `SEND_ZC` DMA/ACK notification on `buf_idx`
+            // before overwriting that buffer slot.
+            self.wait_slot_notif(async_fd, buf_idx).await?;
             let len = max_len.min(self.buffers[buf_idx].len());
             if len == 0 {
                 return Ok(0);
@@ -1015,8 +1094,14 @@ mod imp {
             let registered = self.registered;
             loop {
                 let use_zc = self.send_zc
+                    && self.buffers.len() >= 2
                     && clamped >= SEND_ZC_MIN_BYTES
                     && !SEND_ZC_UNSUPPORTED.load(Ordering::Relaxed);
+                if use_zc {
+                    // Ensure at most one outstanding `NOTIF` per buffer slot (only relevant
+                    // if a previous partial `SEND_ZC` from the same slot is still in DMA).
+                    self.wait_slot_notif(async_fd, buf_idx).await?;
+                }
                 let user_data = self.next_user_data;
                 self.next_user_data = self.next_user_data.wrapping_add(1);
                 if use_zc {
@@ -1037,18 +1122,10 @@ mod imp {
                     };
                     self.submit_sqe(sqe)?;
                     let (res, flags) = self.await_cqe(async_fd, user_data).await?;
-                    // Wait for the kernel buffer-release notification CQE before
-                    // returning so the caller never mutates a buffer still in DMA.
+                    // Record pending `NOTIF` so the caller can immediately switch to the
+                    // other buffer slot and overlap the next read+send with DMA/ACK.
                     if (flags & IORING_CQE_F_MORE) != 0 {
-                        loop {
-                            let (_notif_res, notif_flags) =
-                                self.await_cqe(async_fd, user_data).await?;
-                            if (notif_flags & IORING_CQE_F_NOTIF) != 0
-                                || (notif_flags & IORING_CQE_F_MORE) == 0
-                            {
-                                break;
-                            }
-                        }
+                        self.pending_notif[buf_idx] = Some(user_data);
                     }
                     if res < 0 {
                         let err = io::Error::from_raw_os_error(-res);
@@ -1108,65 +1185,67 @@ mod imp {
         }
     }
 
-    async fn copy_shaped_with_ring(
+    pub async fn copy_shaped(
         input: &TcpStream,
         output: &TcpStream,
-        mut ring_lease: RingLease,
+        config: &IoUringConfig,
         shaper: Option<(&crate::state::Meter, bool)>,
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
-        let ring = ring_lease.as_mut();
-        // Register the ring fd with the current Tokio reactor only for the lifetime
-        // of this copy call; `async_fd` drops (deregistering from epoll) before
-        // `ring_lease` drops, keeping pooled rings runtime-agnostic.
-        let async_fd = AsyncFd::with_interest(ring.fd.as_raw_fd(), Interest::READABLE)?;
-        let buf_cap = ring.buffers[0].len();
+        let input_fd = input.as_raw_fd();
+        let output_fd = output.as_raw_fd();
         loop {
-            let chunk = shaper
-                .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
-                .map_or(buf_cap, |limit| limit.min(buf_cap).max(1));
-
-            let read_n = loop {
-                match ring
-                    .read_once_async(&async_fd, input.as_raw_fd(), 0, chunk)
-                    .await
-                {
-                    Ok(0) => return Ok(Transfer::Complete),
-                    Ok(n) => break n,
-                    Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        input.readable().await?;
-                    }
-                    Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
-                    Err(err) => return Err(err),
-                }
+            // Wait for input readability before acquiring a pooled ring so idle flows
+            // hold 0 rings, 0 FDs, and 0 pinned RLIMIT_MEMLOCK pages (mirroring `splice.rs`).
+            input.readable().await?;
+            let mut ring_lease = match RingLease::acquire(config) {
+                Ok(ring) => ring,
+                Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
+                Err(err) => return Err(err),
             };
-
-            let mut offset = 0usize;
+            let ring = ring_lease.as_mut();
+            // Register the ring fd with the current Tokio reactor only for this active burst;
+            // `async_fd` drops before `ring_lease` drops, keeping pooled rings runtime-agnostic.
+            let async_fd = AsyncFd::with_interest(ring.fd.as_raw_fd(), Interest::READABLE)?;
+            let buf_cap = ring.buffers[0].len();
+            let double_buf = ring.buffers.len() >= 2;
+            let mut active_buf = 0usize;
             let mut burst = 0usize;
-            while offset < read_n {
-                let remaining = read_n - offset;
-                let n = match ring
-                    .write_once_async(&async_fd, output.as_raw_fd(), 0, offset, remaining)
+            loop {
+                let chunk = shaper
+                    .and_then(|(meter, uplink)| meter.shape_chunk_limit(uplink))
+                    .map_or(buf_cap, |limit| limit.min(buf_cap).max(1));
+
+                let read_n = match ring
+                    .read_once_async(&async_fd, input_fd, active_buf, chunk)
                     .await
                 {
                     Ok(0) => {
                         if burst != 0 {
                             written(burst);
                         }
-                        return Err(ErrorKind::WriteZero.into());
+                        let _ = ring.drain_all_notifs(&async_fd).await;
+                        return Ok(Transfer::Complete);
                     }
                     Ok(n) => n,
                     Err(err) if err.kind() == ErrorKind::WouldBlock => {
-                        output.writable().await?;
-                        continue;
+                        let _ = input.try_io(Interest::READABLE, || {
+                            Err::<(), io::Error>(ErrorKind::WouldBlock.into())
+                        });
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        let _ = ring.drain_all_notifs(&async_fd).await;
+                        drop(async_fd);
+                        drop(ring_lease);
+                        break;
                     }
                     Err(err) if unsupported(&err) => {
                         if burst != 0 {
                             written(burst);
                         }
-                        return Ok(Transfer::Buffered(
-                            ring.buffer_slice(0, read_n)[offset..].to_vec(),
-                        ));
+                        let _ = ring.drain_all_notifs(&async_fd).await;
+                        return Ok(Transfer::Fallback);
                     }
                     Err(err) => {
                         if burst != 0 {
@@ -1175,35 +1254,74 @@ mod imp {
                         return Err(err);
                     }
                 };
-                offset += n;
-                burst += n;
-            }
-            if burst != 0 {
-                written(burst);
-            }
 
-            if let Some((meter, uplink)) = shaper {
-                let wait = meter.reserve_shape(read_n, uplink);
-                if !wait.is_zero() {
-                    tokio::time::sleep(wait).await;
+                let mut offset = 0usize;
+                while offset < read_n {
+                    let remaining = read_n - offset;
+                    let n = match ring
+                        .write_once_async(&async_fd, output_fd, active_buf, offset, remaining)
+                        .await
+                    {
+                        Ok(0) => {
+                            if burst != 0 {
+                                written(burst);
+                            }
+                            return Err(ErrorKind::WriteZero.into());
+                        }
+                        Ok(n) => n,
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            let _ = output.try_io(Interest::WRITABLE, || {
+                                Err::<(), io::Error>(ErrorKind::WouldBlock.into())
+                            });
+                            if burst != 0 {
+                                written(burst);
+                                burst = 0;
+                            }
+                            output.writable().await?;
+                            continue;
+                        }
+                        Err(err) if unsupported(&err) => {
+                            if burst != 0 {
+                                written(burst);
+                            }
+                            let tail = ring.buffer_slice(active_buf, read_n)[offset..].to_vec();
+                            let _ = ring.drain_all_notifs(&async_fd).await;
+                            return Ok(Transfer::Buffered(tail));
+                        }
+                        Err(err) => {
+                            if burst != 0 {
+                                written(burst);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    offset += n;
+                    burst += n;
+                }
+
+                if double_buf {
+                    active_buf ^= 1;
+                }
+                if burst >= BURST_FLUSH_THRESHOLD {
+                    written(burst);
+                    burst = 0;
+                }
+
+                if let Some((meter, uplink)) = shaper {
+                    let wait = meter.reserve_shape(read_n, uplink);
+                    if !wait.is_zero() {
+                        if burst != 0 {
+                            written(burst);
+                        }
+                        let _ = ring.drain_all_notifs(&async_fd).await;
+                        drop(async_fd);
+                        drop(ring_lease);
+                        tokio::time::sleep(wait).await;
+                        break;
+                    }
                 }
             }
         }
-    }
-
-    pub async fn copy_shaped(
-        input: &TcpStream,
-        output: &TcpStream,
-        config: &IoUringConfig,
-        shaper: Option<(&crate::state::Meter, bool)>,
-        written: impl FnMut(usize),
-    ) -> io::Result<Transfer> {
-        let ring = match RingLease::acquire(config) {
-            Ok(ring) => ring,
-            Err(err) if unsupported(&err) => return Ok(Transfer::Fallback),
-            Err(err) => return Err(err),
-        };
-        copy_shaped_with_ring(input, output, ring, shaper, written).await
     }
 
     pub async fn try_copy_tcp(
@@ -1215,26 +1333,22 @@ mod imp {
     ) -> io::Result<bool> {
         use tokio::net::tcp::{ReadHalf, WriteHalf};
 
-        // Acquire the two pooled rings directly without an extra probe Ring::new.
-        let up_ring = match RingLease::acquire(config) {
-            Ok(ring) => ring,
+        // Verify a ring can be acquired (reusing a pooled ring or caching a new one)
+        // and immediately release it so idle connections pin zero rings/FDs.
+        match RingLease::acquire(config) {
+            Ok(ring) => drop(ring),
             Err(err) if unsupported(&err) => return Ok(false),
             Err(err) => return Err(err),
-        };
-        let down_ring = match RingLease::acquire(config) {
-            Ok(ring) => ring,
-            Err(err) if unsupported(&err) => return Ok(false),
-            Err(err) => return Err(err),
-        };
+        }
 
         let progress = crate::half_close::Progress::default();
         async fn relay(
             mut read: ReadHalf<'_>,
             mut write: WriteHalf<'_>,
-            ring: RingLease,
+            config: &IoUringConfig,
             progress: crate::half_close::Progress,
         ) -> io::Result<()> {
-            match copy_shaped_with_ring(read.as_ref(), write.as_ref(), ring, None, |n| {
+            match copy_shaped(read.as_ref(), write.as_ref(), config, None, |n| {
                 progress.add(n)
             })
             .await?
@@ -1253,8 +1367,8 @@ mod imp {
 
         let (a_read, a_write) = a.split();
         let (b_read, b_write) = b.split();
-        let up = relay(a_read, b_write, up_ring, progress.clone());
-        let down = relay(b_read, a_write, down_ring, progress.clone());
+        let up = relay(a_read, b_write, config, progress.clone());
+        let down = relay(b_read, a_write, config, progress.clone());
         crate::half_close::until_idle(
             crate::half_close::join_with_timeouts(
                 up,

@@ -10,7 +10,7 @@ mod imp {
     use tokio::net::TcpStream;
 
     const LOCAL_PIPE_LIMIT: usize = 4;
-    const LOCAL_BIG_PIPE_LIMIT: usize = 2;
+    const LOCAL_BIG_PIPE_LIMIT: usize = 4;
     const POOL_SHARDS: usize = 8;
     const GLOBAL_PIPE_CAP: usize = 512;
     /// Go's maxSpliceSize: the most one splice asks for, and the capacity of a busy pipe.
@@ -21,24 +21,42 @@ mod imp {
     const GROW_AFTER: usize = 4 << 20;
     /// Large pipes at once: half of the default quota of an unprivileged user.
     const BIG_PIPES: usize = 32;
-    static BIG: AtomicUsize = AtomicUsize::new(0);
-    static SHARD_POOLS: [Mutex<Vec<Pipe>>; POOL_SHARDS] = [
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
+    const SHARD_BIG_PIPE_LIMIT: usize = BIG_PIPES / POOL_SHARDS;
+
+    #[repr(align(128))]
+    struct PaddedPipeShard(Mutex<Vec<Pipe>>);
+
+    #[repr(align(128))]
+    struct PaddedAtomic(AtomicUsize);
+
+    static BIG: PaddedAtomic = PaddedAtomic(AtomicUsize::new(0));
+    static SHARD_POOLS: [PaddedPipeShard; POOL_SHARDS] = [
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
     ];
-    static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
-    static OPEN: AtomicUsize = AtomicUsize::new(0);
+    static SHARD_BIG_POOLS: [PaddedPipeShard; POOL_SHARDS] = [
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+        PaddedPipeShard(Mutex::new(Vec::new())),
+    ];
+    static NEXT_THREAD_SHARD: PaddedAtomic = PaddedAtomic(AtomicUsize::new(0));
+    static OPEN: PaddedAtomic = PaddedAtomic(AtomicUsize::new(0));
 
     thread_local! {
         static LOCAL_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
         static LOCAL_BIG_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
-        static THREAD_SHARD: usize = NEXT_THREAD_SHARD.fetch_add(1, Relaxed) & (POOL_SHARDS - 1);
+        static THREAD_SHARD: usize = NEXT_THREAD_SHARD.0.fetch_add(1, Relaxed) & (POOL_SHARDS - 1);
     }
 
     fn default_pipe_is_small() -> bool {
@@ -127,7 +145,7 @@ mod imp {
 
         fn grow(&mut self) {
             if self.big.is_none()
-                && let Ok(slot) = PipeSlot::acquire(&BIG, BIG_PIPES)
+                && let Ok(slot) = PipeSlot::acquire(&BIG.0, BIG_PIPES)
                 && self.resize(CHUNK)
             {
                 self.big = Some(slot);
@@ -150,29 +168,28 @@ mod imp {
 
     impl Lease {
         fn acquire(prefer_big: bool) -> io::Result<Self> {
-            let local_big = if prefer_big {
+            let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+            let big = if prefer_big {
                 LOCAL_BIG_PIPES
                     .try_with(|pool| pool.borrow_mut().pop())
                     .ok()
                     .flatten()
+                    .or_else(|| SHARD_BIG_POOLS[shard].0.lock().unwrap().pop())
             } else {
                 None
             };
-            let reused = local_big
+            let reused = big
                 .or_else(|| {
                     LOCAL_PIPES
                         .try_with(|pool| pool.borrow_mut().pop())
                         .ok()
                         .flatten()
                 })
-                .or_else(|| {
-                    let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                    SHARD_POOLS[shard].lock().unwrap().pop()
-                });
+                .or_else(|| SHARD_POOLS[shard].0.lock().unwrap().pop());
             let mut pipe = match reused {
                 Some(pipe) => pipe,
                 None => {
-                    let slot = PipeSlot::acquire(&OPEN, max_open_pipes())?;
+                    let slot = PipeSlot::acquire(&OPEN.0, max_open_pipes())?;
                     let mut fds = [0; 2];
                     // pipe2 initializes two owned descriptors on success.
                     if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) }
@@ -248,7 +265,10 @@ mod imp {
             let Some(mut pipe) = self.pipe.take() else {
                 return;
             };
-            if pipe.big.is_some() && BIG.load(Relaxed) < BIG_PIPES {
+            // A pipe with `pipe.big.is_some()` already holds a valid `PipeSlot` within
+            // `BIG_PIPES`, so parking it in `LOCAL_BIG_PIPES` or `SHARD_BIG_POOLS`
+            // cannot exceed the global big-pipe quota.
+            if pipe.big.is_some() {
                 let returned = LOCAL_BIG_PIPES.try_with(|pool| {
                     let mut pool = pool.borrow_mut();
                     if pool.len() < LOCAL_BIG_PIPE_LIMIT {
@@ -260,7 +280,16 @@ mod imp {
                 });
                 match returned {
                     Ok(None) => return,
-                    Ok(Some(p)) => pipe = p,
+                    Ok(Some(p)) => {
+                        let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+                        let mut pool = SHARD_BIG_POOLS[shard].0.lock().unwrap();
+                        if pool.len() < SHARD_BIG_PIPE_LIMIT {
+                            pool.push(p);
+                            return;
+                        }
+                        drop(pool);
+                        pipe = p;
+                    }
                     Err(_) => return,
                 }
             }
@@ -280,7 +309,7 @@ mod imp {
                 let cap = global_shard_limit();
                 if cap > 0 {
                     let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                    let mut pool = SHARD_POOLS[shard].lock().unwrap();
+                    let mut pool = SHARD_POOLS[shard].0.lock().unwrap();
                     if pool.len() < cap {
                         pool.push(pipe);
                     }
@@ -328,6 +357,86 @@ mod imp {
         Buffered(Vec<u8>),
     }
 
+    struct TcpCorkGuard {
+        fd: RawFd,
+        active: bool,
+    }
+
+    impl TcpCorkGuard {
+        fn set(fd: RawFd) -> Self {
+            let one: libc::c_int = 1;
+            let ok = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_CORK,
+                    (&raw const one).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+            };
+            Self { fd, active: ok }
+        }
+
+        fn uncork(&mut self) {
+            if self.active {
+                self.active = false;
+                let zero: libc::c_int = 0;
+                unsafe {
+                    libc::setsockopt(
+                        self.fd,
+                        libc::IPPROTO_TCP,
+                        libc::TCP_CORK,
+                        (&raw const zero).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    );
+                }
+            }
+        }
+    }
+
+    impl Drop for TcpCorkGuard {
+        fn drop(&mut self) {
+            self.uncork();
+        }
+    }
+
+    async fn write_prefix_all(output: &TcpStream, mut data: &[u8]) -> io::Result<()> {
+        let fd = output.as_raw_fd();
+        while !data.is_empty() {
+            let n = match output.try_io(Interest::WRITABLE, || {
+                retry(|| unsafe {
+                    libc::send(
+                        fd,
+                        data.as_ptr().cast(),
+                        data.len(),
+                        libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                    )
+                })
+            }) {
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                    output
+                        .async_io(Interest::WRITABLE, || {
+                            retry(|| unsafe {
+                                libc::send(
+                                    fd,
+                                    data.as_ptr().cast(),
+                                    data.len(),
+                                    libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT,
+                                )
+                            })
+                        })
+                        .await?
+                }
+                other => other?,
+            };
+            if n == 0 {
+                return Err(ErrorKind::WriteZero.into());
+            }
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
     pub async fn copy(
         input: &TcpStream,
         output: &TcpStream,
@@ -340,10 +449,28 @@ mod imp {
         input: &TcpStream,
         output: &TcpStream,
         shaper: Option<(&crate::state::Meter, bool)>,
+        written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        copy_shaped_with_prefix(input, output, &[], shaper, written).await
+    }
+
+    /// Like [`copy_shaped`], but prepends `prefix` (e.g. a 2-byte VLESS reply header)
+    /// to `output` right before the first spliced payload chunk under `TCP_CORK`,
+    /// coalescing the header and initial payload into one TCP segment / kTLS record
+    /// without stalling on speculative readiness or empty responses.
+    ///
+    /// Invariant: on `Ok(Transfer::Complete)` or `Ok(Transfer::Buffered(_))`, `prefix`
+    /// has already been written to `output` (and is not counted in `written`).
+    pub async fn copy_shaped_with_prefix(
+        input: &TcpStream,
+        output: &TcpStream,
+        prefix: &[u8],
+        shaper: Option<(&crate::state::Meter, bool)>,
         mut written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
         let mut carried = 0usize;
         let mut want_big = false;
+        let mut prefix_sent = prefix.is_empty();
         let input_fd = input.as_raw_fd();
         let output_fd = output.as_raw_fd();
         loop {
@@ -357,7 +484,12 @@ mod imp {
             }
             let mut lease = match Lease::acquire(want_big && initial_chunk > SMALL) {
                 Ok(lease) => lease,
-                Err(_) => return Ok(Transfer::Buffered(Vec::new())),
+                Err(_) => {
+                    if !prefix_sent {
+                        write_prefix_all(output, prefix).await?;
+                    }
+                    return Ok(Transfer::Buffered(Vec::new()));
+                }
             };
             let pipe_in = lease.pipe().write.as_raw_fd();
             let pipe_out = lease.pipe().read.as_raw_fd();
@@ -374,6 +506,9 @@ mod imp {
                 let n = input.try_io(Interest::READABLE, || move_bytes(input_fd, pipe_in, chunk));
                 lease.pending = match n {
                     Ok(0) => {
+                        if !prefix_sent {
+                            write_prefix_all(output, prefix).await?;
+                        }
                         if burst != 0 {
                             written(burst);
                         }
@@ -388,6 +523,9 @@ mod imp {
                         break;
                     }
                     Err(error) if unsupported(&error) => {
+                        if !prefix_sent {
+                            write_prefix_all(output, prefix).await?;
+                        }
                         if burst != 0 {
                             written(burst);
                         }
@@ -400,12 +538,23 @@ mod imp {
                         return Err(error);
                     }
                 };
+                let mut cork = if !prefix_sent {
+                    let guard = TcpCorkGuard::set(output_fd);
+                    write_prefix_all(output, prefix).await?;
+                    prefix_sent = true;
+                    Some(guard)
+                } else {
+                    None
+                };
                 let moved = lease.pending;
                 while lease.pending != 0 {
                     let n = match output.try_io(Interest::WRITABLE, || {
                         move_bytes(pipe_out, output_fd, lease.pending)
                     }) {
                         Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                            if let Some(guard) = cork.as_mut() {
+                                guard.uncork();
+                            }
                             if burst != 0 {
                                 written(burst);
                                 burst = 0;
@@ -418,6 +567,9 @@ mod imp {
                         }
                         other => other,
                     };
+                    if let Some(guard) = cork.as_mut() {
+                        guard.uncork();
+                    }
                     let size = match n {
                         Ok(0) => {
                             if burst != 0 {
@@ -466,6 +618,40 @@ mod imp {
                     }
                 }
             }
+        }
+    }
+
+    /// A single duplicated TCP descriptor lazily registered with the Tokio reactor
+    /// once and shared across both relay directions (uplink `READABLE` and downlink
+    /// `WRITABLE` use disjoint reactor readiness slots), avoiding a second `dup(2)`
+    /// and `epoll_ctl(ADD/DEL)` per spliced connection.
+    pub struct SharedTcp {
+        raw: Mutex<Option<std::net::TcpStream>>,
+        registered: OnceLock<TcpStream>,
+    }
+
+    impl SharedTcp {
+        pub fn new(socket: std::net::TcpStream) -> Arc<Self> {
+            Arc::new(Self {
+                raw: Mutex::new(Some(socket)),
+                registered: OnceLock::new(),
+            })
+        }
+
+        pub fn register(&self) -> io::Result<&TcpStream> {
+            if let Some(stream) = self.registered.get() {
+                return Ok(stream);
+            }
+            let mut guard = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(stream) = self.registered.get() {
+                return Ok(stream);
+            }
+            let std_stream = guard
+                .take()
+                .ok_or_else(|| io::Error::other("shared splice socket already consumed"))?;
+            let stream = TcpStream::from_std(std_stream)?;
+            let _ = self.registered.set(stream);
+            Ok(self.registered.get().expect("just initialized"))
         }
     }
 
@@ -924,18 +1110,89 @@ mod imp {
             relay.await.unwrap()?;
             Ok(())
         }
+
+        #[tokio::test]
+        async fn shared_tcp_registers_once_and_reuses_same_fd() -> io::Result<()> {
+            use std::os::fd::AsRawFd;
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+            let (mut peer, (socket, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let dup = dup_socket(&socket)?;
+            let expected_fd = dup.as_raw_fd();
+            let shared = SharedTcp::new(dup);
+            let first = shared.register()?;
+            let second = shared.register()?;
+            assert_eq!(first.as_raw_fd(), expected_fd);
+            assert_eq!(second.as_raw_fd(), expected_fd);
+            assert!(std::ptr::eq(first, second));
+            peer.write_all(b"ping").await?;
+            let mut got = [0u8; 4];
+            first.readable().await?;
+            assert_eq!(first.try_read(&mut got)?, 4);
+            assert_eq!(&got, b"ping");
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn copy_shaped_with_prefix_coalesces_header_and_handles_empty_origin()
+        -> io::Result<()> {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let address = listener.local_addr()?;
+
+            // 1. Non-empty payload: prefix is prepended before spliced bytes and not counted.
+            let (mut origin, (input, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let (mut output, (mut client, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let relay = tokio::spawn(async move {
+                let mut total = 0usize;
+                let res =
+                    copy_shaped_with_prefix(&input, &output, &[0, 0], None, |n| total += n).await?;
+                assert!(matches!(res, Transfer::Complete));
+                output.shutdown().await?;
+                Ok::<_, io::Error>(total)
+            });
+            origin.write_all(b"HTTP/1.1 200 OK\r\n").await?;
+            origin.shutdown().await?;
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).await?;
+            assert_eq!(got, b"\x00\x00HTTP/1.1 200 OK\r\n");
+            assert_eq!(relay.await.unwrap()?, 17);
+
+            // 2. Empty origin (immediate EOF): prefix is still delivered cleanly.
+            let (mut origin2, (input2, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let (mut output2, (mut client2, _)) =
+                tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+            let relay2 = tokio::spawn(async move {
+                let mut total = 0usize;
+                let res = copy_shaped_with_prefix(&input2, &output2, &[0, 0], None, |n| total += n)
+                    .await?;
+                assert!(matches!(res, Transfer::Complete));
+                output2.shutdown().await?;
+                Ok::<_, io::Error>(total)
+            });
+            origin2.shutdown().await?;
+            let mut got2 = Vec::new();
+            client2.read_to_end(&mut got2).await?;
+            assert_eq!(got2, vec![0, 0]);
+            assert_eq!(relay2.await.unwrap()?, 0);
+            Ok(())
+        }
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use imp::{
-    Transfer, copy_shaped, copy_tcp, copy_tcp_splice_only, copy_tcp_with_half_close, dup_socket,
-    enabled, register_shared,
+    SharedTcp, Transfer, copy_shaped, copy_shaped_with_prefix, copy_tcp, copy_tcp_splice_only,
+    copy_tcp_with_half_close, dup_socket, enabled, register_shared,
 };
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 mod imp {
     use std::io;
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use tokio::net::TcpStream;
 
@@ -946,6 +1203,36 @@ mod imp {
     pub enum Transfer {
         Complete,
         Buffered(Vec<u8>),
+    }
+
+    pub struct SharedTcp {
+        raw: Mutex<Option<std::net::TcpStream>>,
+        registered: OnceLock<TcpStream>,
+    }
+
+    impl SharedTcp {
+        pub fn new(socket: std::net::TcpStream) -> Arc<Self> {
+            Arc::new(Self {
+                raw: Mutex::new(Some(socket)),
+                registered: OnceLock::new(),
+            })
+        }
+
+        pub fn register(&self) -> io::Result<&TcpStream> {
+            if let Some(stream) = self.registered.get() {
+                return Ok(stream);
+            }
+            let mut guard = self.raw.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(stream) = self.registered.get() {
+                return Ok(stream);
+            }
+            let std_stream = guard
+                .take()
+                .ok_or_else(|| io::Error::other("shared splice socket already consumed"))?;
+            let stream = TcpStream::from_std(std_stream)?;
+            let _ = self.registered.set(stream);
+            Ok(self.registered.get().expect("just initialized"))
+        }
     }
 
     pub async fn copy(
@@ -962,6 +1249,25 @@ mod imp {
         _shaper: Option<(&crate::state::Meter, bool)>,
         _written: impl FnMut(usize),
     ) -> io::Result<Transfer> {
+        Ok(Transfer::Buffered(Vec::new()))
+    }
+
+    pub async fn copy_shaped_with_prefix(
+        _input: &TcpStream,
+        output: &TcpStream,
+        mut prefix: &[u8],
+        _shaper: Option<(&crate::state::Meter, bool)>,
+        _written: impl FnMut(usize),
+    ) -> io::Result<Transfer> {
+        while !prefix.is_empty() {
+            output.writable().await?;
+            match output.try_write(prefix) {
+                Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+                Ok(n) => prefix = &prefix[n..],
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(err) => return Err(err),
+            }
+        }
         Ok(Transfer::Buffered(Vec::new()))
     }
 
@@ -1042,6 +1348,39 @@ mod imp {
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 pub use imp::{
-    Transfer, copy_shaped, copy_tcp, copy_tcp_splice_only, copy_tcp_with_half_close, dup_socket,
-    enabled, register_shared,
+    SharedTcp, Transfer, copy_shaped, copy_shaped_with_prefix, copy_tcp, copy_tcp_splice_only,
+    copy_tcp_with_half_close, dup_socket, enabled, register_shared,
 };
+
+#[cfg(test)]
+mod common_tests {
+    use super::SharedTcp;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    #[tokio::test]
+    async fn shared_tcp_registers_once_and_reuses_same_stream() -> std::io::Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (mut peer, (accepted, _)) =
+            tokio::try_join!(TcpStream::connect(address), listener.accept())?;
+        let std_sock = accepted.into_std()?;
+        std_sock.set_nonblocking(true)?;
+        let shared = SharedTcp::new(std_sock);
+        let first = shared.register()?;
+        let second = shared.register()?;
+        assert!(std::ptr::eq(first, second));
+        peer.write_all(b"ok").await?;
+        first.readable().await?;
+        let mut buf = [0u8; 2];
+        assert_eq!(first.try_read(&mut buf)?, 2);
+        assert_eq!(&buf, b"ok");
+        // Verify write half also works on the same shared stream.
+        second.writable().await?;
+        assert_eq!(second.try_write(b"hi")?, 2);
+        let mut reply = [0u8; 2];
+        peer.read_exact(&mut reply).await?;
+        assert_eq!(&reply, b"hi");
+        Ok(())
+    }
+}

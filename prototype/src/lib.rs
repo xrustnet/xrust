@@ -1269,6 +1269,7 @@ pub(crate) fn bind(inbound: &Inbound, address: SocketAddr) -> Result<TcpListener
         }
     }
     socket.set_reuse_address(true)?;
+    let _ = socket.set_tcp_nodelay(true);
     apply_listen_sockopt(&socket, &inbound.socket_options)?;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     if inbound.socket_options.tcp_fast_open_enabled() {
@@ -1311,6 +1312,7 @@ pub(crate) fn bind_tcp_listener(
         warn_sockopt(error, "v6only");
     }
     socket.set_reuse_address(true)?;
+    let _ = socket.set_tcp_nodelay(true);
     crate::address::apply_tcp_listener_options(&socket, options)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
@@ -1761,30 +1763,15 @@ async fn raw_session<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
             let _fallback_slot = fallback_slots()
                 .try_acquire()
                 .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
-            let (mut client_read, mut client_write) = tokio::io::split(stream);
-            let (mut target_read, mut target_write) = tokio::io::split(target.io());
             let progress = half_close::Progress::default();
-            let up = async {
-                half_close::copy_progress(&mut client_read, &mut target_write, progress.clone())
-                    .await?;
-                let _ = target_write.shutdown().await;
-                Ok::<_, anyhow::Error>(())
-            };
-            let down = async {
-                half_close::copy_progress(&mut target_read, &mut client_write, progress.clone())
-                    .await?;
-                let _ = client_write.shutdown().await;
-                Ok::<_, anyhow::Error>(())
-            };
-            half_close::until_idle(
-                half_close::join_with_timeouts(
-                    up,
-                    down,
-                    progress.clone(),
-                    FALLBACK_HALF_CLOSE_TIMEOUT,
-                    FALLBACK_HALF_CLOSE_TIMEOUT,
-                ),
-                progress.clone(),
+            copy_bidirectional_fallback_with_timeouts(
+                &mut stream,
+                &mut target,
+                half_close::COPY_BUFFER,
+                half_close::COPY_BUFFER,
+                progress,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
                 FALLBACK_CONN_IDLE,
             )
             .await?;
@@ -2249,7 +2236,7 @@ async fn serve_transport<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 && (xhttp.is_some()
                     || grpc.is_some()
                     || (inbound.fallbacks.is_empty()
-                        && !inbound.users.read().unwrap().values().any(|u| u.vision)));
+                        && !inbound.users.read().unwrap().has_vision()));
             if early_ktls
                 && let Some(tcp_tls) =
                     (&mut stream as &mut dyn std::any::Any).downcast_mut::<TlsStream>()
@@ -2462,7 +2449,7 @@ const FALLBACK_HALF_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut socket: Io,
-    mut site: RealityConnection,
+    site: RealityConnection,
     limits: fallback_limit::Limits,
     fragment: Option<&finalmask::Fragment>,
 ) -> Result<()> {
@@ -2471,43 +2458,54 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         .map_err(|_| anyhow::anyhow!("fallback connection limit reached"))?;
     if let (Some(fragment), false) = (fragment, limits.enabled()) {
         let (mut client_read, mut client_write) = split_stream(socket);
-        let (mut site_read, mut site_write) = tokio::io::split(site.io());
         let progress = half_close::Progress::default();
-        let up = async {
-            half_close::copy_progress(&mut client_read, &mut site_write, progress.clone()).await?;
-            let _ = site_write.shutdown().await;
-            Ok::<_, anyhow::Error>(())
-        };
-        let down = async {
-            let mut first = half_close::take_buffer();
-            let read_res = site_read.read(&mut first[..16 * 1024]).await;
-            let length = match read_res {
-                Ok(n) => n,
-                Err(err) => {
+        macro_rules! relay_fragmented {
+            ($site:expr) => {{
+                let (mut site_read, mut site_write) = $site.split();
+                let up = async {
+                    half_close::copy_progress(&mut client_read, &mut site_write, progress.clone())
+                        .await?;
+                    let _ = site_write.shutdown().await;
+                    Ok::<_, anyhow::Error>(())
+                };
+                let down = async {
+                    let mut first = half_close::take_buffer();
+                    let read_res = site_read.read(&mut first[..16 * 1024]).await;
+                    let length = match read_res {
+                        Ok(n) => n,
+                        Err(err) => {
+                            half_close::give_buffer(first);
+                            return Err(err.into());
+                        }
+                    };
+                    progress.add(length);
+                    let write_res = fragment.write(&mut client_write, &first[..length]).await;
                     half_close::give_buffer(first);
-                    return Err(err.into());
-                }
-            };
-            progress.add(length);
-            let write_res = fragment.write(&mut client_write, &first[..length]).await;
-            half_close::give_buffer(first);
-            write_res?;
-            half_close::copy_progress(&mut site_read, &mut client_write, progress.clone()).await?;
-            let _ = client_write.shutdown().await;
-            Ok::<_, anyhow::Error>(())
-        };
-        half_close::until_idle(
-            half_close::join_with_timeouts(
-                up,
-                down,
-                progress.clone(),
-                FALLBACK_HALF_CLOSE_TIMEOUT,
-                FALLBACK_HALF_CLOSE_TIMEOUT,
-            ),
-            progress.clone(),
-            FALLBACK_CONN_IDLE,
-        )
-        .await?;
+                    write_res?;
+                    half_close::copy_progress(&mut site_read, &mut client_write, progress.clone())
+                        .await?;
+                    let _ = client_write.shutdown().await;
+                    Ok::<_, anyhow::Error>(())
+                };
+                half_close::until_idle(
+                    half_close::join_with_timeouts(
+                        up,
+                        down,
+                        progress.clone(),
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                        FALLBACK_HALF_CLOSE_TIMEOUT,
+                    ),
+                    progress.clone(),
+                    FALLBACK_CONN_IDLE,
+                )
+                .await?;
+            }};
+        }
+        match site {
+            RealityConnection::Tcp(mut site) => relay_fragmented!(site),
+            #[cfg(unix)]
+            RealityConnection::Unix(mut site) => relay_fragmented!(site),
+        }
         return Ok(());
     }
     if limits.enabled() {
@@ -2582,28 +2580,15 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                 )
                 .await?;
             } else {
-                let (mut cr, mut cw) = split_stream(socket);
-                let (mut sr, mut sw) = site.split();
                 let progress = half_close::Progress::default();
-                let up = async {
-                    half_close::copy_progress(&mut cr, &mut sw, progress.clone()).await?;
-                    let _ = sw.shutdown().await;
-                    Ok::<_, anyhow::Error>(())
-                };
-                let down = async {
-                    half_close::copy_progress(&mut sr, &mut cw, progress.clone()).await?;
-                    let _ = cw.shutdown().await;
-                    Ok::<_, anyhow::Error>(())
-                };
-                half_close::until_idle(
-                    half_close::join_with_timeouts(
-                        up,
-                        down,
-                        progress.clone(),
-                        FALLBACK_HALF_CLOSE_TIMEOUT,
-                        FALLBACK_HALF_CLOSE_TIMEOUT,
-                    ),
-                    progress.clone(),
+                copy_bidirectional_fallback_with_timeouts(
+                    &mut socket,
+                    &mut site,
+                    half_close::COPY_BUFFER,
+                    half_close::COPY_BUFFER,
+                    progress,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
+                    FALLBACK_HALF_CLOSE_TIMEOUT,
                     FALLBACK_CONN_IDLE,
                 )
                 .await?;
@@ -2611,28 +2596,15 @@ async fn pass_through<Io: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         }
         #[cfg(unix)]
         RealityConnection::Unix(mut site) => {
-            let (mut cr, mut cw) = split_stream(socket);
-            let (mut sr, mut sw) = site.split();
             let progress = half_close::Progress::default();
-            let up = async {
-                half_close::copy_progress(&mut cr, &mut sw, progress.clone()).await?;
-                let _ = sw.shutdown().await;
-                Ok::<_, anyhow::Error>(())
-            };
-            let down = async {
-                half_close::copy_progress(&mut sr, &mut cw, progress.clone()).await?;
-                let _ = cw.shutdown().await;
-                Ok::<_, anyhow::Error>(())
-            };
-            half_close::until_idle(
-                half_close::join_with_timeouts(
-                    up,
-                    down,
-                    progress.clone(),
-                    FALLBACK_HALF_CLOSE_TIMEOUT,
-                    FALLBACK_HALF_CLOSE_TIMEOUT,
-                ),
-                progress.clone(),
+            copy_bidirectional_fallback_with_timeouts(
+                &mut socket,
+                &mut site,
+                half_close::COPY_BUFFER,
+                half_close::COPY_BUFFER,
+                progress,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
+                FALLBACK_HALF_CLOSE_TIMEOUT,
                 FALLBACK_CONN_IDLE,
             )
             .await?;
@@ -2774,6 +2746,76 @@ enum RealityConnection {
 
 trait SiteIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> SiteIo for T {}
+
+impl AsyncRead for RealityConnection {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for RealityConnection {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_write_vectored(cx, bufs),
+        }
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            Self::Tcp(stream) => stream.is_write_vectored(),
+            #[cfg(unix)]
+            Self::Unix(stream) => stream.is_write_vectored(),
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            Self::Tcp(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+            #[cfg(unix)]
+            Self::Unix(stream) => std::pin::Pin::new(stream).poll_shutdown(cx),
+        }
+    }
+}
 
 impl RealityConnection {
     fn io(&mut self) -> &mut dyn SiteIo {
@@ -3618,6 +3660,42 @@ impl<R: AsyncRead + Unpin> AsyncRead for PrefixedReader<R> {
     }
 }
 
+impl<R: AsyncWrite + Unpin> AsyncWrite for PrefixedReader<R> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 struct ParsedVlessRequest {
     id: Uuid,
     vision: bool,
@@ -3925,6 +4003,395 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CoalescingWriter<W> {
     }
 }
 
+impl<W: AsyncRead + Unpin> AsyncRead for CoalescingWriter<W> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DirState {
+    Copying,
+    Flushing,
+    ShuttingDown,
+    Done,
+}
+
+struct DirCopy {
+    buf: Option<Vec<u8>>,
+    pos: usize,
+    cap: usize,
+    need_flush: bool,
+    state: DirState,
+}
+
+impl Drop for DirCopy {
+    fn drop(&mut self) {
+        self.release_buf();
+    }
+}
+
+impl DirCopy {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: None,
+            pos: 0,
+            cap: cap.max(1),
+            need_flush: false,
+            state: DirState::Copying,
+        }
+    }
+
+    fn release_buf(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            half_close::give_scratch_buf(buf);
+        }
+        self.pos = 0;
+    }
+
+    /// Advances one direction (`reader -> writer`) without splitting either stream.
+    /// Returns `Poll::Ready(Ok(false))` once this half finished (EOF + flush + shutdown),
+    /// `Poll::Ready(Ok(true))` when the per-turn fairness budget was reached with more
+    /// data immediately available, or `Poll::Pending` when waiting on I/O.
+    fn poll_transfer<R, W>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        reader: &mut R,
+        writer: &mut W,
+        ignore_shutdown_err: bool,
+        burst: &mut usize,
+    ) -> std::task::Poll<std::io::Result<bool>>
+    where
+        R: AsyncRead + Unpin + ?Sized,
+        W: AsyncWrite + Unpin + ?Sized,
+    {
+        const MAX_TURN_BYTES: usize = 256 * 1024;
+        let mut turn_bytes = 0usize;
+        loop {
+            match self.state {
+                DirState::Done => return std::task::Poll::Ready(Ok(false)),
+                DirState::Flushing => match std::pin::Pin::new(&mut *writer).poll_flush(cx) {
+                    std::task::Poll::Ready(Ok(())) => {
+                        self.need_flush = false;
+                        self.state = DirState::ShuttingDown;
+                    }
+                    std::task::Poll::Ready(Err(err)) => {
+                        self.release_buf();
+                        return std::task::Poll::Ready(Err(err));
+                    }
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                },
+                DirState::ShuttingDown => {
+                    match std::pin::Pin::new(&mut *writer).poll_shutdown(cx) {
+                        std::task::Poll::Ready(Ok(())) => {
+                            self.state = DirState::Done;
+                            return std::task::Poll::Ready(Ok(false));
+                        }
+                        std::task::Poll::Ready(Err(_)) if ignore_shutdown_err => {
+                            self.state = DirState::Done;
+                            return std::task::Poll::Ready(Ok(false));
+                        }
+                        std::task::Poll::Ready(Err(err)) => {
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                        std::task::Poll::Pending => return std::task::Poll::Pending,
+                    }
+                }
+                DirState::Copying => {
+                    if let Some(buf) = self.buf.as_mut() {
+                        while self.pos < buf.len() {
+                            match std::pin::Pin::new(&mut *writer).poll_write(cx, &buf[self.pos..])
+                            {
+                                std::task::Poll::Ready(Ok(0)) => {
+                                    self.release_buf();
+                                    return std::task::Poll::Ready(Err(std::io::Error::from(
+                                        std::io::ErrorKind::WriteZero,
+                                    )));
+                                }
+                                std::task::Poll::Ready(Ok(n)) => {
+                                    self.pos += n;
+                                    self.need_flush = true;
+                                }
+                                std::task::Poll::Ready(Err(err)) => {
+                                    self.release_buf();
+                                    return std::task::Poll::Ready(Err(err));
+                                }
+                                std::task::Poll::Pending => return std::task::Poll::Pending,
+                            }
+                        }
+                        buf.clear();
+                        self.pos = 0;
+                    }
+                    if turn_bytes >= MAX_TURN_BYTES {
+                        self.release_buf();
+                        return std::task::Poll::Ready(Ok(true));
+                    }
+                    let cap = self.cap;
+                    let buf = self.buf.get_or_insert_with(half_close::take_scratch_buf);
+                    if buf.capacity() < cap {
+                        buf.reserve(cap);
+                    }
+                    let spare = buf.spare_capacity_mut();
+                    let to_read = spare.len().min(cap);
+                    let mut read_buf = tokio::io::ReadBuf::uninit(&mut spare[..to_read]);
+                    match std::pin::Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                        std::task::Poll::Ready(Ok(())) => {
+                            let filled = read_buf.filled().len();
+                            if filled == 0 {
+                                self.release_buf();
+                                self.state = if self.need_flush {
+                                    DirState::Flushing
+                                } else {
+                                    DirState::ShuttingDown
+                                };
+                            } else {
+                                // SAFETY: `poll_read` initialized `filled` bytes at the start of
+                                // `spare[..to_read]` and `buf` was empty before the read.
+                                unsafe {
+                                    buf.set_len(filled);
+                                }
+                                self.pos = 0;
+                                turn_bytes = turn_bytes.saturating_add(filled);
+                                *burst = burst.saturating_add(filled);
+                            }
+                        }
+                        std::task::Poll::Ready(Err(err)) => {
+                            self.release_buf();
+                            return std::task::Poll::Ready(Err(err));
+                        }
+                        std::task::Poll::Pending => {
+                            self.release_buf();
+                            if self.need_flush {
+                                match std::pin::Pin::new(&mut *writer).poll_flush(cx) {
+                                    std::task::Poll::Ready(Ok(())) => self.need_flush = false,
+                                    std::task::Poll::Ready(Err(err)) => {
+                                        return std::task::Poll::Ready(Err(err));
+                                    }
+                                    std::task::Poll::Pending => {}
+                                }
+                            }
+                            return std::task::Poll::Pending;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pin_project_lite::pin_project! {
+    /// Zero-split bidirectional relay holding `&mut A` and `&mut B` in one future,
+    /// eliminating `tokio::io::split` (`BiLock` atomics + heap allocations) while
+    /// preserving asymmetric post-FIN timeouts, pooled buffers (0 idle RAM), and
+    /// `Progress` burst coalescing.
+    struct CopyBidirectional<'a, A: ?Sized, B: ?Sized> {
+        a: &'a mut A,
+        b: &'a mut B,
+        a_to_b: DirCopy,
+        b_to_a: DirCopy,
+        progress: half_close::Progress,
+        downlink_only_timeout: Duration,
+        uplink_only_timeout: Duration,
+        ignore_shutdown_err: bool,
+        #[pin]
+        post_fin_timer: Option<tokio::time::Sleep>,
+        post_fin_last: Option<tokio::time::Instant>,
+    }
+}
+
+impl<A, B> std::future::Future for CopyBidirectional<'_, A, B>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    type Output = std::io::Result<()>;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        const MAX_ROUNDS: usize = 4;
+        let mut this = self.project();
+        let mut burst = 0usize;
+        let mut rounds = 0usize;
+        let mut self_woke = false;
+
+        let outcome = loop {
+            let up_more = if this.a_to_b.state != DirState::Done {
+                match this.a_to_b.poll_transfer(
+                    cx,
+                    *this.a,
+                    *this.b,
+                    *this.ignore_shutdown_err,
+                    &mut burst,
+                ) {
+                    std::task::Poll::Ready(Err(err)) => break std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Ready(Ok(more)) => more,
+                    std::task::Poll::Pending => false,
+                }
+            } else {
+                false
+            };
+
+            let down_more = if this.b_to_a.state != DirState::Done {
+                match this.b_to_a.poll_transfer(
+                    cx,
+                    *this.b,
+                    *this.a,
+                    *this.ignore_shutdown_err,
+                    &mut burst,
+                ) {
+                    std::task::Poll::Ready(Err(err)) => break std::task::Poll::Ready(Err(err)),
+                    std::task::Poll::Ready(Ok(more)) => more,
+                    std::task::Poll::Pending => false,
+                }
+            } else {
+                false
+            };
+
+            if this.a_to_b.state == DirState::Done && this.b_to_a.state == DirState::Done {
+                break std::task::Poll::Ready(Ok(()));
+            }
+            if up_more || down_more {
+                rounds += 1;
+                if rounds < MAX_ROUNDS {
+                    continue;
+                }
+                self_woke = true;
+                cx.waker().wake_by_ref();
+                break std::task::Poll::Pending;
+            }
+            break std::task::Poll::Pending;
+        };
+
+        if burst != 0 {
+            this.progress.add(burst);
+            if this.post_fin_timer.is_some() {
+                *this.post_fin_last = Some(tokio::time::Instant::now());
+            }
+        }
+        if outcome.is_ready() || self_woke {
+            return outcome;
+        }
+
+        let post_fin_limit = if this.a_to_b.state == DirState::Done {
+            Some(*this.downlink_only_timeout)
+        } else if this.b_to_a.state == DirState::Done {
+            Some(*this.uplink_only_timeout)
+        } else {
+            None
+        };
+        if let Some(limit) = post_fin_limit {
+            if this.post_fin_timer.is_none() {
+                let now = tokio::time::Instant::now();
+                *this.post_fin_last = Some(now);
+                this.post_fin_timer
+                    .as_mut()
+                    .set(Some(tokio::time::sleep_until(now + limit)));
+            }
+            let mut timer = this
+                .post_fin_timer
+                .as_pin_mut()
+                .expect("armed once a half finished");
+            while timer.as_mut().poll(cx).is_ready() {
+                let last = this.post_fin_last.expect("armed once a half finished");
+                let deadline = last + limit;
+                if deadline <= tokio::time::Instant::now() {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "remaining TCP direction was idle for {} seconds after FIN",
+                            limit.as_secs()
+                        ),
+                    )));
+                }
+                timer.as_mut().reset(deadline);
+            }
+        }
+        std::task::Poll::Pending
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_bidirectional_with_timeouts<A, B>(
+    a: &mut A,
+    b: &mut B,
+    a_to_b_cap: usize,
+    b_to_a_cap: usize,
+    progress: half_close::Progress,
+    downlink_only_timeout: Duration,
+    uplink_only_timeout: Duration,
+    idle: Duration,
+) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let relay = CopyBidirectional {
+        a,
+        b,
+        a_to_b: DirCopy::new(a_to_b_cap),
+        b_to_a: DirCopy::new(b_to_a_cap),
+        progress: progress.clone(),
+        downlink_only_timeout,
+        uplink_only_timeout,
+        ignore_shutdown_err: false,
+        post_fin_timer: None,
+        post_fin_last: None,
+    };
+    half_close::until_idle::<anyhow::Error, _>(
+        async move {
+            relay.await?;
+            Ok(())
+        },
+        progress,
+        idle,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn copy_bidirectional_fallback_with_timeouts<A, B>(
+    a: &mut A,
+    b: &mut B,
+    a_to_b_cap: usize,
+    b_to_a_cap: usize,
+    progress: half_close::Progress,
+    downlink_only_timeout: Duration,
+    uplink_only_timeout: Duration,
+    idle: Duration,
+) -> Result<()>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let relay = CopyBidirectional {
+        a,
+        b,
+        a_to_b: DirCopy::new(a_to_b_cap),
+        b_to_a: DirCopy::new(b_to_a_cap),
+        progress: progress.clone(),
+        downlink_only_timeout,
+        uplink_only_timeout,
+        ignore_shutdown_err: true,
+        post_fin_timer: None,
+        post_fin_last: None,
+    };
+    half_close::until_idle::<anyhow::Error, _>(
+        async move {
+            relay.await?;
+            Ok(())
+        },
+        progress,
+        idle,
+    )
+    .await
+}
+
 async fn strip_vision(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
@@ -4180,7 +4647,7 @@ fn splice_targets(
     });
     let Some(socket) = tcp
         .and_then(|socket| splice::dup_socket(socket).ok())
-        .map(Arc::new)
+        .map(splice::SharedTcp::new)
     else {
         return (None, None);
     };
@@ -4188,8 +4655,9 @@ fn splice_targets(
     (raw.then(shared), downlink.then(shared))
 }
 
-/// A descriptor of a socket that either direction may splice, and its meter.
-type SharedSocket = (Arc<std::net::TcpStream>, Meter);
+/// A single lazily-registered descriptor of a socket that either direction may
+/// splice, and its meter.
+type SharedSocket = (Arc<splice::SharedTcp>, Meter);
 
 /// Forwards what the TLS layer had already read before the socket is spliced.
 async fn drain_read_ahead(
@@ -4220,13 +4688,13 @@ async fn relay_raw_uplink(
     target: Option<SharedSocket>,
     progress: &half_close::Progress,
 ) -> Result<()> {
-    if let Some((socket, meter)) =
-        target.and_then(|(socket, meter)| Some((splice::register_shared(socket).ok()?, meter)))
+    if let Some((socket, meter)) = target
+        && let Ok(target_tcp) = socket.register()
     {
         if splice::enabled() {
             progress.spliced();
         }
-        match splice::copy_shaped(&read, &socket, Some((&meter, true)), |size| {
+        match splice::copy_shaped(&read, target_tcp, Some((&meter, true)), |size| {
             meter.add(size, true);
             progress.add(size);
         })
@@ -4372,41 +4840,18 @@ async fn relay_plain_tcp_with_reply(
     if !pending.is_empty() {
         origin.write_all(&pending).await?;
     }
-    let (mut read, write) = split_boxed_tunnel(stream);
-    let mut write = CoalescingWriter::new(write, reply);
-    let (mut source, mut destination) = origin.into_split();
-    let up_progress = progress.clone();
-    let down_progress = progress.clone();
-    let uplink = async {
-        half_close::copy_with_capacity_progress(
-            &mut read,
-            &mut destination,
-            uplink_cap,
-            Some(up_progress),
-        )
-        .await?;
-        destination.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let downlink = async {
-        half_close::copy_with_capacity_progress(
-            &mut source,
-            &mut write,
-            downlink_cap,
-            Some(down_progress),
-        )
-        .await?;
-        write.shutdown().await?;
-        Ok::<_, anyhow::Error>(())
-    };
-    let relay = half_close::join_with_timeouts(
-        uplink,
-        downlink,
-        progress.clone(),
+    let mut stream = CoalescingWriter::new(stream, reply);
+    copy_bidirectional_with_timeouts(
+        &mut stream,
+        &mut origin,
+        uplink_cap,
+        downlink_cap,
+        progress,
         policy.downlink_only_timeout(),
         policy.uplink_only_timeout(),
-    );
-    half_close::until_idle(relay, progress, policy.conn_idle_timeout()).await
+        policy.conn_idle_timeout(),
+    )
+    .await
 }
 
 async fn relay_spliced_tcp(
@@ -4458,13 +4903,10 @@ async fn relay_spliced_tcp(
         Ok::<_, anyhow::Error>(())
     };
     let downlink = async {
-        if !reply.as_slice().is_empty() {
-            let _ = r_read.as_ref().readable().await;
-            c_write.write_all(reply.as_slice()).await?;
-        }
-        if let splice::Transfer::Buffered(leftover) = splice::copy_shaped(
+        if let splice::Transfer::Buffered(leftover) = splice::copy_shaped_with_prefix(
             r_read.as_ref(),
             c_write.as_ref(),
+            reply.as_slice(),
             Some((&down_meter, false)),
             |size| {
                 down_meter.add(size, false);
@@ -4595,13 +5037,15 @@ async fn relay_vision_padded(
             // Both descriptors join the reactor only now, as this flow splices.
             let spliced = match (splice::enabled(), direct.socket, origin.take()) {
                 (true, Some(client), Some((origin, meter))) => splice::register_shared(client)
-                    .and_then(|client| Ok((client, splice::register_shared(origin)?, meter)))
-                    .ok(),
+                    .ok()
+                    .map(|client| (client, origin, meter)),
                 _ => None,
             };
-            if let Some((client, origin, meter)) = &spliced {
+            if let Some((client, origin, meter)) = &spliced
+                && let Ok(origin_tcp) = origin.register()
+            {
                 progress.spliced();
-                match splice::copy_shaped(origin, client, Some((meter, false)), |size| {
+                match splice::copy_shaped(origin_tcp, client, Some((meter, false)), |size| {
                     meter.add(size, false);
                     progress.add(size);
                 })
@@ -5165,53 +5609,24 @@ async fn relay_sniffed_tcp_level(
         }
         let idle = policy.conn_idle_timeout();
         let uplink_cap = preferred_uplink_cap(&**origin.inner());
-        let (mut c_read, c_write) = client.into_split();
-        let mut write = CoalescingWriter::new(c_write, reply);
-        let (mut source, mut destination) = origin.into_split();
-        let up_progress = progress.clone();
-        let down_progress = progress.clone();
-        let up = async {
-            half_close::copy_with_capacity_progress(
-                &mut c_read,
-                &mut destination,
-                uplink_cap,
-                Some(up_progress),
-            )
-            .await?;
-            destination.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let down = async {
-            half_close::copy_with_capacity_progress(
-                &mut source,
-                &mut write,
-                RELAY_BUFFER,
-                Some(down_progress),
-            )
-            .await?;
-            write.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let relay = half_close::join_with_timeouts(
-            up,
-            down,
-            progress.clone(),
+        let mut client = CoalescingWriter::new(client, reply);
+        copy_bidirectional_with_timeouts(
+            &mut client,
+            &mut origin,
+            uplink_cap,
+            RELAY_BUFFER,
+            progress,
             policy.downlink_only_timeout(),
             policy.uplink_only_timeout(),
-        );
-        half_close::until_idle(relay, progress, idle).await
+            idle,
+        )
+        .await
     } else {
         let downlink_cap = preferred_downlink_cap(&*stream);
-        let (read, write) = split_boxed_tunnel(stream);
-        let mut read: Box<dyn AsyncRead + Unpin + Send> = if pending.is_empty() {
-            read
-        } else {
-            Box::new(PrefixedReader::new(pending, read))
-        };
-        let mut write = CoalescingWriter::new(write, reply);
+        let mut stream = PrefixedReader::new(pending, stream);
         let progress = half_close::Progress::default();
-        let origin = {
-            let mut metered = progress.reader(&mut read);
+        let mut origin = {
+            let mut metered = progress.reader(&mut stream);
             open_sniffed_tcp_level(
                 &mut metered,
                 backend,
@@ -5226,39 +5641,18 @@ async fn relay_sniffed_tcp_level(
         let policy = origin.meter().policy().clone();
         let idle = policy.conn_idle_timeout();
         let uplink_cap = preferred_uplink_cap(&**origin.inner());
-        let (mut source, mut destination) = origin.into_split();
-        let up_progress = progress.clone();
-        let down_progress = progress.clone();
-        let up = async {
-            half_close::copy_with_capacity_progress(
-                &mut read,
-                &mut destination,
-                uplink_cap,
-                Some(up_progress),
-            )
-            .await?;
-            destination.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let down = async {
-            half_close::copy_with_capacity_progress(
-                &mut source,
-                &mut write,
-                downlink_cap,
-                Some(down_progress),
-            )
-            .await?;
-            write.shutdown().await?;
-            Ok::<_, anyhow::Error>(())
-        };
-        let relay = half_close::join_with_timeouts(
-            up,
-            down,
-            progress.clone(),
+        let mut stream = CoalescingWriter::new(stream, reply);
+        copy_bidirectional_with_timeouts(
+            &mut stream,
+            &mut origin,
+            uplink_cap,
+            downlink_cap,
+            progress,
             policy.downlink_only_timeout(),
             policy.uplink_only_timeout(),
-        );
-        half_close::until_idle(relay, progress, idle).await
+            idle,
+        )
+        .await
     }
 }
 
@@ -5608,5 +6002,127 @@ mod stealth_resilience_tests {
             };
             assert!(start_auto_redirect(valid_non_linux).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_zero_split_coalesces_reply_and_preserves_prefix() {
+        let (mut client, relay_client) = tokio::io::duplex(16 * 1024);
+        let (mut relay_origin, mut origin) = tokio::io::duplex(16 * 1024);
+
+        let up_prefix = b"prefix-bytes-".to_vec();
+        let up_body: Vec<u8> = (0..300_000).map(|i| (i % 251) as u8).collect();
+        let down_body: Vec<u8> = (0..300_000).map(|i| ((i * 7) % 241) as u8).collect();
+
+        let relay = tokio::spawn(async move {
+            let prefixed = PrefixedReader::new(up_prefix, relay_client);
+            let mut stream = CoalescingWriter::new(prefixed, reply_header(None));
+            let progress = half_close::Progress::default();
+            copy_bidirectional_with_timeouts(
+                &mut stream,
+                &mut relay_origin,
+                RELAY_BUFFER,
+                RELAY_BUFFER,
+                progress,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Duration::from_secs(30),
+            )
+            .await
+        });
+
+        let up_expected = {
+            let mut v = b"prefix-bytes-".to_vec();
+            v.extend_from_slice(&up_body);
+            v
+        };
+        let down_expected = {
+            let mut v = vec![0u8, 0u8];
+            v.extend_from_slice(&down_body);
+            v
+        };
+
+        let c_task = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(client);
+            let send = async move {
+                w.write_all(&up_body).await?;
+                w.shutdown().await
+            };
+            let recv = async move {
+                let mut got = Vec::new();
+                r.read_to_end(&mut got).await?;
+                Ok::<_, std::io::Error>(got)
+            };
+            let ((), got) = tokio::try_join!(send, recv)?;
+            assert_eq!(got, down_expected);
+            Ok::<_, std::io::Error>(())
+        });
+        let o_task = tokio::spawn(async move {
+            let (mut r, mut w) = tokio::io::split(origin);
+            let send = async move {
+                w.write_all(&down_body).await?;
+                w.shutdown().await
+            };
+            let recv = async move {
+                let mut got = Vec::new();
+                r.read_to_end(&mut got).await?;
+                Ok::<_, std::io::Error>(got)
+            };
+            let ((), got) = tokio::try_join!(send, recv)?;
+            assert_eq!(got, up_expected);
+            Ok::<_, std::io::Error>(())
+        });
+
+        relay.await.unwrap().unwrap();
+        c_task.await.unwrap().unwrap();
+        o_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn copy_bidirectional_enforces_asymmetric_post_fin_and_idle_timeouts() {
+        // 1. Uplink finishes immediately (client shuts down write), downlink stays silent ->
+        // must time out after downlink_only_timeout (3s), not uplink_only_timeout (20s).
+        let (mut client, mut relay_client) = tokio::io::duplex(1024);
+        let (mut relay_origin, _origin) = tokio::io::duplex(1024);
+        client.shutdown().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let err = copy_bidirectional_with_timeouts(
+            &mut relay_client,
+            &mut relay_origin,
+            RELAY_BUFFER,
+            RELAY_BUFFER,
+            half_close::Progress::default(),
+            Duration::from_secs(3),
+            Duration::from_secs(20),
+            Duration::from_secs(60),
+        )
+        .await
+        .expect_err("silent remaining downlink must time out");
+        assert!(
+            err.to_string().contains("3 seconds"),
+            "unexpected err: {err}"
+        );
+        assert_eq!(started.elapsed(), Duration::from_secs(3));
+
+        // 2. Both sides silent -> hits connIdle (10s).
+        let (_client2, mut relay_client2) = tokio::io::duplex(1024);
+        let (mut relay_origin2, _origin2) = tokio::io::duplex(1024);
+        let started2 = tokio::time::Instant::now();
+        let err2 = copy_bidirectional_with_timeouts(
+            &mut relay_client2,
+            &mut relay_origin2,
+            RELAY_BUFFER,
+            RELAY_BUFFER,
+            half_close::Progress::default(),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(10),
+        )
+        .await
+        .expect_err("silent relay must hit connIdle");
+        assert!(
+            err2.to_string().contains("idle for 10 seconds"),
+            "unexpected err: {err2}"
+        );
+        assert_eq!(started2.elapsed(), Duration::from_secs(10));
     }
 }
