@@ -1,7 +1,7 @@
 //! XHTTP server: stream-one, stream-up and packet-up over HTTP/1.1, HTTP/2 and
 //! HTTP/3, following Xray's `splithttp`.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::IpAddr;
@@ -30,8 +30,8 @@ use hyper::body::Incoming;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
-use tokio::time::{timeout, timeout_at};
-use tokio_util::sync::PollSender;
+use tokio::time::timeout;
+use tokio_util::sync::{PollSender, ReusableBoxFuture};
 
 use crate::bdp;
 use crate::xhttp_config::{Config, Place};
@@ -40,6 +40,9 @@ const CHUNK: usize = 64 * 1024;
 /// Ping-pong slab reservation for `Stream::outgoing` (`>= 2 * CHUNK`), letting
 /// `BytesMut::reserve` reclaim the slab in-place once the prior chunk is flushed.
 const OUTGOING_SLAB: usize = 2 * CHUNK;
+/// Minimum chunk size kept zero-copy in `PacketData::Chunks`; smaller chunks are
+/// coalesced into a scratch slab to bound `VecDeque` metadata under tiny-frame floods.
+const COALESCE_THRESHOLD: usize = 4096;
 /// Per-session credit quantum borrowed from / returned to the global budget.
 const LOCAL_CREDIT_QUANTUM: usize = 256 * 1024;
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
@@ -71,10 +74,13 @@ fn session_shard_index(id: &str) -> usize {
     (((h >> 32) ^ h) as usize) & (SESSION_SHARDS - 1)
 }
 
+#[repr(align(128))]
+struct SessionShard(RwLock<HashMap<String, Arc<Session>>>);
+
 struct SessionStore {
     /// Shared by every connection (and by split upload/download settings):
     /// packet uploads and downloads may arrive on different connections or listeners.
-    sessions: [RwLock<HashMap<String, Arc<Session>>>; SESSION_SHARDS],
+    sessions: [SessionShard; SESSION_SHARDS],
     session_count: AtomicUsize,
     reaper_running: AtomicBool,
     slots: Arc<Semaphore>,
@@ -84,7 +90,7 @@ struct SessionStore {
 impl SessionStore {
     fn with_budget(budget: Arc<ProcessBudget>) -> Self {
         Self {
-            sessions: std::array::from_fn(|_| RwLock::new(HashMap::new())),
+            sessions: std::array::from_fn(|_| SessionShard(RwLock::new(HashMap::new()))),
             session_count: AtomicUsize::new(0),
             reaper_running: AtomicBool::new(false),
             slots: Arc::new(Semaphore::new(4096)),
@@ -345,47 +351,151 @@ impl Drop for WaiterGuard<'_> {
     }
 }
 
+/// Combined per-session byte budget and local credit cache behind a single
+/// `Arc`, so each packet clones/drops one refcount instead of two.
+struct SessionBudget {
+    session: ByteBudget,
+    credit: SessionCredit,
+}
+
+impl SessionBudget {
+    fn new(global: Arc<ProcessBudget>) -> Self {
+        Self {
+            session: ByteBudget::new(),
+            credit: SessionCredit::new(global),
+        }
+    }
+}
+
 enum ReserveOutcome {
     Reserved,
     SessionFull,
     GlobalFull,
 }
 
-fn try_reserve_pair(
-    session: &ByteBudget,
-    credit: &SessionCredit,
-    amount: usize,
-    session_limit: usize,
-) -> ReserveOutcome {
-    if !session.try_reserve(amount, session_limit) {
+fn try_reserve_pair(budget: &SessionBudget, amount: usize, session_limit: usize) -> ReserveOutcome {
+    if !budget.session.try_reserve(amount, session_limit) {
         return ReserveOutcome::SessionFull;
     }
-    if credit.try_reserve(amount) {
+    if budget.credit.try_reserve(amount) {
         return ReserveOutcome::Reserved;
     }
-    session.release(amount);
+    budget.session.release(amount);
     ReserveOutcome::GlobalFull
+}
+
+enum PacketData {
+    Empty,
+    Single(Bytes),
+    Chunks(VecDeque<Bytes>),
+}
+
+/// Assembles a `packet-up` payload while keeping chunks `>= COALESCE_THRESHOLD`
+/// zero-copy and coalescing tiny chunks into a bounded scratch slab.
+struct PacketBuilder {
+    single: Option<Bytes>,
+    chunks: VecDeque<Bytes>,
+    small: BytesMut,
+}
+
+impl PacketBuilder {
+    fn new(header_data: Vec<u8>) -> Self {
+        let single = (!header_data.is_empty()).then(|| Bytes::from(header_data));
+        Self {
+            single,
+            chunks: VecDeque::new(),
+            small: BytesMut::new(),
+        }
+    }
+
+    fn push_ready(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.chunks.is_empty() {
+            if let Some(first) = self.single.take() {
+                self.chunks.push_back(first);
+                self.chunks.push_back(chunk);
+            } else {
+                self.single = Some(chunk);
+            }
+        } else {
+            self.chunks.push_back(chunk);
+        }
+    }
+
+    fn flush_small(&mut self) {
+        if !self.small.is_empty() {
+            let chunk = self.small.split().freeze();
+            self.push_ready(chunk);
+        }
+    }
+
+    fn push(&mut self, chunk: Bytes) {
+        if chunk.is_empty() {
+            return;
+        }
+        if chunk.len() >= COALESCE_THRESHOLD {
+            self.flush_small();
+            self.push_ready(chunk);
+            return;
+        }
+        // Keep the very first chunk zero-copy until a second chunk arrives.
+        if self.single.is_none() && self.chunks.is_empty() && self.small.is_empty() {
+            self.single = Some(chunk);
+            return;
+        }
+        // Coalesce consecutive tiny chunks to bound VecDeque metadata.
+        if self.chunks.is_empty()
+            && self.small.is_empty()
+            && self
+                .single
+                .as_ref()
+                .is_some_and(|first| first.len() < COALESCE_THRESHOLD)
+        {
+            let first = self.single.take().unwrap();
+            self.small
+                .reserve(COALESCE_THRESHOLD.max(first.len() + chunk.len()));
+            self.small.extend_from_slice(&first);
+        } else if self.small.is_empty() {
+            self.small.reserve(COALESCE_THRESHOLD);
+        }
+        self.small.extend_from_slice(&chunk);
+        if self.small.len() >= CHUNK {
+            self.flush_small();
+        }
+    }
+
+    fn finish(mut self) -> PacketData {
+        self.flush_small();
+        if !self.chunks.is_empty() {
+            debug_assert!(self.single.is_none());
+            PacketData::Chunks(self.chunks)
+        } else if let Some(bytes) = self.single {
+            PacketData::Single(bytes)
+        } else {
+            PacketData::Empty
+        }
+    }
 }
 
 /// A packet-up buffer's reservation against the session and global budgets.
 /// While a POST is still being read, `len` is the reserved amount (at least
-/// the bytes collected so far) and `bytes` is empty; once complete, `bytes`
+/// the bytes collected so far) and `data` is empty; once complete, `data`
 /// holds the packet and `len` is its exact length. Dropping it, including on
 /// timeout or cancellation, releases whatever is still reserved.
 struct BudgetedBytes {
-    bytes: Bytes,
+    data: PacketData,
     len: usize,
-    credit: Arc<SessionCredit>,
-    session: Arc<ByteBudget>,
+    budget: Arc<SessionBudget>,
 }
 
 impl BudgetedBytes {
     fn reservation(session: &Session) -> Self {
         Self {
-            bytes: Bytes::new(),
+            data: PacketData::Empty,
             len: 0,
-            credit: session.credit.clone(),
-            session: session.buffered_bytes.clone(),
+            budget: session.budget.clone(),
         }
     }
 
@@ -394,8 +504,8 @@ impl BudgetedBytes {
         let excess = self.len.saturating_sub(actual);
         self.len = actual;
         if excess > 0 {
-            let drained = self.session.release(excess);
-            self.credit.release(excess, drained);
+            let drained = self.budget.session.release(excess);
+            self.budget.credit.release(excess, drained);
         }
     }
 }
@@ -414,12 +524,7 @@ async fn reserve_budget(
         return true;
     }
     loop {
-        let wait_session = match try_reserve_pair(
-            &reservation.session,
-            &reservation.credit,
-            amount,
-            session_limit,
-        ) {
+        let wait_session = match try_reserve_pair(&reservation.budget, amount, session_limit) {
             ReserveOutcome::Reserved => {
                 reservation.len += amount;
                 return true;
@@ -428,9 +533,9 @@ async fn reserve_budget(
             ReserveOutcome::GlobalFull => false,
         };
         let wait_on = if wait_session {
-            &reservation.session
+            &reservation.budget.session
         } else {
-            &reservation.credit.global
+            &reservation.budget.credit.global
         };
         // Register the `Notify` waiter BEFORE incrementing `waiters` (SeqCst)
         // and re-checking `bytes` (SeqCst), so any concurrent `release()` either
@@ -440,12 +545,7 @@ async fn reserve_budget(
             let mut freed = std::pin::pin!(freed);
             freed.as_mut().enable();
             let _guard = WaiterGuard::new(wait_on);
-            match try_reserve_pair(
-                &reservation.session,
-                &reservation.credit,
-                amount,
-                session_limit,
-            ) {
+            match try_reserve_pair(&reservation.budget, amount, session_limit) {
                 ReserveOutcome::Reserved => Some(true),
                 // The bottleneck switched between session and global while we registered.
                 ReserveOutcome::SessionFull if !wait_session => None,
@@ -473,8 +573,8 @@ async fn reserve_budget(
 impl Drop for BudgetedBytes {
     fn drop(&mut self) {
         if self.len > 0 {
-            let drained = self.session.release(self.len);
-            self.credit.release(self.len, drained);
+            let drained = self.budget.session.release(self.len);
+            self.budget.credit.release(self.len, drained);
         }
     }
 }
@@ -503,19 +603,18 @@ struct Session {
     queue_taken: AtomicBool,
     has_stream: AtomicBool,
     created_at: tokio::time::Instant,
-    buffered_bytes: Arc<ByteBudget>,
-    credit: Arc<SessionCredit>,
+    budget: Arc<SessionBudget>,
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.credit.drain_local();
+        self.budget.credit.drain_local();
     }
 }
 
 impl Settings {
     fn session(self: &Arc<Self>, id: &str) -> Option<Arc<Session>> {
-        let shard = &self.store.sessions[session_shard_index(id)];
+        let shard = &self.store.sessions[session_shard_index(id)].0;
         // Fast path: existing packet-up session under shared read lock.
         if let Some(session) = shard.read().unwrap().get(id) {
             return Some(session.clone());
@@ -544,8 +643,7 @@ impl Settings {
             queue_taken: AtomicBool::new(false),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(ByteBudget::new()),
-            credit: Arc::new(SessionCredit::new(self.store.budget.clone())),
+            budget: Arc::new(SessionBudget::new(self.store.budget.clone())),
         });
         sessions.insert(id.to_owned(), session.clone());
         drop(sessions);
@@ -577,7 +675,7 @@ impl Settings {
                 for shard in &store.sessions {
                     expired.clear();
                     {
-                        let sessions = shard.read().unwrap();
+                        let sessions = shard.0.read().unwrap();
                         for (id, session) in sessions.iter() {
                             if !session.queue_taken.load(Acquire)
                                 && now.duration_since(session.created_at) >= SESSION_TTL
@@ -589,7 +687,7 @@ impl Settings {
                     if expired.is_empty() {
                         continue;
                     }
-                    let mut sessions = shard.write().unwrap();
+                    let mut sessions = shard.0.write().unwrap();
                     let mut removed = 0usize;
                     for id in expired.drain(..) {
                         let expired_now = sessions.get(&id).is_some_and(|session| {
@@ -630,7 +728,7 @@ impl Settings {
     }
 
     fn forget(&self, id: &str, session: &Arc<Session>) {
-        let shard = &self.store.sessions[session_shard_index(id)];
+        let shard = &self.store.sessions[session_shard_index(id)].0;
         let mut sessions = shard.write().unwrap();
         if sessions
             .get(id)
@@ -686,16 +784,17 @@ fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
         config
     };
     if !active_config.host.is_empty() {
-        let host = request.uri.authority().cloned().or_else(|| {
+        let host_ok = if let Some(authority) = request.uri.authority() {
+            authority.host().eq_ignore_ascii_case(&active_config.host)
+        } else {
             request
                 .headers
-                .get(HOST)?
-                .to_str()
-                .ok()?
-                .parse::<Authority>()
-                .ok()
-        });
-        if !host.is_some_and(|host| host.host().eq_ignore_ascii_case(&active_config.host)) {
+                .get(HOST)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<Authority>().ok())
+                .is_some_and(|authority| authority.host().eq_ignore_ascii_case(&active_config.host))
+        };
+        if !host_ok {
             return Refuse(StatusCode::NOT_FOUND);
         }
     }
@@ -817,11 +916,9 @@ enum Reader {
 impl Reader {
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         match self {
-            Self::H2(body, received, _, window) => match ready!(body.poll_data(cx)) {
+            Self::H2(body, received, _, _) => match ready!(body.poll_data(cx)) {
                 Some(Ok(data)) => {
                     received.add(data.len());
-                    // The caller holds one such chunk at a time.
-                    let _ = window.release(body.flow_control(), data.len(), received.window());
                     Poll::Ready(Some(Ok(data)))
                 }
                 Some(Err(error)) => Poll::Ready(Some(Err(io::Error::other(error)))),
@@ -844,6 +941,14 @@ impl Reader {
             }),
         }
     }
+
+    fn consumed(&mut self, bytes: usize) {
+        if bytes != 0
+            && let Self::H2(body, received, _, window) = self
+        {
+            let _ = window.release(body.flow_control(), bytes, received.window());
+        }
+    }
 }
 
 /// A stream-up body; its request is answered until this is dropped.
@@ -852,46 +957,199 @@ struct Upload {
     _done: oneshot::Sender<()>,
 }
 
+/// Out-of-order `packet-up` reorder buffer.
+/// Stores packets with `seq - next < limit` in a `VecDeque` sliding window
+/// (`index = seq - next`) and spills sparse far-ahead sequences into a lazy
+/// `BTreeMap` overflow so common bursts avoid tree-node allocations.
+struct EarlyPackets {
+    window: VecDeque<Option<BudgetedBytes>>,
+    overflow: Option<Box<BTreeMap<u64, BudgetedBytes>>>,
+    count: usize,
+}
+
+impl EarlyPackets {
+    fn new() -> Self {
+        Self {
+            window: VecDeque::new(),
+            overflow: None,
+            count: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.count
+    }
+
+    fn insert(&mut self, next: u64, limit: usize, seq: u64, data: BudgetedBytes) {
+        debug_assert!(seq > next);
+        if let Some(offset) = usize::try_from(seq - next)
+            .ok()
+            .filter(|&offset| offset < limit)
+        {
+            if self.window.len() <= offset {
+                self.window.resize_with(offset + 1, || None);
+            }
+            if self.window[offset].replace(data).is_none() {
+                self.count += 1;
+            }
+        } else {
+            let map = self
+                .overflow
+                .get_or_insert_with(|| Box::new(BTreeMap::new()));
+            if map.insert(seq, data).is_none() {
+                self.count += 1;
+            }
+        }
+    }
+
+    fn promote_into_window(&mut self, new_next: u64, limit: usize) {
+        if limit == 0 {
+            return;
+        }
+        if let Some(map) = self.overflow.as_mut()
+            && let Some(entered) = new_next.checked_add((limit - 1) as u64)
+            && let Some(pkt) = map.remove(&entered)
+        {
+            let offset = limit - 1;
+            if self.window.len() <= offset {
+                self.window.resize_with(offset + 1, || None);
+            }
+            debug_assert!(self.window[offset].is_none());
+            self.window[offset] = Some(pkt);
+            if map.is_empty() {
+                self.overflow = None;
+            }
+        }
+    }
+
+    fn pop_next(&mut self, next: u64, limit: usize) -> Option<BudgetedBytes> {
+        if self.count == 0 {
+            return None;
+        }
+        if limit > 0 {
+            if self.window.front().is_some_and(Option::is_some) {
+                let pkt = self.window.pop_front().flatten();
+                self.count -= 1;
+                if self.count == 0 {
+                    self.window.clear();
+                    self.overflow = None;
+                } else {
+                    self.promote_into_window(next.wrapping_add(1), limit);
+                }
+                return pkt;
+            }
+            return None;
+        }
+        if let Some(map) = self.overflow.as_mut()
+            && let Some(pkt) = map.remove(&next)
+        {
+            self.count -= 1;
+            if map.is_empty() {
+                self.overflow = None;
+            }
+            return Some(pkt);
+        }
+        None
+    }
+
+    fn advance_on_direct(&mut self, next: u64, limit: usize) {
+        if self.count == 0 {
+            return;
+        }
+        debug_assert!(self.window.front().is_none_or(Option::is_none));
+        self.window.pop_front();
+        self.promote_into_window(next.wrapping_add(1), limit);
+    }
+}
+
 /// Reassembles packet uploads in sequence order, or follows a stream-up body.
 struct Queue {
     packets: mpsc::Receiver<Packet>,
-    early: BTreeMap<u64, BudgetedBytes>,
+    early: EarlyPackets,
     next: u64,
     limit: usize,
+    /// Multi-chunk packet currently draining chunk-by-chunk into `Stream`.
+    current: Option<BudgetedBytes>,
     stream: Option<Upload>,
 }
 
 impl Queue {
+    fn new(packets: mpsc::Receiver<Packet>, limit: usize) -> Self {
+        Self {
+            packets,
+            early: EarlyPackets::new(),
+            next: 0,
+            limit,
+            current: None,
+            stream: None,
+        }
+    }
+
+    fn consumed(&mut self, bytes: usize) {
+        if let Some(stream) = &mut self.stream {
+            stream.body.consumed(bytes);
+        }
+    }
+
+    fn take_chunk_from_packet(&mut self, mut budgeted: BudgetedBytes) -> Option<Bytes> {
+        match std::mem::replace(&mut budgeted.data, PacketData::Empty) {
+            PacketData::Empty => None,
+            PacketData::Single(bytes) => {
+                drop(budgeted);
+                (!bytes.is_empty()).then_some(bytes)
+            }
+            PacketData::Chunks(mut chunks) => {
+                while let Some(chunk) = chunks.pop_front() {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if chunks.is_empty() {
+                        drop(budgeted);
+                    } else {
+                        let remaining = budgeted.len.saturating_sub(chunk.len());
+                        budgeted.release_excess(remaining);
+                        budgeted.data = PacketData::Chunks(chunks);
+                        self.current = Some(budgeted);
+                    }
+                    return Some(chunk);
+                }
+                None
+            }
+        }
+    }
+
     fn poll_data(&mut self, cx: &mut Context<'_>) -> Poll<Option<io::Result<Bytes>>> {
         loop {
+            if let Some(budgeted) = self.current.take()
+                && let Some(chunk) = self.take_chunk_from_packet(budgeted)
+            {
+                return Poll::Ready(Some(Ok(chunk)));
+            }
             if let Some(stream) = &mut self.stream {
                 return stream.body.poll_data(cx);
             }
-            if let Some(mut budgeted) = self.early.remove(&self.next) {
+            if let Some(budgeted) = self.early.pop_next(self.next, self.limit) {
                 self.next += 1;
-                let data = std::mem::take(&mut budgeted.bytes);
-                drop(budgeted);
-                if data.is_empty() {
-                    continue;
+                if let Some(chunk) = self.take_chunk_from_packet(budgeted) {
+                    return Poll::Ready(Some(Ok(chunk)));
                 }
-                return Poll::Ready(Some(Ok(data)));
+                continue;
             }
             if self.early.len() > self.limit {
                 return Poll::Ready(Some(Err(io::Error::other("packet queue is too large"))));
             }
             match ready!(self.packets.poll_recv(cx)) {
-                Some(Packet::Data(seq, mut data)) => {
+                Some(Packet::Data(seq, data)) => {
                     if seq == self.next {
+                        self.early.advance_on_direct(self.next, self.limit);
                         self.next += 1;
-                        let bytes = std::mem::take(&mut data.bytes);
-                        drop(data);
-                        if bytes.is_empty() {
-                            continue;
+                        if let Some(chunk) = self.take_chunk_from_packet(data) {
+                            return Poll::Ready(Some(Ok(chunk)));
                         }
-                        return Poll::Ready(Some(Ok(bytes)));
+                        continue;
                     }
                     if seq > self.next {
-                        self.early.insert(seq, data);
+                        self.early.insert(self.next, self.limit, seq, data);
                     }
                 }
                 Some(Packet::Stream(upload)) => self.stream = Some(upload),
@@ -906,9 +1164,253 @@ enum Source {
     Queue(Box<Queue>),
 }
 
+impl Source {
+    fn tracks_flow_control(&self) -> bool {
+        match self {
+            Self::Body(Reader::H2(..)) => true,
+            Self::Queue(queue) => {
+                matches!(&queue.stream, Some(upload) if matches!(upload.body, Reader::H2(..)))
+            }
+            _ => false,
+        }
+    }
+
+    fn consumed(&mut self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        match self {
+            Self::Body(body) => body.consumed(bytes),
+            Self::Queue(queue) => queue.consumed(bytes),
+        }
+    }
+}
+
+/// How often a silent HTTP/3 response is probed.
+const PROBE: Duration = Duration::from_secs(15);
+
+type H3Send = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
+
+enum H3SendState {
+    Idle(H3Send),
+    /// A real `poll_write` chunk is in flight; the writer owns `fut`'s waker.
+    Sending,
+    /// An idle abandonment probe (`send_data(Bytes::new())`) is in flight.
+    Probing,
+    Finishing,
+    Closed,
+}
+
+async fn drive_h3_send(
+    mut send: H3Send,
+    data: Option<Bytes>,
+) -> (H3Send, Result<(), h3::error::StreamError>) {
+    let res = match data {
+        Some(buf) => send.send_data(buf).await,
+        None => send.finish().await,
+    };
+    (send, res)
+}
+
+struct H3Sink {
+    state: H3SendState,
+    fut: ReusableBoxFuture<'static, (H3Send, Result<(), h3::error::StreamError>)>,
+    /// Lazily-created 15s abandonment probe timer for `Source::Queue` tunnels.
+    probe: Option<Pin<Box<tokio::time::Sleep>>>,
+    /// Set on every write so `poll_gone` postpones probing without calling
+    /// `Instant::now()` on each chunk.
+    wrote_since_probe: bool,
+}
+
+impl H3Sink {
+    fn new(send: H3Send) -> Self {
+        Self {
+            state: H3SendState::Idle(send),
+            fut: ReusableBoxFuture::new(std::future::pending()),
+            probe: None,
+            wrote_since_probe: false,
+        }
+    }
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.state {
+            H3SendState::Idle(_) => Poll::Ready(Ok(())),
+            H3SendState::Sending | H3SendState::Probing => match self.fut.poll(cx) {
+                Poll::Ready((send, Ok(()))) => {
+                    self.state = H3SendState::Idle(send);
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready((_, Err(err))) => {
+                    self.state = H3SendState::Closed;
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+                Poll::Pending => {
+                    self.state = H3SendState::Sending;
+                    Poll::Pending
+                }
+            },
+            H3SendState::Finishing | H3SendState::Closed => {
+                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+            }
+        }
+    }
+
+    fn start_send(&mut self, cx: &mut Context<'_>, data: Bytes) -> io::Result<()> {
+        let send = match std::mem::replace(&mut self.state, H3SendState::Closed) {
+            H3SendState::Idle(send) => send,
+            _ => unreachable!(),
+        };
+        self.wrote_since_probe = true;
+        self.fut.set(drive_h3_send(send, Some(data)));
+        match self.fut.poll(cx) {
+            Poll::Ready((send, Ok(()))) => {
+                self.state = H3SendState::Idle(send);
+                Ok(())
+            }
+            Poll::Ready((_, Err(err))) => {
+                self.state = H3SendState::Closed;
+                Err(io::Error::other(err))
+            }
+            Poll::Pending => {
+                self.state = H3SendState::Sending;
+                Ok(())
+            }
+        }
+    }
+
+    fn poll_gone(&mut self, cx: &mut Context<'_>) -> bool {
+        match &self.state {
+            H3SendState::Closed => true,
+            H3SendState::Sending | H3SendState::Finishing => false,
+            H3SendState::Probing => match self.fut.poll(cx) {
+                Poll::Ready((send, Ok(()))) => {
+                    self.state = H3SendState::Idle(send);
+                    self.wrote_since_probe = false;
+                    let next = tokio::time::Instant::now() + PROBE;
+                    let probe = self
+                        .probe
+                        .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(next)));
+                    probe.as_mut().reset(next);
+                    let _ = probe.as_mut().poll(cx);
+                    false
+                }
+                Poll::Ready((_, Err(_))) => {
+                    self.state = H3SendState::Closed;
+                    true
+                }
+                Poll::Pending => false,
+            },
+            H3SendState::Idle(_) => {
+                let Some(probe) = &mut self.probe else {
+                    let mut sleep = Box::pin(tokio::time::sleep(PROBE));
+                    self.wrote_since_probe = false;
+                    let _ = sleep.as_mut().poll(cx);
+                    self.probe = Some(sleep);
+                    return false;
+                };
+                if probe.as_mut().poll(cx).is_pending() {
+                    return false;
+                }
+                if self.wrote_since_probe {
+                    self.wrote_since_probe = false;
+                    probe.as_mut().reset(tokio::time::Instant::now() + PROBE);
+                    let _ = probe.as_mut().poll(cx);
+                    return false;
+                }
+                // h3 does not report a cancelled request until something is written, and
+                // a tunnel whose client left must not wait for its origin to speak.
+                let send = match std::mem::replace(&mut self.state, H3SendState::Closed) {
+                    H3SendState::Idle(send) => send,
+                    _ => unreachable!(),
+                };
+                self.fut.set(drive_h3_send(send, Some(Bytes::new())));
+                match self.fut.poll(cx) {
+                    Poll::Ready((send, Ok(()))) => {
+                        self.state = H3SendState::Idle(send);
+                        probe.as_mut().reset(tokio::time::Instant::now() + PROBE);
+                        let _ = probe.as_mut().poll(cx);
+                        false
+                    }
+                    Poll::Ready((_, Err(_))) => {
+                        self.state = H3SendState::Closed;
+                        true
+                    }
+                    Poll::Pending => {
+                        self.state = H3SendState::Probing;
+                        false
+                    }
+                }
+            }
+        }
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &self.state {
+            H3SendState::Sending | H3SendState::Probing => {
+                let (send, res) = ready!(self.fut.poll(cx));
+                match res {
+                    Ok(()) => {
+                        self.state = H3SendState::Idle(send);
+                        Poll::Ready(Ok(()))
+                    }
+                    Err(err) => {
+                        self.state = H3SendState::Closed;
+                        Poll::Ready(Err(io::Error::other(err)))
+                    }
+                }
+            }
+            H3SendState::Finishing => {
+                let (_send, res) = ready!(self.fut.poll(cx));
+                self.state = H3SendState::Closed;
+                match res {
+                    Ok(()) => Poll::Ready(Ok(())),
+                    Err(err) => Poll::Ready(Err(io::Error::other(err))),
+                }
+            }
+            H3SendState::Idle(_) | H3SendState::Closed => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            match &self.state {
+                H3SendState::Sending | H3SendState::Probing => {
+                    let (send, res) = ready!(self.fut.poll(cx));
+                    match res {
+                        Ok(()) => self.state = H3SendState::Idle(send),
+                        Err(err) => {
+                            self.state = H3SendState::Closed;
+                            return Poll::Ready(Err(io::Error::other(err)));
+                        }
+                    }
+                }
+                H3SendState::Idle(_) => {
+                    let send = match std::mem::replace(&mut self.state, H3SendState::Closed) {
+                        H3SendState::Idle(send) => send,
+                        _ => unreachable!(),
+                    };
+                    self.fut.set(drive_h3_send(send, None));
+                    self.state = H3SendState::Finishing;
+                }
+                H3SendState::Finishing => {
+                    let (_send, res) = ready!(self.fut.poll(cx));
+                    self.state = H3SendState::Closed;
+                    return match res {
+                        Ok(()) => Poll::Ready(Ok(())),
+                        Err(err) => Poll::Ready(Err(io::Error::other(err))),
+                    };
+                }
+                H3SendState::Closed => return Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
 enum Sink {
     H2(SendStream<Bytes>),
-    /// An HTTP/1.1 or HTTP/3 response body channel, and word that it was dropped.
+    /// Direct HTTP/3 response stream without an intermediate channel or relay task.
+    H3(Box<H3Sink>),
+    /// An HTTP/1.1 response body channel, and word that it was dropped.
     Channel(Option<PollSender<Bytes>>, oneshot::Receiver<()>),
 }
 
@@ -959,6 +1461,7 @@ impl Stream {
     fn poll_gone(&mut self, cx: &mut Context<'_>) -> bool {
         match &mut self.sink {
             Sink::H2(send) => !self.writing && !self.closed && send.poll_reset(cx).is_ready(),
+            Sink::H3(h3) => !self.closed && h3.poll_gone(cx),
             Sink::Channel(_, gone) => Pin::new(gone).poll(cx).is_ready(),
         }
     }
@@ -966,14 +1469,72 @@ impl Stream {
     fn finish(&mut self) {
         if !self.closed {
             self.closed = true;
+            self.outgoing = BytesMut::new();
             match &mut self.sink {
                 Sink::H2(send) => {
                     let _ = send.send_data(Bytes::new(), true);
+                }
+                Sink::H3(h3) => {
+                    h3.state = H3SendState::Closed;
+                    h3.fut.set(std::future::pending());
                 }
                 Sink::Channel(sender, _) => {
                     *sender = None;
                 }
             }
+        }
+    }
+
+    fn poll_acquire_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        requested: usize,
+    ) -> Poll<io::Result<usize>> {
+        match &mut self.sink {
+            Sink::Channel(sender, _) => {
+                let Some(sender) = sender else {
+                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                };
+                match sender.poll_reserve(cx) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(requested)),
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+            Sink::H2(send) => {
+                send.reserve_capacity(requested);
+                let mut cap = send.capacity();
+                while cap == 0 {
+                    self.writing = true;
+                    match send.poll_capacity(cx) {
+                        Poll::Ready(Some(Ok(n))) => cap = n,
+                        Poll::Ready(Some(Err(error))) => {
+                            return Poll::Ready(Err(io::Error::other(error)));
+                        }
+                        Poll::Ready(None) => {
+                            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
+                self.writing = false;
+                Poll::Ready(Ok(cap.min(requested)))
+            }
+            Sink::H3(h3) => {
+                ready!(h3.poll_ready(cx))?;
+                Poll::Ready(Ok(requested))
+            }
+        }
+    }
+
+    fn send_data(&mut self, cx: &mut Context<'_>, data: Bytes) -> io::Result<()> {
+        match &mut self.sink {
+            Sink::Channel(Some(sender), _) => sender
+                .send_item(data)
+                .map_err(|_| io::ErrorKind::BrokenPipe.into()),
+            Sink::Channel(None, _) => Err(io::ErrorKind::BrokenPipe.into()),
+            Sink::H2(send) => send.send_data(data, false).map_err(io::Error::other),
+            Sink::H3(h3) => h3.start_send(cx, data),
         }
     }
 }
@@ -1027,10 +1588,14 @@ impl AsyncRead for Stream {
                 }
             }
         }
+        let mut consumed = 0usize;
         loop {
             let length = self.pending.len().min(buffer.remaining());
             buffer.put_slice(&self.pending[..length]);
             self.pending.advance(length);
+            if self.source.tracks_flow_control() {
+                consumed += length;
+            }
             // Fill the rest from chunks that have already arrived, so the target
             // gets one large write instead of one per DATA frame.
             if buffer.remaining() == 0 {
@@ -1049,6 +1614,7 @@ impl AsyncRead for Stream {
                 Poll::Pending => break,
             }
         }
+        self.source.consumed(consumed);
         Poll::Ready(Ok(()))
     }
 }
@@ -1070,70 +1636,75 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
         let stream = &mut *self;
-        let send = match &mut stream.sink {
-            Sink::Channel(sender, _) => {
-                let Some(sender) = sender else {
-                    return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-                };
-                match sender.poll_reserve(cx) {
-                    Poll::Ready(Ok(())) => {}
-                    Poll::Ready(Err(_)) => {
-                        return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
-                    }
-                    Poll::Pending => {
-                        if stream.outgoing.capacity() != 0 {
-                            stream.outgoing = BytesMut::new();
-                        }
-                        return Poll::Pending;
-                    }
-                }
-                let length = buffer.len().min(CHUNK);
-                ensure_outgoing_slab(&mut stream.outgoing, length);
-                stream.outgoing.extend_from_slice(&buffer[..length]);
-                sender
-                    .send_item(stream.outgoing.split().freeze())
-                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
-                return Poll::Ready(Ok(length));
-            }
-            Sink::H2(send) => send,
-        };
-        let requested = buffer.len().min(CHUNK);
-        let mut cap = send.capacity();
-        if cap < requested {
-            send.reserve_capacity(requested);
-            cap = send.capacity();
-        }
-        while cap == 0 {
-            stream.writing = true;
-            match send.poll_capacity(cx) {
-                Poll::Ready(Some(Ok(n))) => cap = n,
-                Poll::Ready(Some(Err(error))) => return Poll::Ready(Err(io::Error::other(error))),
-                Poll::Ready(None) => return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
-                Poll::Pending => {
-                    if stream.outgoing.capacity() != 0 {
-                        stream.outgoing = BytesMut::new();
-                    }
-                    return Poll::Pending;
-                }
-            }
-        }
-        stream.writing = false;
-        let length = cap.min(requested);
+        let length = ready!(stream.poll_acquire_write(cx, buffer.len().min(CHUNK)))?;
         ensure_outgoing_slab(&mut stream.outgoing, length);
         stream.outgoing.extend_from_slice(&buffer[..length]);
-        send.send_data(stream.outgoing.split().freeze(), false)
-            .map_err(io::Error::other)?;
+        let data = stream.outgoing.split().freeze();
+        stream.send_data(cx, data)?;
         Poll::Ready(Ok(length))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Queued frames are driven independently by the HTTP/2 connection or response body task.
-        Poll::Ready(Ok(()))
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut requested = 0usize;
+        for slice in bufs {
+            requested = requested.saturating_add(slice.len()).min(CHUNK);
+            if requested == CHUNK {
+                break;
+            }
+        }
+        if requested == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        let stream = &mut *self;
+        let length = ready!(stream.poll_acquire_write(cx, requested))?;
+        ensure_outgoing_slab(&mut stream.outgoing, length);
+        let mut remaining = length;
+        for slice in bufs {
+            if remaining == 0 {
+                break;
+            }
+            if slice.is_empty() {
+                continue;
+            }
+            let take = slice.len().min(remaining);
+            stream.outgoing.extend_from_slice(&slice[..take]);
+            remaining -= take;
+        }
+        debug_assert_eq!(remaining, 0);
+        let data = stream.outgoing.split().freeze();
+        stream.send_data(cx, data)?;
+        Poll::Ready(Ok(length))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.finish();
-        Poll::Ready(Ok(()))
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match &mut self.sink {
+            Sink::H3(h3) => h3.poll_flush(cx),
+            // Queued frames are driven independently by the HTTP/2 connection or response body task.
+            Sink::H2(_) | Sink::Channel(_, _) => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let stream = &mut *self;
+        stream.outgoing = BytesMut::new();
+        match &mut stream.sink {
+            Sink::H3(h3) => {
+                stream.closed = true;
+                h3.poll_shutdown(cx)
+            }
+            Sink::H2(_) | Sink::Channel(_, _) => {
+                stream.finish();
+                Poll::Ready(Ok(()))
+            }
+        }
     }
 }
 
@@ -1145,21 +1716,15 @@ impl Drop for Stream {
 
 fn download_source(
     settings: &Arc<Settings>,
-    body: Reader,
+    body: Option<Reader>,
     session: Option<(String, Arc<Session>)>,
 ) -> Option<(Source, Option<Forget>)> {
     let Some((id, session)) = session else {
-        return Some((Source::Body(body), None));
+        return Some((Source::Body(body?), None));
     };
     let packets = session.queue.lock().unwrap().take()?;
     session.queue_taken.store(true, Release);
-    let queue = Queue {
-        packets,
-        early: BTreeMap::new(),
-        next: 0,
-        limit: settings.config.max_buffered,
-        stream: None,
-    };
+    let queue = Queue::new(packets, settings.config.max_buffered);
     let forget = Forget {
         settings: settings.clone(),
         id,
@@ -1209,23 +1774,18 @@ async fn receive_packet(
     if !reserve_budget(&mut reserved, before, session_limit, deadline).await {
         return Ok((StatusCode::TOO_MANY_REQUESTS, false));
     }
-    // Store the first non-empty body chunk zero-copy when there is no header
-    // payload; promote to `multi` only if a second chunk arrives.
-    let mut single: Option<Bytes> = None;
-    let mut multi = header_data;
+    let mut builder = PacketBuilder::new(header_data);
     let mut total_len = before;
     if wants_body {
         // Never reserve the full untrusted Content-Length upfront before bytes
-        // arrive; cap pre-allocation and incremental budget reservations to CHUNK.
+        // arrive; cap incremental budget reservations to CHUNK.
         let max_total = declared
             .map(|length| before.saturating_add(length as usize).min(config.max_post))
             .unwrap_or(config.max_post);
-        if !multi.is_empty()
-            && let Some(length) = declared
-        {
-            multi.reserve((length as usize).min(CHUNK));
-        }
         let mut body = body;
+        let deadline_sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline_sleep);
+        let mut unreleased = 0usize;
         loop {
             // Make room for at most one bounded read chunk ahead before asking
             // the transport for it, so stalled uploads with large Content-Length
@@ -1237,10 +1797,29 @@ async fn receive_packet(
                     return Ok((StatusCode::TOO_MANY_REQUESTS, false));
                 }
             }
-            let next = timeout_at(deadline, std::future::poll_fn(|cx| body.poll_data(cx))).await;
+            let next = std::future::poll_fn(|cx| match body.poll_data(cx) {
+                Poll::Ready(item) => Poll::Ready(Ok(item)),
+                Poll::Pending => {
+                    if unreleased != 0 {
+                        body.consumed(unreleased);
+                        unreleased = 0;
+                    }
+                    if deadline_sleep.as_mut().poll(cx).is_ready() {
+                        Poll::Ready(Err(()))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
             let chunk = match next {
-                Err(_) => return Ok((StatusCode::REQUEST_TIMEOUT, false)),
-                Ok(None) => break,
+                Err(()) => return Ok((StatusCode::REQUEST_TIMEOUT, false)),
+                Ok(None) => {
+                    if unreleased != 0 {
+                        body.consumed(unreleased);
+                    }
+                    break;
+                }
                 Ok(Some(Err(_))) => return Ok((StatusCode::BAD_REQUEST, false)),
                 Ok(Some(Ok(chunk))) => chunk,
             };
@@ -1262,21 +1841,14 @@ async fn receive_packet(
                     return Ok((StatusCode::TOO_MANY_REQUESTS, false));
                 }
             }
-            if total_len == 0 && single.is_none() {
-                single = Some(chunk);
-            } else {
-                if let Some(first) = single.take() {
-                    let cap = declared
-                        .map(|length| (length as usize).min(config.max_post))
-                        .unwrap_or(new_len)
-                        .min(first.len().saturating_add(CHUNK))
-                        .max(new_len);
-                    multi.reserve(cap);
-                    multi.extend_from_slice(&first);
-                }
-                multi.extend_from_slice(&chunk);
-            }
+            let chunk_len = chunk.len();
+            builder.push(chunk);
             total_len = new_len;
+            unreleased += chunk_len;
+            if unreleased >= CHUNK {
+                body.consumed(unreleased);
+                unreleased = 0;
+            }
         }
     }
     if total_len > config.max_post {
@@ -1285,10 +1857,7 @@ async fn receive_packet(
     let empty_body = total_len == before;
     reserved.release_excess(total_len);
     debug_assert_eq!(reserved.len, total_len);
-    reserved.bytes = match single {
-        Some(bytes) => bytes,
-        None => multi.into(),
-    };
+    reserved.data = builder.finish();
     // Xray holds up to scMaxBufferedPosts packets per session and blocks the POST
     // when the queue is full; wait for the tunnel to drain instead of failing it.
     if session.has_stream.load(Relaxed)
@@ -1348,8 +1917,9 @@ pub fn server_builder() -> h2::server::Builder {
         .max_concurrent_streams(250)
         .max_header_list_size(16 * 1024)
         .max_frame_size(64 * 1024)
-        // A 64 KiB DATA frame per write; 128 KiB cost memory for no gain.
-        .max_send_buffer_size(64 * 1024);
+        // Double-buffered (2 * CHUNK) so a second 64 KiB write pipelines
+        // without hitting Poll::Pending while the first flushes.
+        .max_send_buffer_size(128 * 1024);
     builder
 }
 
@@ -1491,119 +2061,185 @@ where
             _ = tokio::time::sleep(IDLE), if requests.is_empty() => return Ok(()),
         };
         let Some(request) = request else { break };
-        let (request, reply) = request?;
-        let (parts, body) = request.into_parts();
-        let forwarded = crate::ws::forwarded_client_ip(&parts.headers, trusted);
-        let action = action(settings, &parts);
-        let (settings, handle) = (settings.clone(), handle.clone());
-        let received = received.clone();
-        let guard = received.track_stream();
-        let mut body = body;
-        let window = bdp::StreamWindow::open(body.flow_control(), &received);
-        requests.spawn(async move {
-            let tunnel = |stream| handle(stream, forwarded);
-            // A peer can cancel a single stream while the HTTP/2 connection stays open.
-            if let Err(error) = h2_request(
-                settings,
-                parts,
-                Reader::H2(body, received, guard, window),
-                reply,
-                action,
-                tunnel,
-            )
-            .await
-            {
-                crate::log::emit(
-                    crate::log::session_level(&error),
-                    "transport/internet/splithttp",
-                    &format!("request failed: {error:#}"),
-                );
+        let (request, mut reply) = request?;
+        let (parts, mut body) = request.into_parts();
+        match action(settings, &parts) {
+            Action::Refuse(code) => {
+                if let Err(error) = send_h2_refuse(&settings.config, &parts, &mut reply, code) {
+                    crate::log::emit(
+                        crate::log::session_level(&error),
+                        "transport/internet/splithttp",
+                        &format!("request failed: {error:#}"),
+                    );
+                }
             }
-        });
+            Action::Preflight => {
+                if let Err(error) =
+                    send_h2_refuse(&settings.config, &parts, &mut reply, StatusCode::OK)
+                {
+                    crate::log::emit(
+                        crate::log::session_level(&error),
+                        "transport/internet/splithttp",
+                        &format!("request failed: {error:#}"),
+                    );
+                }
+            }
+            Action::Packet(session, seq) => {
+                let settings = settings.clone();
+                let received = received.clone();
+                let guard = received.track_stream();
+                let window = bdp::StreamWindow::open(body.flow_control(), &received);
+                let reader = Reader::H2(body, received, guard, window);
+                requests.spawn(async move {
+                    // A peer can cancel a single stream while the HTTP/2 connection stays open.
+                    if let Err(error) =
+                        h2_packet_request(settings, parts, reader, reply, session, seq).await
+                    {
+                        crate::log::emit(
+                            crate::log::session_level(&error),
+                            "transport/internet/splithttp",
+                            &format!("request failed: {error:#}"),
+                        );
+                    }
+                });
+            }
+            Action::StreamUp(session, keepalive) => {
+                let settings = settings.clone();
+                let received = received.clone();
+                let guard = received.track_stream();
+                let window = bdp::StreamWindow::open(body.flow_control(), &received);
+                let reader = Reader::H2(body, received, guard, window);
+                requests.spawn(async move {
+                    if let Err(error) =
+                        h2_stream_up_request(settings, parts, reader, reply, session, keepalive)
+                            .await
+                    {
+                        crate::log::emit(
+                            crate::log::session_level(&error),
+                            "transport/internet/splithttp",
+                            &format!("request failed: {error:#}"),
+                        );
+                    }
+                });
+            }
+            Action::Download(session) => {
+                let forwarded = crate::ws::forwarded_client_ip(&parts.headers, trusted);
+                let reader = if session.is_none() {
+                    let received = received.clone();
+                    let guard = received.track_stream();
+                    let window = bdp::StreamWindow::open(body.flow_control(), &received);
+                    Some(Reader::H2(body, received, guard, window))
+                } else {
+                    None
+                };
+                let (settings, handle) = (settings.clone(), handle.clone());
+                requests.spawn(async move {
+                    let tunnel = |stream| handle(stream, forwarded);
+                    if let Err(error) =
+                        h2_download_request(settings, parts, reader, reply, session, tunnel).await
+                    {
+                        crate::log::emit(
+                            crate::log::session_level(&error),
+                            "transport/internet/splithttp",
+                            &format!("request failed: {error:#}"),
+                        );
+                    }
+                });
+            }
+        }
     }
     Ok(())
 }
 
-async fn h2_request<R: Future<Output = Result<()>>>(
+fn send_h2_refuse(
+    config: &Config,
+    parts: &Parts,
+    reply: &mut SendResponse<Bytes>,
+    code: StatusCode,
+) -> Result<()> {
+    // Xray answers a foreign host or path with a bare 404, before any header.
+    let builder = if code == StatusCode::NOT_FOUND {
+        Response::builder().status(code)
+    } else {
+        base_headers(config, parts, code)
+    };
+    reply
+        .send_response(builder.body(())?, true)
+        .map(drop)
+        .map_err(anyhow::Error::from)
+}
+
+async fn h2_packet_request(
     settings: Arc<Settings>,
     parts: Parts,
     body: Reader,
     mut reply: SendResponse<Bytes>,
-    action: Action,
+    session: Arc<Session>,
+    seq: u64,
+) -> Result<()> {
+    let config = &settings.config;
+    let declared = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok()?.parse().ok());
+    let (code, uncached) =
+        receive_packet(config, &parts.headers, declared, body, &session, seq).await?;
+    let mut response = base_headers(config, &parts, code);
+    if uncached {
+        response = response.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    reply.send_response(response.body(())?, true)?;
+    Ok(())
+}
+
+async fn h2_stream_up_request(
+    settings: Arc<Settings>,
+    parts: Parts,
+    body: Reader,
+    mut reply: SendResponse<Bytes>,
+    session: Arc<Session>,
+    keepalive: bool,
+) -> Result<()> {
+    let config = &settings.config;
+    let Some(finished) = offer_stream(body, &session).await else {
+        return send_h2_refuse(config, &parts, &mut reply, StatusCode::CONFLICT);
+    };
+    let response = unbuffered(base_headers(config, &parts, StatusCode::OK)).body(())?;
+    let mut send = reply.send_response(response, false)?;
+    keep_answering(config, finished, keepalive, |padding| {
+        std::future::ready(send.send_data(padding, false).is_ok())
+    })
+    .await;
+    let _ = send.send_data(Bytes::new(), true);
+    Ok(())
+}
+
+async fn h2_download_request<R: Future<Output = Result<()>>>(
+    settings: Arc<Settings>,
+    parts: Parts,
+    body: Option<Reader>,
+    mut reply: SendResponse<Bytes>,
+    session: Option<(String, Arc<Session>)>,
     tunnel: impl FnOnce(Stream) -> R,
 ) -> Result<()> {
     let config = &settings.config;
-    let status = |status| base_headers(config, &parts, status);
-    let mut refuse = |code| {
-        // Xray answers a foreign host or path with a bare 404, before any header.
-        let builder = if code == StatusCode::NOT_FOUND {
-            Response::builder().status(code)
-        } else {
-            status(code)
-        };
-        reply
-            .send_response(builder.body(())?, true)
-            .map(drop)
-            .map_err(anyhow::Error::from)
+    let Ok(_slot) = settings.store.slots.clone().try_acquire_owned() else {
+        return send_h2_refuse(config, &parts, &mut reply, StatusCode::SERVICE_UNAVAILABLE);
     };
-    match action {
-        Action::Refuse(code) => refuse(code),
-        Action::Preflight => refuse(StatusCode::OK),
-        Action::Packet(session, seq) => {
-            let declared = parts
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok()?.parse().ok());
-            // Boxed, as the other cold branch below: the task of every download
-            // would otherwise be as large as the largest branch.
-            let (code, uncached) = Box::pin(receive_packet(
-                config,
-                &parts.headers,
-                declared,
-                body,
-                &session,
-                seq,
-            ))
-            .await?;
-            let mut response = status(code);
-            if uncached {
-                response = response.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            }
-            reply.send_response(response.body(())?, true)?;
-            Ok(())
-        }
-        Action::StreamUp(session, keepalive) => {
-            let Some(finished) = Box::pin(offer_stream(body, &session)).await else {
-                return refuse(StatusCode::CONFLICT);
-            };
-            let response = unbuffered(status(StatusCode::OK)).body(())?;
-            let mut send = reply.send_response(response, false)?;
-            Box::pin(keep_answering(config, finished, keepalive, |padding| {
-                std::future::ready(send.send_data(padding, false).is_ok())
-            }))
-            .await;
-            let _ = send.send_data(Bytes::new(), true);
-            Ok(())
-        }
-        Action::Download(session) => {
-            let Ok(_slot) = settings.store.slots.clone().try_acquire_owned() else {
-                return refuse(StatusCode::SERVICE_UNAVAILABLE);
-            };
-            let Some((source, _forget)) = download_source(&settings, body, session) else {
-                return refuse(StatusCode::CONFLICT);
-            };
-            let response = download_headers(config, status(StatusCode::OK)).body(())?;
-            let send = reply.send_response(response, false)?;
-            if let Err(error) = tunnel(Stream::new(source, Sink::H2(send))).await {
-                crate::log::emit(
-                    crate::log::session_level(&error),
-                    "transport/internet/splithttp",
-                    &format!("session rejected or closed: {error:#}"),
-                );
-            }
-            Ok(())
-        }
+    let Some((source, _forget)) = download_source(&settings, body, session) else {
+        return send_h2_refuse(config, &parts, &mut reply, StatusCode::CONFLICT);
+    };
+    let response =
+        download_headers(config, base_headers(config, &parts, StatusCode::OK)).body(())?;
+    let send = reply.send_response(response, false)?;
+    if let Err(error) = tunnel(Stream::new(source, Sink::H2(send))).await {
+        crate::log::emit(
+            crate::log::session_level(&error),
+            "transport/internet/splithttp",
+            &format!("session rejected or closed: {error:#}"),
+        );
     }
+    Ok(())
 }
 
 fn header_limit(config: &Config) -> usize {
@@ -1686,7 +2322,7 @@ where
     Ok(())
 }
 
-/// Answers a request whose response body the caller sends on: HTTP/1.1 and 3.
+/// Answers an HTTP/1.1 request whose response body hyper drives via [`Reply`].
 async fn piped_request<F, R>(
     settings: Arc<Settings>,
     parts: Parts,
@@ -1754,7 +2390,7 @@ where
             let Ok(slot) = settings.store.slots.clone().try_acquire_owned() else {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE);
             };
-            let Some((source, forget)) = download_source(&settings, body, session) else {
+            let Some((source, forget)) = download_source(&settings, Some(body), session) else {
                 return refuse(StatusCode::CONFLICT);
             };
             let response = download_headers(config, status(StatusCode::OK));
@@ -1777,11 +2413,6 @@ where
         }
     }
 }
-
-/// How often a silent HTTP/3 response is probed.
-const PROBE: Duration = Duration::from_secs(15);
-
-type H3Send = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 /// Serves one QUIC connection.
 pub async fn serve_h3<F, R>(
@@ -1813,26 +2444,7 @@ where
         };
         let (settings, trusted, handle) = (settings.clone(), Arc::clone(&trusted), handle.clone());
         requests.spawn(async move {
-            let served = async {
-                let (request, stream) = resolver.resolve_request().await?;
-                let (parts, ()) = request.into_parts();
-                let forwarded = crate::ws::forwarded_client_ip(&parts.headers, &trusted);
-                let action = action(&settings, &parts);
-                let declared = parts
-                    .headers
-                    .get(http::header::CONTENT_LENGTH)
-                    .and_then(|value| value.to_str().ok()?.parse().ok());
-                let (mut send, receive) = stream.split();
-                let tunnel = move |stream| handle(stream, forwarded);
-                let body = Reader::H3(receive);
-                let response =
-                    piped_request(settings, parts, declared, body, action, tunnel).await?;
-                let (head, reply) = response.into_parts();
-                send.send_response(Response::from_parts(head, ())).await?;
-                h3_body(send, reply).await
-            };
-            let served: Result<()> = served.await;
-            if let Err(error) = served {
+            if let Err(error) = h3_request(resolver, settings, trusted, handle).await {
                 crate::log::emit(
                     crate::log::session_level(&error),
                     "transport/internet/splithttp",
@@ -1843,47 +2455,120 @@ where
     }
 }
 
-async fn h3_body(mut send: H3Send, mut reply: Reply) -> Result<()> {
-    if reply.is_end_stream() {
-        send.finish().await?;
-        return Ok(());
-    }
-    let probe = tokio::time::sleep(PROBE);
-    tokio::pin!(probe);
-    let mut last_activity = tokio::time::Instant::now();
-    loop {
-        tokio::select! {
-            biased;
-            frame = std::future::poll_fn(|cx| Pin::new(&mut reply).poll_frame(cx)) => {
-                match frame {
-                    Some(frame) => {
-                        if let Ok(data) = frame?.into_data() {
-                            send.send_data(data).await?;
-                            last_activity = tokio::time::Instant::now();
+async fn h3_request<F, R>(
+    resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    settings: Arc<Settings>,
+    trusted: Arc<[String]>,
+    handle: F,
+) -> Result<()>
+where
+    F: Fn(Stream, Option<IpAddr>) -> R,
+    R: Future<Output = Result<()>>,
+{
+    let (request, stream) = resolver.resolve_request().await?;
+    let (parts, ()) = request.into_parts();
+    let action = action(&settings, &parts);
+    let (mut send, receive) = stream.split();
+    let config = &settings.config;
+    let status = |code| base_headers(config, &parts, code);
+    match action {
+        Action::Refuse(code) => {
+            let builder = if code == StatusCode::NOT_FOUND {
+                Response::builder().status(code)
+            } else {
+                status(code)
+            };
+            send.send_response(builder.body(())?).await?;
+            send.finish().await?;
+            Ok(())
+        }
+        Action::Preflight => {
+            send.send_response(status(StatusCode::OK).body(())?).await?;
+            send.finish().await?;
+            Ok(())
+        }
+        Action::Packet(session, seq) => {
+            let declared = parts
+                .headers
+                .get(http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()?.parse().ok());
+            let (code, uncached) = Box::pin(receive_packet(
+                config,
+                &parts.headers,
+                declared,
+                Reader::H3(receive),
+                &session,
+                seq,
+            ))
+            .await?;
+            let mut response = status(code);
+            if uncached {
+                response = response.header(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            }
+            send.send_response(response.body(())?).await?;
+            send.finish().await?;
+            Ok(())
+        }
+        Action::StreamUp(session, keepalive) => {
+            let Some(mut finished) = Box::pin(offer_stream(Reader::H3(receive), &session)).await
+            else {
+                send.send_response(status(StatusCode::CONFLICT).body(())?)
+                    .await?;
+                send.finish().await?;
+                return Ok(());
+            };
+            let response = unbuffered(status(StatusCode::OK)).body(())?;
+            send.send_response(response).await?;
+            loop {
+                let pause = Duration::from_secs(config.stream_up_secs.random() as u64);
+                tokio::select! {
+                    _ = &mut finished => break,
+                    () = tokio::time::sleep(pause), if keepalive && !pause.is_zero() => {
+                        if send
+                            .send_data(vec![b'X'; config.padding.random()].into())
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                     }
-                    None => break,
                 }
             }
-            () = &mut probe => {
-                let now = tokio::time::Instant::now();
-                if let Some(remaining) =
-                    PROBE.checked_sub(now.saturating_duration_since(last_activity))
-                    && !remaining.is_zero()
-                {
-                    probe.as_mut().reset(now + remaining);
-                } else {
-                    // h3 does not report a cancelled request until something is written, and
-                    // a tunnel whose client left must not wait for its origin to speak.
-                    send.send_data(Bytes::new()).await?;
-                    last_activity = tokio::time::Instant::now();
-                    probe.as_mut().reset(last_activity + PROBE);
-                }
+            let _ = send.finish().await;
+            Ok(())
+        }
+        Action::Download(session) => {
+            let Ok(_slot) = settings.store.slots.clone().try_acquire_owned() else {
+                send.send_response(status(StatusCode::SERVICE_UNAVAILABLE).body(())?)
+                    .await?;
+                send.finish().await?;
+                return Ok(());
+            };
+            let body = session.is_none().then(|| Reader::H3(receive));
+            let Some((source, _forget)) = download_source(&settings, body, session) else {
+                send.send_response(status(StatusCode::CONFLICT).body(())?)
+                    .await?;
+                send.finish().await?;
+                return Ok(());
+            };
+            let forwarded = crate::ws::forwarded_client_ip(&parts.headers, &trusted);
+            let response = download_headers(config, status(StatusCode::OK)).body(())?;
+            send.send_response(response).await?;
+            if let Err(error) = handle(
+                Stream::new(source, Sink::H3(Box::new(H3Sink::new(send)))),
+                forwarded,
+            )
+            .await
+            {
+                crate::log::emit(
+                    crate::log::session_level(&error),
+                    "transport/internet/splithttp",
+                    &format!("session rejected or closed: {error:#}"),
+                );
             }
+            Ok(())
         }
     }
-    send.finish().await?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -2038,13 +2723,7 @@ mod window_tests {
     async fn a_finished_response_ends_a_packet_upload() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (packets, queue) = mpsc::channel(4);
-        let queue = Queue {
-            packets: queue,
-            early: BTreeMap::new(),
-            next: 0,
-            limit: 4,
-            stream: None,
-        };
+        let queue = Queue::new(queue, 4);
         let (tx, _rx) = mpsc::channel(2);
         let (_dropped, gone) = oneshot::channel();
         let mut stream = Stream::new(
@@ -2070,22 +2749,14 @@ mod window_tests {
     async fn a_read_takes_every_packet_that_has_arrived() {
         use tokio::io::AsyncReadExt;
         let (packets, queue) = mpsc::channel(8);
-        let queue = Queue {
-            packets: queue,
-            early: BTreeMap::new(),
-            next: 0,
-            limit: 8,
-            stream: None,
-        };
+        let queue = Queue::new(queue, 8);
         let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
-        let credit = Arc::new(SessionCredit::new(global));
-        let session = Arc::new(ByteBudget::new());
+        let budget = Arc::new(SessionBudget::new(global));
         for seq in 0..3u64 {
             let data = BudgetedBytes {
-                bytes: Bytes::from(vec![seq as u8; 1000]),
+                data: PacketData::Single(Bytes::from(vec![seq as u8; 1000])),
                 len: 0,
-                credit: credit.clone(),
-                session: session.clone(),
+                budget: budget.clone(),
             };
             packets.send(Packet::Data(seq, data)).await.unwrap();
         }
@@ -2116,25 +2787,24 @@ mod window_tests {
             queue_taken: AtomicBool::new(true),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(ByteBudget::new()),
-            credit: Arc::new(SessionCredit::new(budget.clone())),
+            budget: Arc::new(SessionBudget::new(budget.clone())),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let mut reserved = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut reserved, 100, 10_000, deadline).await);
         assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
         assert_eq!(reserved.len, 250);
-        assert_eq!(session.buffered_bytes.used(), 250);
+        assert_eq!(session.budget.session.used(), 250);
         // Large global budget borrows a single 256 KiB quantum for the session.
         assert_eq!(budget.used(), LOCAL_CREDIT_QUANTUM);
-        assert_eq!(budget.used() - session.credit.local_available(), 250);
+        assert_eq!(budget.used() - session.budget.credit.local_available(), 250);
         reserved.release_excess(120);
-        assert_eq!(session.buffered_bytes.used(), 120);
+        assert_eq!(session.budget.session.used(), 120);
         assert_eq!(budget.used(), LOCAL_CREDIT_QUANTUM);
-        assert_eq!(budget.used() - session.credit.local_available(), 120);
+        assert_eq!(budget.used() - session.budget.credit.local_available(), 120);
         drop(reserved);
-        assert_eq!(session.buffered_bytes.used(), 0);
-        assert_eq!(session.credit.local_available(), 0);
+        assert_eq!(session.budget.session.used(), 0);
+        assert_eq!(session.budget.credit.local_available(), 0);
         assert_eq!(budget.used(), 0);
 
         // A full global budget refuses new reservations without charging the
@@ -2151,8 +2821,8 @@ mod window_tests {
             .await
         );
         assert_eq!(blocked.len, 0);
-        assert_eq!(session.buffered_bytes.used(), 0);
-        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(session.budget.session.used(), 0);
+        assert_eq!(session.budget.session.waiters.load(Acquire), 0);
         assert_eq!(budget.waiters.load(Acquire), 0);
         drop(blocked);
         assert_eq!(budget.used(), MAX_BUFFERED_BYTES);
@@ -2168,13 +2838,12 @@ mod window_tests {
             queue_taken: AtomicBool::new(true),
             has_stream: AtomicBool::new(false),
             created_at: tokio::time::Instant::now(),
-            buffered_bytes: Arc::new(ByteBudget::new()),
-            credit: Arc::new(SessionCredit::new(global.clone())),
+            budget: Arc::new(SessionBudget::new(global.clone())),
         };
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
         let mut held = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut held, 1000, 1000, deadline).await);
-        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(session.budget.session.waiters.load(Acquire), 0);
         assert_eq!(global.waiters.load(Acquire), 0);
 
         let mut waiter = BudgetedBytes::reservation(&session);
@@ -2184,19 +2853,19 @@ mod window_tests {
         });
         // Wait until the waiter registers on the session budget only.
         for _ in 0..50 {
-            if session.buffered_bytes.waiters.load(Acquire) == 1 {
+            if session.budget.session.waiters.load(Acquire) == 1 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 1);
+        assert_eq!(session.budget.session.waiters.load(Acquire), 1);
         assert_eq!(global.waiters.load(Acquire), 0);
 
         drop(held);
         let (ok, len) = task.await.unwrap();
         assert!(ok);
         assert_eq!(len, 500);
-        assert_eq!(session.buffered_bytes.waiters.load(Acquire), 0);
+        assert_eq!(session.budget.session.waiters.load(Acquire), 0);
         assert_eq!(global.waiters.load(Acquire), 0);
     }
 
@@ -2214,13 +2883,7 @@ mod window_tests {
     #[tokio::test]
     async fn pre_auth_tunnel_times_out_without_initial_data() {
         let (_packets, queue_rx) = mpsc::channel(4);
-        let source = Source::Queue(Box::new(Queue {
-            packets: queue_rx,
-            early: BTreeMap::new(),
-            next: 0,
-            limit: 4,
-            stream: None,
-        }));
+        let source = Source::Queue(Box::new(Queue::new(queue_rx, 4)));
         let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut stream = Stream::with_first_read_timeout(
@@ -2236,13 +2899,7 @@ mod window_tests {
     #[tokio::test]
     async fn pre_auth_tunnel_clears_timeout_after_initial_data() {
         let (packets, queue_rx) = mpsc::channel(4);
-        let source = Source::Queue(Box::new(Queue {
-            packets: queue_rx,
-            early: BTreeMap::new(),
-            next: 0,
-            limit: 4,
-            stream: None,
-        }));
+        let source = Source::Queue(Box::new(Queue::new(queue_rx, 4)));
         let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut stream = Stream::with_first_read_timeout(
@@ -2252,16 +2909,14 @@ mod window_tests {
         );
 
         let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
-        let credit = Arc::new(SessionCredit::new(global));
-        let sess = Arc::new(ByteBudget::new());
+        let budget = Arc::new(SessionBudget::new(global));
         packets
             .send(Packet::Data(
                 0,
                 BudgetedBytes {
-                    bytes: Bytes::from_static(b"hello"),
+                    data: PacketData::Single(Bytes::from_static(b"hello")),
                     len: 0,
-                    credit: credit.clone(),
-                    session: sess.clone(),
+                    budget: budget.clone(),
                 },
             ))
             .await
@@ -2277,10 +2932,9 @@ mod window_tests {
             .send(Packet::Data(
                 1,
                 BudgetedBytes {
-                    bytes: Bytes::from_static(b"world"),
+                    data: PacketData::Single(Bytes::from_static(b"world")),
                     len: 0,
-                    credit,
-                    session: sess,
+                    budget,
                 },
             ))
             .await
@@ -2381,7 +3035,7 @@ mod window_tests {
         // Slow session fills its per-session quota and never reads.
         let mut slow_pkt = BudgetedBytes::reservation(&slow);
         assert!(reserve_budget(&mut slow_pkt, session_limit, session_limit, deadline).await);
-        slow_pkt.bytes = Bytes::from(vec![0xAA; session_limit]);
+        slow_pkt.data = PacketData::Single(Bytes::from(vec![0xAA; session_limit]));
         slow.packets.send(Packet::Data(0, slow_pkt)).await.unwrap();
         assert_eq!(budget.used(), session_limit);
 
@@ -2404,13 +3058,7 @@ mod window_tests {
         let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
         let mut fast_stream = Stream::new(
-            Source::Queue(Box::new(Queue {
-                packets: fast_rx,
-                early: BTreeMap::new(),
-                next: 0,
-                limit: 8,
-                stream: None,
-            })),
+            Source::Queue(Box::new(Queue::new(fast_rx, 8))),
             Sink::Channel(Some(PollSender::new(tx)), gone_rx),
         );
 
@@ -2426,13 +3074,13 @@ mod window_tests {
                 )
                 .await
             );
-            pkt.bytes = Bytes::from(vec![seq as u8; 1024]);
+            pkt.data = PacketData::Single(Bytes::from(vec![seq as u8; 1024]));
             fast.packets.send(Packet::Data(seq, pkt)).await.unwrap();
 
             let n = fast_stream.read(&mut buf).await.unwrap();
             assert_eq!(n, 1024);
             assert!(buf.iter().all(|&b| b == seq as u8));
-            assert_eq!(fast.buffered_bytes.used(), 0);
+            assert_eq!(fast.budget.session.used(), 0);
         }
 
         // Only the slow session's buffered bytes remain.
@@ -2458,27 +3106,27 @@ mod window_tests {
         assert_eq!(budget.used(), 512);
         drop(inflight);
         assert_eq!(budget.used(), 0);
-        assert_eq!(session.buffered_bytes.used(), 0);
+        assert_eq!(session.budget.session.used(), 0);
 
         // 2. Queued packets (including out-of-order in `early`) released immediately
         // when the download Stream is dropped (RST / cancel).
         let rx = session.queue.lock().unwrap().take().unwrap();
-        let mut early = BTreeMap::new();
+        let mut early = EarlyPackets::new();
         let mut early_pkt = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut early_pkt, 600, 4096, deadline).await);
-        early_pkt.bytes = Bytes::from(vec![1u8; 600]);
-        early.insert(2, early_pkt);
+        early_pkt.data = PacketData::Single(Bytes::from(vec![1u8; 600]));
+        early.insert(0, 8, 2, early_pkt);
 
         let mut queued_pkt = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut queued_pkt, 400, 4096, deadline).await);
-        queued_pkt.bytes = Bytes::from(vec![2u8; 400]);
+        queued_pkt.data = PacketData::Single(Bytes::from(vec![2u8; 400]));
         session
             .packets
             .send(Packet::Data(1, queued_pkt))
             .await
             .unwrap();
         assert_eq!(budget.used(), 1000);
-        assert_eq!(session.buffered_bytes.used(), 1000);
+        assert_eq!(session.budget.session.used(), 1000);
 
         let (tx, _rx) = mpsc::channel(2);
         let (_gone_tx, gone_rx) = oneshot::channel();
@@ -2488,6 +3136,7 @@ mod window_tests {
                 early,
                 next: 0,
                 limit: 8,
+                current: None,
                 stream: None,
             })),
             Sink::Channel(Some(PollSender::new(tx)), gone_rx),
@@ -2495,7 +3144,7 @@ mod window_tests {
 
         drop(stream);
         assert_eq!(budget.used(), 0);
-        assert_eq!(session.buffered_bytes.used(), 0);
+        assert_eq!(session.budget.session.used(), 0);
     }
 
     #[tokio::test]
@@ -2553,8 +3202,8 @@ mod window_tests {
         assert!(ok);
         assert_eq!(req_b.len, 512);
         assert_eq!(budget.used(), 512);
-        assert_eq!(sess_a.buffered_bytes.used(), 0);
-        assert_eq!(sess_b.buffered_bytes.used(), 512);
+        assert_eq!(sess_a.budget.session.used(), 0);
+        assert_eq!(sess_b.budget.session.used(), 512);
         drop(req_b);
         assert_eq!(budget.used(), 0);
     }
@@ -2580,7 +3229,7 @@ mod window_tests {
                 )
                 .await
             );
-            pkt.bytes = Bytes::from(vec![0x55; 1024]);
+            pkt.data = PacketData::Single(Bytes::from(vec![0x55; 1024]));
             old_session
                 .packets
                 .send(Packet::Data(0, pkt))
@@ -2614,6 +3263,7 @@ mod window_tests {
     fn byte_budget_is_cache_line_aligned() {
         assert_eq!(std::mem::align_of::<ByteBudget>(), 128);
         assert!(std::mem::offset_of!(ByteBudget, waiters) >= 128);
+        assert_eq!(std::mem::align_of::<SessionShard>(), 128);
     }
 
     #[tokio::test]
@@ -2633,9 +3283,9 @@ mod window_tests {
             assert!(reserve_budget(&mut r, 16 * 1024, 4 * LOCAL_CREDIT_QUANTUM, deadline).await);
             batch1.push(r);
         }
-        assert_eq!(sess.buffered_bytes.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(sess.budget.session.used(), LOCAL_CREDIT_QUANTUM);
         assert_eq!(global.used(), LOCAL_CREDIT_QUANTUM);
-        assert_eq!(sess.credit.local_available(), 0);
+        assert_eq!(sess.budget.credit.local_available(), 0);
 
         // Borrow two more quanta (total 3 quanta active).
         let mut batch2 = BudgetedBytes::reservation(&sess);
@@ -2653,14 +3303,14 @@ mod window_tests {
         // Releasing 2 quanta while batch1 is still active trims local credit
         // back to 1 quantum and returns 1 quantum to global.
         drop(batch2);
-        assert_eq!(sess.buffered_bytes.used(), LOCAL_CREDIT_QUANTUM);
-        assert_eq!(sess.credit.local_available(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(sess.budget.session.used(), LOCAL_CREDIT_QUANTUM);
+        assert_eq!(sess.budget.credit.local_available(), LOCAL_CREDIT_QUANTUM);
         assert_eq!(global.used(), 2 * LOCAL_CREDIT_QUANTUM);
 
         // Draining the last reservation returns all unused local credit to global.
         drop(batch1);
-        assert_eq!(sess.buffered_bytes.used(), 0);
-        assert_eq!(sess.credit.local_available(), 0);
+        assert_eq!(sess.budget.session.used(), 0);
+        assert_eq!(sess.budget.credit.local_available(), 0);
         assert_eq!(global.used(), 0);
 
         // 2. Remaining global budget < 256 KiB: session B falls back to exact
@@ -2683,5 +3333,94 @@ mod window_tests {
         drop(hold_b);
         drop(hold_a);
         assert_eq!(tight.used(), 0);
+    }
+
+    #[test]
+    fn packet_builder_preserves_order_and_zero_copy_large_chunks() {
+        let big_a = Bytes::from(vec![0x11u8; COALESCE_THRESHOLD]);
+        let big_a_ptr = big_a.as_ptr();
+        let big_b = Bytes::from(vec![0x22u8; COALESCE_THRESHOLD + 500]);
+        let big_b_ptr = big_b.as_ptr();
+
+        let mut builder = PacketBuilder::new(Vec::new());
+        builder.push(Bytes::from_static(b"ab"));
+        builder.push(Bytes::from_static(b"cd"));
+        builder.push(big_a);
+        builder.push(Bytes::from_static(b"ef"));
+        builder.push(Bytes::from_static(b"gh"));
+        builder.push(big_b);
+
+        let PacketData::Chunks(chunks) = builder.finish() else {
+            panic!("expected PacketData::Chunks");
+        };
+        assert_eq!(chunks.len(), 4);
+        assert_eq!(chunks[0].as_ref(), b"abcd");
+        assert_eq!(chunks[1].as_ptr(), big_a_ptr);
+        assert_eq!(chunks[2].as_ref(), b"efgh");
+        assert_eq!(chunks[3].as_ptr(), big_b_ptr);
+    }
+
+    #[test]
+    fn early_packets_sliding_window_and_overflow_promotion() {
+        let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
+        let budget = Arc::new(SessionBudget::new(global));
+        let make = |tag: u8| BudgetedBytes {
+            data: PacketData::Single(Bytes::from(vec![tag])),
+            len: 0,
+            budget: budget.clone(),
+        };
+        let mut early = EarlyPackets::new();
+        let limit = 4;
+
+        // Within window (seq=2) and overflow (seq=4, seq=5) at next=0.
+        early.insert(0, limit, 2, make(2));
+        early.insert(0, limit, 4, make(4));
+        early.insert(0, limit, 5, make(5));
+        assert_eq!(early.len(), 3);
+        assert!(early.overflow.is_some());
+
+        // Duplicate seq=4 replaces in-place without inflating count.
+        early.insert(0, limit, 4, make(44));
+        assert_eq!(early.len(), 3);
+
+        // Direct seq=0 advances next 0->1, promoting seq=4 into window[3].
+        early.advance_on_direct(0, limit);
+        // Direct seq=1 advances next 1->2, promoting seq=5 into window[3] and clearing overflow.
+        early.advance_on_direct(1, limit);
+        assert!(early.overflow.is_none());
+
+        // Pop seq=2 from window.
+        let p2 = early.pop_next(2, limit).unwrap();
+        assert!(matches!(p2.data, PacketData::Single(ref b) if b.as_ref() == [2]));
+        // Direct seq=3 advances next 3->4.
+        early.advance_on_direct(3, limit);
+        // Pop promoted seq=4 (updated value 44) and seq=5.
+        let p4 = early.pop_next(4, limit).unwrap();
+        assert!(matches!(p4.data, PacketData::Single(ref b) if b.as_ref() == [44]));
+        let p5 = early.pop_next(5, limit).unwrap();
+        assert!(matches!(p5.data, PacketData::Single(ref b) if b.as_ref() == [5]));
+        assert_eq!(early.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn stream_write_vectored_coalesces_slices_into_one_chunk() {
+        use tokio::io::AsyncWriteExt;
+        let (_packets, queue_rx) = mpsc::channel(4);
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_gone_tx, gone_rx) = oneshot::channel();
+        let mut stream = Stream::new(
+            Source::Queue(Box::new(Queue::new(queue_rx, 4))),
+            Sink::Channel(Some(PollSender::new(tx)), gone_rx),
+        );
+        assert!(stream.is_write_vectored());
+        let slices = [
+            io::IoSlice::new(b"vless-hdr:"),
+            io::IoSlice::new(b""),
+            io::IoSlice::new(b"payload-body"),
+        ];
+        let written = stream.write_vectored(&slices).await.unwrap();
+        assert_eq!(written, b"vless-hdr:payload-body".len());
+        let chunk = rx.recv().await.unwrap();
+        assert_eq!(chunk.as_ref(), b"vless-hdr:payload-body");
     }
 }

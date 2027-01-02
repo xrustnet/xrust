@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 
 use anyhow::{Result, bail, ensure};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 
 use crate::egress::{put_socks_target, read_socks_target};
@@ -492,6 +492,40 @@ impl<R: AsyncRead + Unpin> Frames<R> {
         Ok(())
     }
 
+    /// Synchronously decodes the next complete frame already buffered in
+    /// `self.buf` (when initial padding records have completed). Returns
+    /// `Ok(None)` when more bytes must be read from the underlying reader.
+    pub(super) fn try_next_bytes(&mut self) -> Result<Option<(u8, u32, Bytes)>> {
+        if self.remaining != 0 || !self.record.is_empty() {
+            return Ok(None);
+        }
+        if self.buf.len() < 8 {
+            return Ok(None);
+        }
+        let h = &self.buf[..8];
+        let cmd = h[1];
+        let size = u16::from_le_bytes([h[2], h[3]]) as usize;
+        let id = u32::from_le_bytes([h[4], h[5], h[6], h[7]]);
+        ensure!(
+            h[0] == 1
+                && cmd <= HALF_CLOSE
+                && (cmd == DATA || size == 0)
+                && (cmd == PING) == (id == 0),
+            "invalid SMUX header"
+        );
+        let total = 8 + size;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        self.buf.advance(8);
+        let data = if size == 0 {
+            Bytes::new()
+        } else {
+            self.buf.split_to(size).freeze()
+        };
+        Ok(Some((cmd, id, data)))
+    }
+
     pub(super) async fn next_bytes(&mut self) -> Result<(u8, u32, Bytes)> {
         if self.remaining == 0 && self.record.is_empty() {
             if self.buf.is_empty() && self.buf.capacity() > 2 * READ_BUF_CAP {
@@ -575,40 +609,137 @@ pub(super) async fn request(r: &mut (impl AsyncRead + Unpin)) -> Result<(u16, Ta
     Ok((flags, target))
 }
 
-const PACKET_SLAB_CAP: usize = 64 * 1024;
+const PACKET_READER_CAP: usize = 64 * 1024;
+const PACKET_READER_MIN_SPARE: usize = 8 * 1024;
 
-pub(super) async fn packet_with_slab(
-    r: &mut (impl AsyncRead + Unpin),
-    fixed: Option<&Target>,
-    slab: &mut BytesMut,
-) -> Result<Packet> {
-    let target = match fixed {
-        Some(t) => t.clone(),
-        None => destination(r).await?,
-    };
-    let len = usize::from(r.read_u16().await?);
-    let data = if len == 0 {
-        Bytes::new()
-    } else {
-        slab.clear();
-        if slab.capacity() < len {
-            slab.reserve(len.max(PACKET_SLAB_CAP));
+/// Buffered 64 KiB slab reader for sing-mux UDP packets (`[optional target][u16 len][payload]`),
+/// yielding zero-copy `Bytes` slices and avoiding per-field `poll_read` calls.
+pub(crate) struct PacketReader<R> {
+    reader: R,
+    buf: BytesMut,
+}
+
+impl<R: AsyncRead + Unpin> PacketReader<R> {
+    pub(crate) fn new(reader: R) -> Self {
+        Self {
+            reader,
+            buf: BytesMut::with_capacity(PACKET_READER_CAP),
         }
-        let mut remaining = len;
-        while remaining > 0 {
-            let n = r.read_buf(&mut (&mut *slab).limit(remaining)).await?;
+    }
+
+    fn try_parse(&mut self, fixed: Option<&Target>) -> Result<Option<Packet>> {
+        let pos = if fixed.is_some() {
+            0usize
+        } else {
+            if self.buf.is_empty() {
+                return Ok(None);
+            }
+            match self.buf[0] {
+                1 => {
+                    if self.buf.len() < 7 {
+                        return Ok(None);
+                    }
+                    7
+                }
+                4 => {
+                    if self.buf.len() < 19 {
+                        return Ok(None);
+                    }
+                    19
+                }
+                3 => {
+                    if self.buf.len() < 2 {
+                        return Ok(None);
+                    }
+                    let len = usize::from(self.buf[1]);
+                    if self.buf.len() < 4 + len {
+                        return Ok(None);
+                    }
+                    4 + len
+                }
+                _ => bail!("invalid SOCKS address"),
+            }
+        };
+
+        let header_len = pos + 2;
+        if self.buf.len() < header_len {
+            return Ok(None);
+        }
+        let payload_len = usize::from(u16::from_be_bytes([self.buf[pos], self.buf[pos + 1]]));
+        if self.buf.len() < header_len + payload_len {
+            return Ok(None);
+        }
+
+        let target = if let Some(t) = fixed {
+            t.clone()
+        } else {
+            let target = match self.buf[0] {
+                1 => Target {
+                    host: Host::Ip(std::net::IpAddr::from([
+                        self.buf[1],
+                        self.buf[2],
+                        self.buf[3],
+                        self.buf[4],
+                    ])),
+                    port: u16::from_be_bytes([self.buf[5], self.buf[6]]),
+                },
+                4 => {
+                    let ip: [u8; 16] = self.buf[1..17].try_into().unwrap();
+                    Target {
+                        host: Host::Ip(std::net::IpAddr::from(ip)),
+                        port: u16::from_be_bytes([self.buf[17], self.buf[18]]),
+                    }
+                }
+                3 => {
+                    let len = usize::from(self.buf[1]);
+                    let name = std::str::from_utf8(&self.buf[2..2 + len])?;
+                    crate::routing::validate_domain(name)?;
+                    Target {
+                        host: Host::Name(name.to_ascii_lowercase()),
+                        port: u16::from_be_bytes([self.buf[2 + len], self.buf[3 + len]]),
+                    }
+                }
+                _ => unreachable!(),
+            };
+            ensure!(
+                target.port != 0 && !sentinel(&target),
+                "reserved SMUX destination"
+            );
+            target
+        };
+
+        self.buf.advance(header_len);
+        let data = if payload_len == 0 {
+            Bytes::new()
+        } else {
+            self.buf.split_to(payload_len).freeze()
+        };
+        Ok(Some(Packet { target, data }))
+    }
+
+    pub(crate) async fn next(&mut self, fixed: Option<&Target>) -> Result<Packet> {
+        loop {
+            if let Some(pkt) = self.try_parse(fixed)? {
+                return Ok(pkt);
+            }
+            if self.buf.is_empty() && self.buf.capacity() > 2 * PACKET_READER_CAP {
+                self.buf = BytesMut::with_capacity(PACKET_READER_CAP);
+            }
+            let spare = self.buf.capacity() - self.buf.len();
+            if spare < PACKET_READER_MIN_SPARE {
+                let additional = PACKET_READER_CAP.saturating_sub(self.buf.len());
+                self.buf.reserve(additional.max(PACKET_READER_MIN_SPARE));
+            }
+            let n = self.reader.read_buf(&mut self.buf).await?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "early eof reading SMUX UDP packet payload",
+                    "early eof reading SMUX UDP packet",
                 )
                 .into());
             }
-            remaining -= n;
         }
-        slab.split_to(len).freeze()
-    };
-    Ok(Packet { target, data })
+    }
 }
 
 pub(crate) async fn packet(
@@ -627,9 +758,12 @@ pub(crate) async fn packet(
     })
 }
 
-pub(crate) fn datagram_into(target: Option<&Target>, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn append_datagram_into(
+    target: Option<&Target>,
+    data: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let len = u16::try_from(data.len())?;
-    out.clear();
     out.reserve(data.len() + 24);
     if let Some(target) = target {
         put_socks_target(out, target)?;
@@ -637,6 +771,11 @@ pub(crate) fn datagram_into(target: Option<&Target>, data: &[u8], out: &mut Vec<
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(data);
     Ok(())
+}
+
+pub(crate) fn datagram_into(target: Option<&Target>, data: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    out.clear();
+    append_datagram_into(target, data, out)
 }
 
 pub(crate) fn datagram(target: Option<&Target>, data: &[u8]) -> Result<Vec<u8>> {

@@ -10,15 +10,17 @@
 //!   URI template `/.well-known/masque/ip/{target}/{ipproto}/`, `ADDRESS_ASSIGN`,
 //!   `ADDRESS_REQUEST`, and `ROUTE_ADVERTISEMENT` capsules, plus raw IP packet framing).
 
+use std::cell::RefCell;
+use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
-use quinn::congestion::{BbrConfig, CubicConfig, NewRenoConfig};
+use quinn::congestion::{CubicConfig, NewRenoConfig};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::rustls as tls;
 use serde::{Deserialize, Serialize};
@@ -63,51 +65,40 @@ const MAX_CAPSULE_LEN: usize = 65_536;
 const MAX_CAPSULE_BUF_LEN: usize = MAX_CAPSULE_LEN + 16;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_MTU: u16 = 1280;
-const RECV_BATCH_POOL_CAP: usize = 8;
 const MAX_UDP_PACKET_LEN: usize = 65_536;
 
-static RECV_BATCH_POOL: Mutex<Vec<RecvBatch>> = Mutex::new(Vec::new());
-
-struct PooledRecvBatch(Option<RecvBatch>);
-
-impl PooledRecvBatch {
-    #[inline]
-    fn take() -> Self {
-        let batch = RECV_BATCH_POOL
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .unwrap_or_else(|| RecvBatch::new(DEFAULT_BATCH_SIZE, MAX_UDP_PACKET_LEN));
-        Self(Some(batch))
-    }
+thread_local! {
+    static RECV_BATCH: RefCell<RecvBatch> =
+        RefCell::new(RecvBatch::new(DEFAULT_BATCH_SIZE, MAX_UDP_PACKET_LEN));
+    static SEND_BATCH: RefCell<SendBatch> =
+        RefCell::new(SendBatch::new(DEFAULT_BATCH_SIZE));
 }
 
-impl std::ops::Deref for PooledRecvBatch {
-    type Target = RecvBatch;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.0.as_ref().expect("PooledRecvBatch taken")
-    }
-}
-
-impl std::ops::DerefMut for PooledRecvBatch {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().expect("PooledRecvBatch taken")
-    }
-}
-
-impl Drop for PooledRecvBatch {
-    fn drop(&mut self) {
-        if let Some(batch) = self.0.take() {
-            if let Ok(mut pool) = RECV_BATCH_POOL.lock() {
-                if pool.len() < RECV_BATCH_POOL_CAP {
-                    pool.push(batch);
-                }
+/// Asynchronously sends all `packets` on a connected UDP socket using the
+/// thread-local `SEND_BATCH` (never borrowing across `.await`), returning total
+/// payload bytes sent.
+async fn send_batch_connected(socket: &UdpSocket, packets: &[&[u8]]) -> std::io::Result<usize> {
+    let mut offset = 0usize;
+    let mut total_bytes = 0usize;
+    while offset < packets.len() {
+        let res = SEND_BATCH.with(|cell| cell.borrow_mut().try_send(socket, &packets[offset..]));
+        match res {
+            Ok(0) => {
+                socket.writable().await?;
             }
+            Ok(sent) => {
+                for payload in &packets[offset..offset + sent] {
+                    total_bytes += payload.len();
+                }
+                offset += sent;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                socket.writable().await?;
+            }
+            Err(err) => return Err(err),
         }
     }
+    Ok(total_bytes)
 }
 
 // ---------------------------------------------------------------------------
@@ -162,7 +153,7 @@ pub fn encode_h3_datagram(
     }))
 }
 
-/// Pre-check `max_datagram_size` before encoding and sending an HTTP/3 datagram.
+/// Send an HTTP/3 datagram when enabled and within the QUIC datagram MTU.
 /// Returns `true` if sent as a QUIC datagram, `false` if the caller should fall back to a capsule.
 #[inline]
 fn try_send_h3_datagram(
@@ -176,7 +167,10 @@ fn try_send_h3_datagram(
     }
     // CONTEXT_ID_DEFAULT == 0 encodes as a 1-byte varint.
     let dgram_len = varint_len(qsid) + 1 + payload.len();
-    if !conn.max_datagram_size().is_some_and(|max| dgram_len <= max) {
+    // Skip the extra `Connection::state` lock for standard-sized datagrams;
+    // `conn.send_datagram` enforces the exact peer/PMTU limit under a single lock
+    // and returns `TooLarge`/`UnsupportedByPeer` to trigger capsule fallback.
+    if dgram_len > 1200 && !conn.max_datagram_size().is_some_and(|max| dgram_len <= max) {
         return false;
     }
     encode_h3_datagram(qsid, CONTEXT_ID_DEFAULT, payload)
@@ -232,8 +226,64 @@ fn append_capsule_chunk(buf: &mut BytesMut, chunk: impl Buf) -> Result<()> {
         incoming,
         MAX_CAPSULE_BUF_LEN
     );
+    if buf.is_empty() {
+        let _ = buf.try_reclaim(incoming);
+    }
     buf.put(chunk);
     Ok(())
+}
+
+/// Zero-copy capsule stream buffer: slices directly from incoming `Bytes` chunks
+/// when no incomplete fragment is pending, moving only trailing partial capsules
+/// into `cap_buf` for cross-chunk reassembly.
+#[derive(Default)]
+struct CapsuleStreamBuf {
+    pending_chunk: Bytes,
+    cap_buf: BytesMut,
+}
+
+impl CapsuleStreamBuf {
+    #[inline]
+    fn push_chunk(&mut self, mut data: impl Buf) -> Result<()> {
+        let incoming = data.remaining();
+        if incoming == 0 {
+            return Ok(());
+        }
+        if !self.pending_chunk.is_empty() {
+            let tail = std::mem::take(&mut self.pending_chunk);
+            append_capsule_chunk(&mut self.cap_buf, tail)?;
+        }
+        if self.cap_buf.is_empty() {
+            ensure!(
+                incoming <= MAX_CAPSULE_BUF_LEN,
+                "capsule buffer limit exceeded (0 + {} > {})",
+                incoming,
+                MAX_CAPSULE_BUF_LEN
+            );
+            self.pending_chunk = data.copy_to_bytes(incoming);
+            Ok(())
+        } else {
+            append_capsule_chunk(&mut self.cap_buf, data)
+        }
+    }
+
+    #[inline]
+    fn decode_next(&mut self) -> Result<Option<Capsule>> {
+        if !self.pending_chunk.is_empty() {
+            match Capsule::decode_bytes(&mut self.pending_chunk)? {
+                Some(capsule) => return Ok(Some(capsule)),
+                None => {
+                    let tail = std::mem::take(&mut self.pending_chunk);
+                    append_capsule_chunk(&mut self.cap_buf, tail)?;
+                    return Ok(None);
+                }
+            }
+        }
+        if self.cap_buf.is_empty() {
+            return Ok(None);
+        }
+        Capsule::decode(&mut self.cap_buf)
+    }
 }
 
 /// A parsed RFC 9297 / RFC 9484 Capsule.
@@ -319,23 +369,7 @@ impl Capsule {
         Ok(out.freeze())
     }
 
-    /// Try to decode one capsule from the front of `buf`, advancing `buf` if complete.
-    /// Returns `Ok(None)` if more bytes are needed.
-    pub fn decode(buf: &mut BytesMut) -> Result<Option<Self>> {
-        let Some((capsule_type, n1)) = decode_varint_slice(buf) else {
-            return Ok(None);
-        };
-        let Some((len_u64, n2)) = decode_varint_slice(&buf[n1..]) else {
-            return Ok(None);
-        };
-        let len = usize::try_from(len_u64).context("capsule length overflow")?;
-        ensure!(len <= MAX_CAPSULE_LEN, "capsule too large: {len} bytes");
-        if buf.len() < n1 + n2 + len {
-            return Ok(None);
-        }
-        buf.advance(n1 + n2);
-        let value = buf.split_to(len).freeze();
-
+    fn decode_value(capsule_type: u64, value: Bytes) -> Result<Self> {
         let capsule = match capsule_type {
             CAPSULE_TYPE_DATAGRAM => {
                 let (context_id, n) = decode_varint_slice(&value)
@@ -359,7 +393,45 @@ impl Capsule {
                 value,
             },
         };
-        Ok(Some(capsule))
+        Ok(capsule)
+    }
+
+    /// Zero-copy decode of one capsule from the front of `buf`, advancing `buf` if complete.
+    /// Returns `Ok(None)` if more bytes are needed.
+    fn decode_bytes(buf: &mut Bytes) -> Result<Option<Self>> {
+        let Some((capsule_type, n1)) = decode_varint_slice(buf) else {
+            return Ok(None);
+        };
+        let Some((len_u64, n2)) = decode_varint_slice(&buf[n1..]) else {
+            return Ok(None);
+        };
+        let len = usize::try_from(len_u64).context("capsule length overflow")?;
+        ensure!(len <= MAX_CAPSULE_LEN, "capsule too large: {len} bytes");
+        if buf.len() < n1 + n2 + len {
+            return Ok(None);
+        }
+        buf.advance(n1 + n2);
+        let value = buf.split_to(len);
+        Self::decode_value(capsule_type, value).map(Some)
+    }
+
+    /// Try to decode one capsule from the front of `buf`, advancing `buf` if complete.
+    /// Returns `Ok(None)` if more bytes are needed.
+    pub fn decode(buf: &mut BytesMut) -> Result<Option<Self>> {
+        let Some((capsule_type, n1)) = decode_varint_slice(buf) else {
+            return Ok(None);
+        };
+        let Some((len_u64, n2)) = decode_varint_slice(&buf[n1..]) else {
+            return Ok(None);
+        };
+        let len = usize::try_from(len_u64).context("capsule length overflow")?;
+        ensure!(len <= MAX_CAPSULE_LEN, "capsule too large: {len} bytes");
+        if buf.len() < n1 + n2 + len {
+            return Ok(None);
+        }
+        buf.advance(n1 + n2);
+        let value = buf.split_to(len).freeze();
+        Self::decode_value(capsule_type, value).map(Some)
     }
 }
 
@@ -495,23 +567,56 @@ fn decode_route_ranges(mut src: &[u8]) -> Result<Vec<IpAddressRange>> {
 // URI Template Formatting & Parsing (RFC 9298 §3, RFC 9484 §3)
 // ---------------------------------------------------------------------------
 
+fn write_udp_path(out: &mut String, template: &str, host: &str, port: u16) {
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next_host = rest.find("{target_host}");
+        let next_port = rest.find("{target_port}");
+        match (next_host, next_port) {
+            (Some(h), Some(p)) if h <= p => {
+                out.push_str(&rest[..h]);
+                let _ = write!(out, "{}", utf8_percent_encode(host, NON_ALPHANUMERIC));
+                rest = &rest[h + "{target_host}".len()..];
+            }
+            (Some(_), Some(p)) => {
+                out.push_str(&rest[..p]);
+                let _ = write!(out, "{port}");
+                rest = &rest[p + "{target_port}".len()..];
+            }
+            (Some(h), None) => {
+                out.push_str(&rest[..h]);
+                let _ = write!(out, "{}", utf8_percent_encode(host, NON_ALPHANUMERIC));
+                rest = &rest[h + "{target_host}".len()..];
+            }
+            (None, Some(p)) => {
+                out.push_str(&rest[..p]);
+                let _ = write!(out, "{port}");
+                rest = &rest[p + "{target_port}".len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+}
+
 /// Format a CONNECT-UDP request path from a URI template.
 pub fn format_udp_path(template: &str, host: &str, port: u16) -> String {
-    let encoded_host = utf8_percent_encode(host, NON_ALPHANUMERIC).to_string();
-    template
-        .replace("{target_host}", &encoded_host)
-        .replace("{target_port}", &port.to_string())
+    let mut out = String::with_capacity(template.len() + host.len().saturating_mul(2));
+    write_udp_path(&mut out, template, host, port);
+    out
 }
 
 /// Parse a CONNECT-UDP request path like `/.well-known/masque/udp/{target_host}/{target_port}/`.
 pub fn parse_udp_path(path: &str) -> Result<(String, u16)> {
     let trimmed = path.trim_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').collect();
     // Standard: .well-known / masque / udp / <host> / <port>
     // Also tolerate custom prefixes ending in /<host>/<port>
-    ensure!(parts.len() >= 2, "invalid CONNECT-UDP path: {path}");
-    let port_str = parts[parts.len() - 1];
-    let host_enc = parts[parts.len() - 2];
+    let mut parts = trimmed.rsplit('/');
+    let (Some(port_str), Some(host_enc)) = (parts.next(), parts.next()) else {
+        bail!("invalid CONNECT-UDP path: {path}");
+    };
     let host = percent_decode_str(host_enc)
         .decode_utf8()
         .context("invalid percent-encoded target_host")?
@@ -524,23 +629,59 @@ pub fn parse_udp_path(path: &str) -> Result<(String, u16)> {
     Ok((host, port))
 }
 
+fn write_ip_path(out: &mut String, template: &str, target: &str, ipproto: &str) {
+    let mut rest = template;
+    while !rest.is_empty() {
+        let next_target = rest.find("{target}");
+        let next_proto = rest.find("{ipproto}");
+        match (next_target, next_proto) {
+            (Some(t), Some(p)) if t <= p => {
+                out.push_str(&rest[..t]);
+                out.push_str(target);
+                rest = &rest[t + "{target}".len()..];
+            }
+            (Some(_), Some(p)) => {
+                out.push_str(&rest[..p]);
+                out.push_str(ipproto);
+                rest = &rest[p + "{ipproto}".len()..];
+            }
+            (Some(t), None) => {
+                out.push_str(&rest[..t]);
+                out.push_str(target);
+                rest = &rest[t + "{target}".len()..];
+            }
+            (None, Some(p)) => {
+                out.push_str(&rest[..p]);
+                out.push_str(ipproto);
+                rest = &rest[p + "{ipproto}".len()..];
+            }
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        }
+    }
+}
+
 /// Format a CONNECT-IP request path from a URI template.
 pub fn format_ip_path(template: &str, target: &str, ipproto: &str) -> String {
-    template
-        .replace("{target}", target)
-        .replace("{ipproto}", ipproto)
+    let mut out = String::with_capacity(template.len() + target.len() + ipproto.len());
+    write_ip_path(&mut out, template, target, ipproto);
+    out
 }
 
 /// Parse a CONNECT-IP request path like `/.well-known/masque/ip/{target}/{ipproto}/`.
 pub fn parse_ip_path(path: &str) -> Result<(String, String)> {
     let trimmed = path.trim_matches('/');
-    let parts: Vec<&str> = trimmed.split('/').collect();
-    ensure!(parts.len() >= 2, "invalid CONNECT-IP path: {path}");
-    let ipproto = percent_decode_str(parts[parts.len() - 1])
+    let mut parts = trimmed.rsplit('/');
+    let (Some(ipproto_enc), Some(target_enc)) = (parts.next(), parts.next()) else {
+        bail!("invalid CONNECT-IP path: {path}");
+    };
+    let ipproto = percent_decode_str(ipproto_enc)
         .decode_utf8()
         .context("invalid percent-encoded ipproto")?
         .into_owned();
-    let target = percent_decode_str(parts[parts.len() - 2])
+    let target = percent_decode_str(target_enc)
         .decode_utf8()
         .context("invalid percent-encoded target")?
         .into_owned();
@@ -671,9 +812,11 @@ fn build_transport_config(
     cc: CongestionControl,
     idle_secs: u64,
     mtu: u16,
+    is_client: bool,
 ) -> quinn::TransportConfig {
     let mut transport = quinn::TransportConfig::default();
-    let idle = Duration::from_secs(idle_secs.max(5));
+    let idle_secs = idle_secs.max(5);
+    let idle = Duration::from_secs(idle_secs);
     if let Ok(timeout) = quinn::IdleTimeout::try_from(idle) {
         transport.max_idle_timeout(Some(timeout));
     }
@@ -687,10 +830,16 @@ fn build_transport_config(
     }
     transport.datagram_receive_buffer_size(Some(2 * 1024 * 1024));
     transport.datagram_send_buffer_size(2 * 1024 * 1024);
-    transport.keep_alive_interval(Some(Duration::from_secs(15)));
+    if is_client {
+        transport.keep_alive_interval(Some(Duration::from_secs((idle_secs / 2).clamp(2, 15))));
+    } else {
+        transport.keep_alive_interval(None);
+    }
     match cc {
         CongestionControl::Bbr => {
-            transport.congestion_controller_factory(Arc::new(BbrConfig::default()));
+            transport.congestion_controller_factory(Arc::new(crate::bbr::BbrConfig(
+                crate::bbr::Profile::Standard,
+            )));
         }
         CongestionControl::Cubic => {
             transport.congestion_controller_factory(Arc::new(CubicConfig::default()));
@@ -813,7 +962,9 @@ impl MasqueInbound {
     pub fn new(config: MasqueInboundConfig) -> Result<Self> {
         let (cert_ders, key_der) =
             load_or_generate_certs(config.certificate.as_deref(), config.key.as_deref())?;
-        let mut tls_cfg = tls::ServerConfig::builder()
+        let mut tls_cfg = tls::ServerConfig::builder_with_provider(crate::quic::provider())
+            .with_protocol_versions(&[&tls::version::TLS13])
+            .context("configuring MASQUE TLS 1.3 server")?
             .with_no_client_auth()
             .with_single_cert(cert_ders, key_der)
             .context("building MASQUE TLS server config")?;
@@ -825,6 +976,7 @@ impl MasqueInbound {
             config.congestion_control,
             config.idle_timeout_secs,
             config.mtu,
+            false,
         )));
         Ok(Self {
             config,
@@ -946,7 +1098,7 @@ fn spawn_dgram_demux_task(
     demux: DatagramDemux,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut last: Option<(u64, mpsc::Sender<Bytes>)> = None;
+        let mut local: FastIntMap<u64, mpsc::Sender<Bytes>> = FastIntMap::default();
         while let Ok(raw) = conn.read_datagram().await {
             let Ok((qsid, ctx_id, payload)) = decode_h3_datagram_bytes(raw) else {
                 continue;
@@ -954,26 +1106,23 @@ fn spawn_dgram_demux_task(
             if ctx_id != CONTEXT_ID_DEFAULT {
                 continue;
             }
-            let payload = if let Some((last_qsid, ref tx)) = last {
-                if last_qsid == qsid {
-                    match tx.try_send(payload) {
-                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
-                        Err(mpsc::error::TrySendError::Closed(returned)) => {
-                            last = None;
-                            returned
-                        }
+            if let Some(tx) = local.get(&qsid) {
+                match tx.try_send(payload) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => continue,
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        local.remove(&qsid);
+                        continue;
                     }
-                } else {
-                    payload
                 }
-            } else {
-                payload
-            };
+            }
+            if local.len() > 64 {
+                local.retain(|_, tx| !tx.is_closed());
+            }
             let tx = demux.read().ok().and_then(|map| map.get(&qsid).cloned());
             if let Some(tx) = tx {
                 match tx.try_send(payload) {
                     Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {
-                        last = Some((qsid, tx));
+                        local.insert(qsid, tx);
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {}
                 }
@@ -991,7 +1140,7 @@ async fn handle_server_connection(
     let remote_ip = conn.remote_address().ip();
     let meter = Meter::new(traffic, &cfg.tag, None, "", remote_ip);
 
-    // Spawn QUIC datagram reader demuxing by Quarter Stream ID with 1-entry MRU cache.
+    // Spawn QUIC datagram reader demuxing by Quarter Stream ID with task-local cache.
     let dgram_task = spawn_dgram_demux_task(conn.clone(), demux.clone());
 
     let mut h3_conn: h3::server::Connection<h3_quinn::Connection, Bytes> = h3::server::builder()
@@ -1114,11 +1263,17 @@ async fn handle_connect_udp(
     let idle = until_idle(&activity, idle_dur);
     tokio::pin!(idle);
 
-    let mut send_batch = SendBatch::new(DEFAULT_BATCH_SIZE);
     let mut dgram_burst: Vec<Bytes> = Vec::with_capacity(DEFAULT_BATCH_SIZE);
     let mut cap_buf = BytesMut::new();
     let mut dgram_closed = false;
     let mut reset = false;
+    let qsid_hdr_len = varint_len(qsid) + 1;
+
+    enum FallbackCapsules {
+        None,
+        Single(Bytes, usize),
+        Multi(Vec<(Bytes, usize)>),
+    }
 
     'relay: loop {
         tokio::select! {
@@ -1126,27 +1281,116 @@ async fn handle_connect_udp(
                 if res.is_err() {
                     break 'relay;
                 }
-                let mut batch = PooledRecvBatch::take();
-                match batch.try_recv(&udp) {
-                    Ok(n) => {
-                        let mut total_bytes = 0usize;
-                        for i in 0..n {
-                            let payload = batch.payload(i);
-                            if try_send_h3_datagram(&conn, use_dgram, qsid, payload) {
-                                total_bytes += payload.len();
-                            } else {
-                                let encoded = encode_datagram_capsule(CONTEXT_ID_DEFAULT, payload);
+                let batch_res = RECV_BATCH.with(|cell| {
+                    let mut batch = cell.borrow_mut();
+                    let n = batch.try_recv(&udp)?;
+                    if n == 0 {
+                        return Ok::<_, std::io::Error>((0usize, 0usize, FallbackCapsules::None));
+                    }
+                    let max_dgram = if use_dgram {
+                        conn.max_datagram_size()
+                    } else {
+                        None
+                    };
+                    let mut dgram_bytes = 0usize;
+                    let mut cap_bytes = 0usize;
+                    let mut fallback_indices = [0usize; DEFAULT_BATCH_SIZE];
+                    let mut fallback_count = 0usize;
+                    let mut fallback_encoded_len = 0usize;
+                    for i in 0..n {
+                        let payload = batch.payload(i);
+                        let sent_dgram = max_dgram
+                            .is_some_and(|max| qsid_hdr_len + payload.len() <= max)
+                            && encode_h3_datagram(qsid, CONTEXT_ID_DEFAULT, payload)
+                                .ok()
+                                .and_then(|d| conn.send_datagram(d).ok())
+                                .is_some();
+                        if sent_dgram {
+                            dgram_bytes += payload.len();
+                        } else {
+                            fallback_indices[fallback_count] = i;
+                            fallback_count += 1;
+                            let value_len = 1 + payload.len();
+                            fallback_encoded_len += 1 + varint_len(value_len as u64) + value_len;
+                            cap_bytes += payload.len();
+                        }
+                    }
+                    let fallback = if fallback_count == 0 {
+                        FallbackCapsules::None
+                    } else if fallback_encoded_len <= MAX_CAPSULE_BUF_LEN {
+                        let coalesced = with_tx_slab(fallback_encoded_len, |buf| {
+                            for &idx in &fallback_indices[..fallback_count] {
+                                let payload = batch.payload(idx);
+                                let value_len = 1 + payload.len();
+                                put_varint(buf, CAPSULE_TYPE_DATAGRAM);
+                                put_varint(buf, value_len as u64);
+                                put_varint(buf, CONTEXT_ID_DEFAULT);
+                                buf.put_slice(payload);
+                            }
+                            buf.split().freeze()
+                        });
+                        FallbackCapsules::Single(coalesced, cap_bytes)
+                    } else {
+                        let mut chunks = Vec::new();
+                        let mut start = 0usize;
+                        while start < fallback_count {
+                            let mut chunk_len = 0usize;
+                            let mut chunk_payload_bytes = 0usize;
+                            let mut end = start;
+                            while end < fallback_count {
+                                let payload_len = batch.payload(fallback_indices[end]).len();
+                                let value_len = 1 + payload_len;
+                                let cap_len = 1 + varint_len(value_len as u64) + value_len;
+                                if end > start && chunk_len + cap_len > MAX_CAPSULE_BUF_LEN {
+                                    break;
+                                }
+                                chunk_len += cap_len;
+                                chunk_payload_bytes += payload_len;
+                                end += 1;
+                            }
+                            let chunk = with_tx_slab(chunk_len, |buf| {
+                                for &idx in &fallback_indices[start..end] {
+                                    let payload = batch.payload(idx);
+                                    let value_len = 1 + payload.len();
+                                    put_varint(buf, CAPSULE_TYPE_DATAGRAM);
+                                    put_varint(buf, value_len as u64);
+                                    put_varint(buf, CONTEXT_ID_DEFAULT);
+                                    buf.put_slice(payload);
+                                }
+                                buf.split().freeze()
+                            });
+                            chunks.push((chunk, chunk_payload_bytes));
+                            start = end;
+                        }
+                        FallbackCapsules::Multi(chunks)
+                    };
+                    Ok((n, dgram_bytes, fallback))
+                });
+                match batch_res {
+                    Ok((n, dgram_bytes, fallback)) => {
+                        if dgram_bytes > 0 {
+                            meter.add(dgram_bytes, false);
+                        }
+                        match fallback {
+                            FallbackCapsules::None => {}
+                            FallbackCapsules::Single(encoded, cap_bytes) => {
                                 if send_stream.send_data(encoded).await.is_err() {
-                                    if total_bytes > 0 {
-                                        meter.add(total_bytes, false);
-                                    }
                                     break 'relay;
                                 }
-                                total_bytes += payload.len();
+                                if cap_bytes > 0 {
+                                    meter.add(cap_bytes, false);
+                                }
                             }
-                        }
-                        if total_bytes > 0 {
-                            meter.add(total_bytes, false);
+                            FallbackCapsules::Multi(chunks) => {
+                                for (encoded, chunk_payload_bytes) in chunks {
+                                    if send_stream.send_data(encoded).await.is_err() {
+                                        break 'relay;
+                                    }
+                                    if chunk_payload_bytes > 0 {
+                                        meter.add(chunk_payload_bytes, false);
+                                    }
+                                }
+                            }
                         }
                         if n > 0 {
                             activity.touch();
@@ -1175,9 +1419,8 @@ async fn handle_connect_udp(
                         for (slot, pkt) in slices.iter_mut().zip(dgram_burst.iter()) {
                             *slot = pkt.as_ref();
                         }
-                        if let Ok(total_bytes) = send_batch
-                            .send_all(&udp, &slices[..dgram_burst.len()])
-                            .await
+                        if let Ok(total_bytes) =
+                            send_batch_connected(&udp, &slices[..dgram_burst.len()]).await
                         {
                             if total_bytes > 0 {
                                 meter.add(total_bytes, true);
@@ -1202,27 +1445,93 @@ async fn handle_connect_udp(
                             break 'relay;
                         }
                         let mut cap_bytes = 0usize;
+                        let mut cap_err = false;
+                        let mut ranges: [(usize, usize); DEFAULT_BATCH_SIZE] =
+                            [(0, 0); DEFAULT_BATCH_SIZE];
                         loop {
-                            match Capsule::decode(&mut cap_buf) {
-                                Ok(Some(Capsule::Datagram {
-                                    context_id: CONTEXT_ID_DEFAULT,
-                                    payload,
-                                })) => {
-                                    if udp.send(&payload).await.is_ok() {
-                                        cap_bytes += payload.len();
-                                    }
+                            let mut range_count = 0usize;
+                            let mut offset = 0usize;
+                            let raw = &cap_buf[..];
+                            while range_count < DEFAULT_BATCH_SIZE {
+                                let rem = &raw[offset..];
+                                let Some((capsule_type, n1)) = decode_varint_slice(rem) else {
+                                    break;
+                                };
+                                let Some((len_u64, n2)) = decode_varint_slice(&rem[n1..]) else {
+                                    break;
+                                };
+                                let Ok(len) = usize::try_from(len_u64) else {
+                                    cap_err = true;
+                                    break;
+                                };
+                                if len > MAX_CAPSULE_LEN {
+                                    cap_err = true;
+                                    break;
                                 }
-                                Ok(Some(_)) => {}
-                                Ok(None) => break,
-                                Err(_) => {
-                                    if cap_bytes > 0 {
-                                        meter.add(cap_bytes, true);
-                                    }
-                                    recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
-                                    send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
-                                    reset = true;
-                                    break 'relay;
+                                let header_len = n1 + n2;
+                                if rem.len() < header_len + len {
+                                    break;
                                 }
+                                let val_start = offset + header_len;
+                                let val_end = val_start + len;
+                                let value = &raw[val_start..val_end];
+                                match capsule_type {
+                                    CAPSULE_TYPE_DATAGRAM => {
+                                        let Some((context_id, n3)) = decode_varint_slice(value)
+                                        else {
+                                            cap_err = true;
+                                            break;
+                                        };
+                                        if context_id == CONTEXT_ID_DEFAULT {
+                                            ranges[range_count] = (val_start + n3, val_end);
+                                            range_count += 1;
+                                        }
+                                    }
+                                    CAPSULE_TYPE_ADDRESS_ASSIGN | CAPSULE_TYPE_ADDRESS_REQUEST => {
+                                        if decode_assigned_addresses(value).is_err() {
+                                            cap_err = true;
+                                            break;
+                                        }
+                                    }
+                                    CAPSULE_TYPE_ROUTE_ADVERTISEMENT => {
+                                        if decode_route_ranges(value).is_err() {
+                                            cap_err = true;
+                                            break;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                                offset = val_end;
+                            }
+
+                            if range_count > 0 {
+                                let mut slices: [&[u8]; DEFAULT_BATCH_SIZE] =
+                                    [&[]; DEFAULT_BATCH_SIZE];
+                                for (slot, &(start, end)) in
+                                    slices.iter_mut().zip(&ranges[..range_count])
+                                {
+                                    *slot = &cap_buf[start..end];
+                                }
+                                if let Ok(sent_bytes) =
+                                    send_batch_connected(&udp, &slices[..range_count]).await
+                                {
+                                    cap_bytes += sent_bytes;
+                                }
+                            }
+                            if offset > 0 {
+                                cap_buf.advance(offset);
+                            }
+                            if cap_err {
+                                if cap_bytes > 0 {
+                                    meter.add(cap_bytes, true);
+                                }
+                                recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
+                                send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
+                                reset = true;
+                                break 'relay;
+                            }
+                            if range_count < DEFAULT_BATCH_SIZE {
+                                break;
                             }
                         }
                         if cap_bytes > 0 {
@@ -1319,7 +1628,7 @@ async fn handle_connect_ip(
 
     // Process incoming IP packets from both QUIC datagrams and DATAGRAM capsules.
     // For loopback/ICMP-echo or IP-layer testing, valid IP packets received are echoed or forwarded.
-    let mut buf = BytesMut::new();
+    let mut buf = CapsuleStreamBuf::default();
     let mut dgram_closed = false;
     let mut reset = false;
     'relay: loop {
@@ -1351,14 +1660,14 @@ async fn handle_connect_ip(
                 match chunk {
                     Ok(Some(data)) => {
                         activity.touch();
-                        if append_capsule_chunk(&mut buf, data).is_err() {
+                        if buf.push_chunk(data).is_err() {
                             recv_stream.stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
                             send_stream.stop_stream(h3::error::Code::H3_DATAGRAM_ERROR);
                             reset = true;
                             break 'relay;
                         }
                         loop {
-                            match Capsule::decode(&mut buf) {
+                            match buf.decode_next() {
                                 Ok(Some(Capsule::Datagram {
                                     context_id: CONTEXT_ID_DEFAULT,
                                     payload,
@@ -1529,23 +1838,26 @@ struct ActiveClient {
 pub struct MasqueOutbound {
     pub config: MasqueOutboundConfig,
     client_config: quinn::ClientConfig,
+    uri_prefix: String,
+    auth_header: Option<HeaderValue>,
     active: Arc<RwLock<Option<ActiveClient>>>,
     dial_lock: Arc<tokio::sync::Mutex<()>>,
-    endpoint: Arc<RwLock<Option<quinn::Endpoint>>>,
+    endpoint: Arc<RwLock<Option<(quinn::Endpoint, bool)>>>,
 }
 
 impl MasqueOutbound {
     pub fn new(config: MasqueOutboundConfig) -> Result<Self> {
+        let builder = tls::ClientConfig::builder_with_provider(crate::quic::provider())
+            .with_protocol_versions(&[&tls::version::TLS13])
+            .context("configuring MASQUE TLS 1.3 client")?;
         let mut tls_cfg = if config.insecure {
-            tls::ClientConfig::builder()
+            builder
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
                 .with_no_client_auth()
         } else {
             let roots = load_system_roots()?;
-            tls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth()
+            builder.with_root_certificates(roots).with_no_client_auth()
         };
         tls_cfg.alpn_protocols = config.alpn.iter().map(|a| a.as_bytes().to_vec()).collect();
         let quic_tls =
@@ -1555,10 +1867,26 @@ impl MasqueOutbound {
             config.congestion_control,
             config.idle_timeout_secs,
             config.mtu,
+            true,
         )));
+        let uri_prefix = if config.server.parse::<Ipv6Addr>().is_ok() {
+            format!("https://[{}]:{}", config.server, config.port)
+        } else {
+            format!("https://{}:{}", config.server, config.port)
+        };
+        let auth_header = config
+            .auth_token
+            .as_deref()
+            .map(|token| {
+                HeaderValue::from_str(&format!("Bearer {token}"))
+                    .context("invalid MASQUE authToken header value")
+            })
+            .transpose()?;
         Ok(Self {
             config,
             client_config,
+            uri_prefix,
+            auth_header,
             active: Arc::new(RwLock::new(None)),
             dial_lock: Arc::new(tokio::sync::Mutex::new(())),
             endpoint: Arc::new(RwLock::new(None)),
@@ -1574,6 +1902,23 @@ impl MasqueOutbound {
     }
 
     pub fn on_network_changed(&self) {
+        let rebind_target = self
+            .endpoint
+            .read()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(ep, is_ipv6)| (ep.clone(), *is_ipv6)));
+        if let Some((ep, is_ipv6)) = rebind_target {
+            let bind_addr: SocketAddr = if is_ipv6 {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            if let Ok(sock) = crate::quic::socket(bind_addr)
+                && ep.rebind(sock).is_ok()
+            {
+                return;
+            }
+        }
         self.reset_connections();
         if let Ok(mut ep) = self.endpoint.write() {
             *ep = None;
@@ -1623,21 +1968,33 @@ impl MasqueOutbound {
                 .ok_or_else(|| anyhow!("no addresses for MASQUE server {}", self.config.server))?,
         };
 
-        let bind_addr: SocketAddr = if server_addr.is_ipv6() {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+        let is_ipv6 = server_addr.is_ipv6();
+        let existing_ep = self.endpoint.read().ok().and_then(|guard| {
+            guard
+                .as_ref()
+                .filter(|(_, v6)| *v6 == is_ipv6)
+                .map(|(ep, _)| ep.clone())
+        });
+        let (ep, created_new) = if let Some(ep) = existing_ep {
+            (ep, false)
         } else {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            let bind_addr: SocketAddr = if is_ipv6 {
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0)
+            } else {
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+            };
+            let std_sock = crate::quic::socket(bind_addr)
+                .with_context(|| format!("binding MASQUE client UDP socket on {bind_addr}"))?;
+            let mut ep = quinn::Endpoint::new(
+                quinn::EndpointConfig::default(),
+                None,
+                std_sock,
+                Arc::new(quinn::TokioRuntime),
+            )
+            .with_context(|| format!("creating MASQUE client QUIC endpoint on {bind_addr}"))?;
+            ep.set_default_client_config(self.client_config.clone());
+            (ep, true)
         };
-        let std_sock = crate::quic::socket(bind_addr)
-            .with_context(|| format!("binding MASQUE client UDP socket on {bind_addr}"))?;
-        let mut ep = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            std_sock,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .with_context(|| format!("creating MASQUE client QUIC endpoint on {bind_addr}"))?;
-        ep.set_default_client_config(self.client_config.clone());
         let sni = self.config.sni.as_deref().unwrap_or(&self.config.server);
         let conn = timeout(Duration::from_secs(10), ep.connect(server_addr, sni)?)
             .await
@@ -1658,7 +2015,9 @@ impl MasqueOutbound {
         let demux: DatagramDemux = Arc::new(RwLock::new(FastIntMap::default()));
         spawn_dgram_demux_task(conn.clone(), demux.clone());
 
-        *self.endpoint.write().unwrap() = Some(ep);
+        if created_new {
+            *self.endpoint.write().unwrap() = Some((ep, is_ipv6));
+        }
         *self.active.write().unwrap() = Some(ActiveClient {
             conn: conn.clone(),
             send_request: send_request.clone(),
@@ -1670,27 +2029,33 @@ impl MasqueOutbound {
     /// Open a CONNECT-UDP tunnel (RFC 9298) to `target`.
     pub async fn connect_udp(&self, target: &Target) -> Result<MasqueUdpTunnel> {
         let (conn, mut send_request, demux) = self.ensure_connection().await?;
-        let host_str = match &target.host {
-            Host::Name(d) => d.clone(),
-            Host::Ip(ip) => ip.to_string(),
-        };
         let template = self
             .config
             .uri_template
             .as_deref()
             .unwrap_or(DEFAULT_UDP_URI_TEMPLATE);
-        let path = format_udp_path(template, &host_str, target.port);
-        let authority = format!("{}:{}", self.config.server, self.config.port);
-        let uri = format!("https://{authority}{path}");
+        let mut uri = String::with_capacity(self.uri_prefix.len() + template.len() + 48);
+        uri.push_str(&self.uri_prefix);
+        match &target.host {
+            Host::Name(d) => write_udp_path(&mut uri, template, d, target.port),
+            Host::Ip(ip) => {
+                use std::io::Write as _;
+                let mut ip_buf = [0u8; 64];
+                let mut cursor = std::io::Cursor::new(&mut ip_buf[..]);
+                let _ = write!(cursor, "{ip}");
+                let len = cursor.position() as usize;
+                let ip_str = std::str::from_utf8(&ip_buf[..len]).unwrap_or("");
+                write_udp_path(&mut uri, template, ip_str, target.port);
+            }
+        }
 
         let mut req_builder = Request::builder()
             .method(Method::CONNECT)
             .uri(uri)
-            .header("capsule-protocol", "?1")
+            .header("capsule-protocol", HeaderValue::from_static("?1"))
             .extension(h3::ext::Protocol::CONNECT_UDP);
-        if let Some(token) = &self.config.auth_token {
-            req_builder =
-                req_builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(auth) = &self.auth_header {
+            req_builder = req_builder.header(http::header::AUTHORIZATION, auth.clone());
         }
         let req = req_builder.body(())?;
 
@@ -1718,7 +2083,7 @@ impl MasqueOutbound {
                 recv_stream,
                 dgram_rx,
                 dgram_closed: false,
-                cap_buf: BytesMut::new(),
+                cap_buf: CapsuleStreamBuf::default(),
                 demux,
                 qsid,
             },
@@ -1733,18 +2098,19 @@ impl MasqueOutbound {
             .uri_template
             .as_deref()
             .unwrap_or(DEFAULT_IP_URI_TEMPLATE);
-        let path = format_ip_path(template, target, ipproto);
-        let authority = format!("{}:{}", self.config.server, self.config.port);
-        let uri = format!("https://{authority}{path}");
+        let mut uri = String::with_capacity(
+            self.uri_prefix.len() + template.len() + target.len() + ipproto.len(),
+        );
+        uri.push_str(&self.uri_prefix);
+        write_ip_path(&mut uri, template, target, ipproto);
 
         let mut req_builder = Request::builder()
             .method(Method::CONNECT)
             .uri(uri)
-            .header("capsule-protocol", "?1")
+            .header("capsule-protocol", HeaderValue::from_static("?1"))
             .extension(h3::ext::Protocol::CONNECT_IP);
-        if let Some(token) = &self.config.auth_token {
-            req_builder =
-                req_builder.header(http::header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(auth) = &self.auth_header {
+            req_builder = req_builder.header(http::header::AUTHORIZATION, auth.clone());
         }
         let req = req_builder.body(())?;
 
@@ -1769,7 +2135,7 @@ impl MasqueOutbound {
             recv_stream,
             dgram_rx,
             dgram_closed: false,
-            cap_buf: BytesMut::new(),
+            cap_buf: CapsuleStreamBuf::default(),
             demux,
             assigned_addresses: Vec::new(),
             advertised_routes: Vec::new(),
@@ -1802,7 +2168,7 @@ pub struct MasqueUdpReceiver {
     recv_stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     dgram_rx: mpsc::Receiver<Bytes>,
     dgram_closed: bool,
-    cap_buf: BytesMut,
+    cap_buf: CapsuleStreamBuf,
     demux: DatagramDemux,
     qsid: u64,
 }
@@ -1810,7 +2176,7 @@ pub struct MasqueUdpReceiver {
 impl MasqueUdpReceiver {
     async fn recv_inner(&mut self) -> std::result::Result<Option<Bytes>, (anyhow::Error, bool)> {
         loop {
-            match Capsule::decode(&mut self.cap_buf) {
+            match self.cap_buf.decode_next() {
                 Ok(Some(Capsule::Datagram {
                     context_id: CONTEXT_ID_DEFAULT,
                     payload,
@@ -1833,7 +2199,7 @@ impl MasqueUdpReceiver {
                 chunk = self.recv_stream.recv_data() => {
                     match chunk.map_err(|err| (anyhow::Error::from(err), false))? {
                         Some(data) => {
-                            if let Err(err) = append_capsule_chunk(&mut self.cap_buf, data) {
+                            if let Err(err) = self.cap_buf.push_chunk(data) {
                                 self.recv_stream
                                     .stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
                                 return Err((err, true));
@@ -1902,7 +2268,7 @@ pub struct MasqueIpTunnel {
     recv_stream: h3::client::RequestStream<h3_quinn::RecvStream, Bytes>,
     dgram_rx: mpsc::Receiver<Bytes>,
     dgram_closed: bool,
-    cap_buf: BytesMut,
+    cap_buf: CapsuleStreamBuf,
     demux: DatagramDemux,
     pub assigned_addresses: Vec<AssignedAddress>,
     pub advertised_routes: Vec<IpAddressRange>,
@@ -1930,7 +2296,7 @@ impl MasqueIpTunnel {
     /// `ROUTE_ADVERTISEMENT` control capsules along the way.
     pub async fn recv_packet(&mut self) -> Result<Option<Bytes>> {
         loop {
-            match Capsule::decode(&mut self.cap_buf) {
+            match self.cap_buf.decode_next() {
                 Ok(Some(Capsule::Datagram {
                     context_id: CONTEXT_ID_DEFAULT,
                     payload,
@@ -1963,7 +2329,7 @@ impl MasqueIpTunnel {
                 chunk = self.recv_stream.recv_data() => {
                     match chunk? {
                         Some(data) => {
-                            if let Err(err) = append_capsule_chunk(&mut self.cap_buf, data) {
+                            if let Err(err) = self.cap_buf.push_chunk(data) {
                                 self.recv_stream
                                     .stop_sending(h3::error::Code::H3_DATAGRAM_ERROR);
                                 self.send_stream

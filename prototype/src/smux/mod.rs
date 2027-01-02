@@ -21,7 +21,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use bytes::BytesMut;
 use serde::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{Semaphore, mpsc};
@@ -187,7 +186,7 @@ pub(crate) async fn relay_with_config(
                 writer,
                 queue,
                 preface.padding,
-                Some(&context),
+                Some(Arc::new(context)),
                 vision,
                 brutal,
                 fd,
@@ -374,13 +373,13 @@ where
         flow: ctx.flow(),
         sniffing: &ctx.inbound.sniffing,
     };
-    let (mut read, mut write) = stream.into_split();
-    let (tx, rx) = mpsc::channel(16);
-    let (replies, mut down) = mpsc::channel::<udp::Packet>(16);
+    let (read, mut write) = stream.into_split();
+    let (tx, rx) = mpsc::channel(64);
+    let (replies, mut down) = mpsc::channel::<udp::Packet>(64);
     let activity = udp::Activity::new();
     let upload = async {
-        let mut slab = BytesMut::new();
-        while let Ok(packet) = wire::packet_with_slab(&mut read, fixed.as_ref(), &mut slab).await {
+        let mut reader = wire::PacketReader::new(read);
+        while let Ok(packet) = reader.next(fixed.as_ref()).await {
             activity.touch();
             if tx.send(packet).await.is_err() {
                 break;
@@ -393,15 +392,32 @@ where
         result
     };
     let download = async {
+        const MAX_UDP_BATCH: usize = 16 * 1024;
         let mut buf = Vec::new();
         while let Some(packet) = down.recv().await {
             activity.touch();
-            wire::datagram_into(
+            buf.clear();
+            wire::append_datagram_into(
                 fixed.is_none().then_some(&packet.target),
                 &packet.data,
                 &mut buf,
             )?;
+            while buf.len() < MAX_UDP_BATCH {
+                match down.try_recv() {
+                    Ok(more) => {
+                        wire::append_datagram_into(
+                            fixed.is_none().then_some(&more.target),
+                            &more.data,
+                            &mut buf,
+                        )?;
+                    }
+                    Err(_) => break,
+                }
+            }
             write.write_all(&buf).await.context("SMUX UDP reply")?;
+            if buf.capacity() > 64 * 1024 {
+                buf = Vec::new();
+            }
         }
         Ok(())
     };
