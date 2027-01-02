@@ -53,11 +53,19 @@ pub struct Inbound {
     pub mtu: u16,
     pub tun_fd: Option<i32>,
     pub addresses: Vec<IpNet>,
+    pub auto_route: Option<crate::tun_auto_route::AutoRouteConfig>,
     pub packet_info: bool,
     pub udp_timeout: Duration,
     pub max_tcp_sessions: usize,
     pub max_udp_sessions: usize,
     pub sniffing: Sniffing,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum AutoRouteSetting {
+    Bool(bool),
+    Config(crate::tun_auto_route::AutoRouteConfig),
 }
 
 #[derive(Deserialize)]
@@ -82,8 +90,8 @@ struct Settings {
     // Xray (`gateway`) names the interface addresses; xrust used `address` first.
     #[serde(default, alias = "gateway")]
     address: StringList,
-    #[serde(default)]
-    auto_route: bool,
+    #[serde(default, alias = "auto_route")]
+    auto_route: Option<AutoRouteSetting>,
     // Xray TUN fields xrust does not implement; accepted only to be reported loudly.
     #[serde(default)]
     dns: StringList,
@@ -115,14 +123,6 @@ impl Inbound {
             serde_json::from_value(value).context("invalid tun inbound configuration")?;
         let settings = profile.settings.unwrap_or_default();
         let _ = settings.user_level;
-
-        if settings.auto_route {
-            // Not fatal: such configs have always started, with routes set by the host.
-            crate::log::warn(
-                "proxy/tun",
-                "autoRoute is ignored; configure routes externally",
-            );
-        }
 
         // Xray refuses to start a TUN whose system DNS would bypass it; do the same
         // rather than bring up an interface that silently leaks DNS.
@@ -203,12 +203,65 @@ impl Inbound {
             settings.max_udp_sessions
         };
 
+        let auto_route = match settings.auto_route {
+            None | Some(AutoRouteSetting::Bool(false)) => None,
+            Some(AutoRouteSetting::Bool(true)) => {
+                let mut inet4 = addresses.iter().find_map(|net| match net {
+                    IpNet::V4(v4) => Some(*v4),
+                    IpNet::V6(_) => None,
+                });
+                let inet6 = addresses.iter().find_map(|net| match net {
+                    IpNet::V6(v6) => Some(*v6),
+                    IpNet::V4(_) => None,
+                });
+                if inet4.is_none() && inet6.is_none() {
+                    inet4 = Some("198.18.0.1/30".parse().expect("valid default tun v4 CIDR"));
+                }
+                let cfg = crate::tun_auto_route::AutoRouteConfig {
+                    enabled: true,
+                    interface_name: name.clone(),
+                    inet4_address: inet4,
+                    inet6_address: inet6,
+                    mtu,
+                    ..Default::default()
+                };
+                cfg.validate()
+                    .context("invalid tun autoRoute configuration")?;
+                Some(cfg)
+            }
+            Some(AutoRouteSetting::Config(mut cfg)) => {
+                if cfg.enabled {
+                    if cfg.interface_name.trim().is_empty()
+                        || (cfg.interface_name == DEFAULT_TUN_NAME && name != DEFAULT_TUN_NAME)
+                    {
+                        cfg.interface_name = name.clone();
+                    }
+                    if cfg.inet4_address.is_none() && cfg.inet6_address.is_none() {
+                        cfg.inet4_address = addresses.iter().find_map(|net| match net {
+                            IpNet::V4(v4) => Some(*v4),
+                            IpNet::V6(_) => None,
+                        });
+                        cfg.inet6_address = addresses.iter().find_map(|net| match net {
+                            IpNet::V6(v6) => Some(*v6),
+                            IpNet::V4(_) => None,
+                        });
+                    }
+                    cfg.validate()
+                        .context("invalid tun autoRoute configuration")?;
+                    Some(cfg)
+                } else {
+                    None
+                }
+            }
+        };
+
         Ok(Self {
             tag: profile.tag,
             name,
             mtu,
             tun_fd,
             addresses,
+            auto_route,
             packet_info,
             udp_timeout,
             max_tcp_sessions,
@@ -221,14 +274,20 @@ impl Inbound {
     /// needs a restart is folded into the first component (equality is all that matters).
     pub(crate) fn bind_key(&self) -> (String, u16, Option<i32>) {
         let addresses: Vec<String> = self.addresses.iter().map(ToString::to_string).collect();
+        let auto_route_key = self
+            .auto_route
+            .as_ref()
+            .and_then(|c| serde_json::to_string(c).ok())
+            .unwrap_or_default();
         let fingerprint = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             self.name,
             addresses.join(","),
             self.packet_info,
             self.udp_timeout.as_secs(),
             self.max_tcp_sessions,
             self.max_udp_sessions,
+            auto_route_key,
         );
         (fingerprint, self.mtu, self.tun_fd)
     }
@@ -554,6 +613,39 @@ mod unix {
         tokio::pin!(sleep);
 
         let mut shutdown = crate::inbound_pipeline::ShutdownToken::new(shutdown);
+
+        let _auto_route_guard = inbound.auto_route.as_ref().and_then(|cfg| {
+            if !cfg.enabled {
+                return None;
+            }
+            let mut manager = crate::tun_auto_route::AutoRouteManager::new(cfg.clone());
+            match manager.apply() {
+                Ok(()) => {
+                    crate::inbound_pipeline::log_inbound_event(
+                        &inbound.tag,
+                        "tun",
+                        None,
+                        "tun",
+                        crate::log::Level::Info,
+                        &format!("autoRoute applied for interface {}", cfg.interface_name),
+                    );
+                    Some(manager)
+                }
+                Err(err) => {
+                    crate::inbound_pipeline::log_inbound_event(
+                        &inbound.tag,
+                        "tun",
+                        None,
+                        "tun",
+                        crate::log::Level::Warning,
+                        &format!(
+                            "autoRoute setup failed (continuing without auto routes): {err:#}"
+                        ),
+                    );
+                    None
+                }
+            }
+        });
 
         crate::inbound_pipeline::log_inbound_event(
             &inbound.tag,
@@ -2312,5 +2404,66 @@ mod tests {
         assert!(unix::macos::parse_utun_unit("utun-1").is_err());
         assert!(unix::macos::parse_utun_unit("utun+1").is_err());
         assert!(unix::macos::parse_utun_unit("utunabc").is_err());
+    }
+
+    #[test]
+    fn tun_auto_route_bool_and_object_parsing_and_plan() {
+        let inbound_bool = Inbound::parse(serde_json::json!({
+            "tag": "tun-auto-bool",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun8",
+                "mtu": 1400,
+                "address": ["198.18.0.1/30"],
+                "autoRoute": true
+            }
+        }))
+        .unwrap();
+        let cfg = inbound_bool
+            .auto_route
+            .as_ref()
+            .expect("auto_route enabled");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.interface_name, "utun8");
+        assert_eq!(cfg.mtu, 1400);
+        assert_eq!(cfg.inet4_address, Some("198.18.0.1/30".parse().unwrap()));
+        let mgr = crate::tun_auto_route::AutoRouteManager::new(cfg.clone());
+        let plan = mgr.plan();
+        assert!(!plan.setup.is_empty());
+        assert!(!plan.teardown.is_empty());
+
+        let inbound_obj = Inbound::parse(serde_json::json!({
+            "tag": "tun-auto-obj",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun9",
+                "address": ["198.18.1.1/30"],
+                "auto_route": {
+                    "enabled": true,
+                    "strictRoute": true,
+                    "excludeCidrs": ["10.0.0.0/8"]
+                }
+            }
+        }))
+        .unwrap();
+        let obj_cfg = inbound_obj.auto_route.as_ref().expect("auto_route object");
+        assert!(obj_cfg.enabled);
+        assert!(obj_cfg.strict_route);
+        assert_eq!(obj_cfg.interface_name, "utun9");
+        assert_eq!(
+            obj_cfg.inet4_address,
+            Some("198.18.1.1/30".parse().unwrap())
+        );
+        assert_eq!(obj_cfg.exclude_cidrs.len(), 1);
+
+        let inbound_disabled = Inbound::parse(serde_json::json!({
+            "tag": "tun-auto-off",
+            "protocol": "tun",
+            "settings": {
+                "autoRoute": false
+            }
+        }))
+        .unwrap();
+        assert!(inbound_disabled.auto_route.is_none());
     }
 }

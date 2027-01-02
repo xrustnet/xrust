@@ -780,6 +780,9 @@ pub async fn run_cli() -> Result<()> {
         let clash_state = Arc::new(api_clash::ClashApiState::new(Some(
             config.state.stats.metrics.clone(),
         )));
+        if let Backend::Native(router) = config.backend.as_ref() {
+            clash_state.set_proxy_groups(router.proxy_groups());
+        }
         config.backend.set_clash_api(Some(clash_state.clone()));
         let backend = config.backend.clone();
         let shutdown = shutdown_rx.clone();
@@ -789,6 +792,7 @@ pub async fn run_cli() -> Result<()> {
             res
         });
     }
+    let mut auto_redirect = config.auto_redirect.clone().and_then(start_auto_redirect);
     let mut extra_quic_endpoints = Vec::new();
     for inbound in std::mem::take(&mut config.tuic) {
         let inbound = Arc::new(inbound);
@@ -1112,11 +1116,51 @@ pub async fn run_cli() -> Result<()> {
             endpoint.close(0u32.into(), b"shutdown");
         }
         services.abort_all();
+        if let Some(mut redirect) = auto_redirect.take()
+            && let Err(err) = redirect.cleanup()
+        {
+            log::warn("tproxy", &format!("auto_redirect cleanup failed: {err:#}"));
+        }
     }
     if let Some(mut child) = config.companion.take() {
         child.kill().await?;
     }
     Ok(())
+}
+
+fn start_auto_redirect(cfg: tproxy::AutoRedirectConfig) -> Option<tproxy::NftablesRedirect> {
+    if !cfg.enabled {
+        return None;
+    }
+    match tproxy::NftablesRedirect::new(cfg) {
+        Ok(mut redirect) => match redirect.apply() {
+            Ok(()) => {
+                log::info(
+                    "tproxy",
+                    &format!(
+                        "auto_redirect nftables rules applied (table={}, port={})",
+                        redirect.config().table_name,
+                        redirect.config().tproxy_port
+                    ),
+                );
+                Some(redirect)
+            }
+            Err(err) => {
+                log::warn(
+                    "tproxy",
+                    &format!("auto_redirect setup skipped/failed: {err:#}"),
+                );
+                None
+            }
+        },
+        Err(err) => {
+            log::warn(
+                "tproxy",
+                &format!("invalid auto_redirect configuration: {err:#}"),
+            );
+            None
+        }
+    }
 }
 
 async fn shutdown_signal() -> Result<()> {
@@ -5541,5 +5585,28 @@ mod stealth_resilience_tests {
         .unwrap();
         assert!(result.is_none());
         assert_eq!(bytes, vec![0x16, 0x03, 0x01, 0xff, 0xff]);
+    }
+
+    #[test]
+    fn start_auto_redirect_handles_disabled_and_invalid_configs_cleanly() {
+        let disabled = tproxy::AutoRedirectConfig::default();
+        assert!(!disabled.enabled);
+        assert!(start_auto_redirect(disabled).is_none());
+
+        let invalid = tproxy::AutoRedirectConfig {
+            enabled: true,
+            tproxy_port: 0,
+            ..Default::default()
+        };
+        assert!(start_auto_redirect(invalid).is_none());
+
+        #[cfg(not(target_os = "linux"))]
+        {
+            let valid_non_linux = tproxy::AutoRedirectConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            assert!(start_auto_redirect(valid_non_linux).is_none());
+        }
     }
 }

@@ -1539,6 +1539,7 @@ struct Policy {
     fakedns: Option<Arc<crate::fakedns::FakeDns>>,
     observer: Option<Arc<Observer>>,
     has_portals: bool,
+    has_process_rules: bool,
     balancers: Arc<HashMap<Arc<str>, Balancer>>,
     rules: Vec<Arc<Rule>>,
     removed_rules: Vec<bool>,
@@ -1551,10 +1552,19 @@ struct Policy {
     /// Indices into `rules` of active non-indexed rules that carry a destination `ip` condition.
     ip_rules: Vec<u32>,
     rule_sets: Arc<crate::srs::RuleSetManager>,
+    proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
     outbounds: HashMap<Arc<str>, Arc<Egress>>,
 }
 
 impl Policy {
+    fn recompute_has_process_rules(&mut self) {
+        self.has_process_rules = self
+            .rules
+            .iter()
+            .enumerate()
+            .any(|(i, r)| !self.removed_rules[i] && (r.present_mask & FIELD_PROCESS) != 0);
+    }
+
     fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
         if let Some(dns) = self.dns.as_mut().and_then(Arc::get_mut) {
             dns.set_fakedns(fakedns.clone());
@@ -2042,6 +2052,7 @@ impl Router {
         burst_observatory: Option<BurstObservatoryConfig>,
         portals: Vec<Arc<crate::reverse::Portal>>,
         local: HashSet<String>,
+        proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
     ) -> Result<Policy> {
         let has_portals = portals.iter().any(|p| !p.is_vless());
         // As Xray: with no outbound there is no default handler and traffic is dropped.
@@ -2143,7 +2154,10 @@ impl Router {
         for rule in &rules {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
-                    handlers.contains_key(tag.as_ref()),
+                    handlers.contains_key(tag.as_ref())
+                        || proxy_groups
+                            .as_ref()
+                            .is_some_and(|pg| pg.contains_group(tag.as_ref())),
                     "rule references an unknown outbound or balancer"
                 ),
                 Destination::Balancer(tag) => ensure!(
@@ -2189,6 +2203,10 @@ impl Router {
             ))),
             (None, None) => None,
         };
+        let has_process_rules = rules
+            .iter()
+            .enumerate()
+            .any(|(i, r)| !removed_rules[i] && (r.present_mask & FIELD_PROCESS) != 0);
         Ok(Policy {
             local,
             default,
@@ -2198,6 +2216,7 @@ impl Router {
             fakedns,
             observer,
             has_portals,
+            has_process_rules,
             balancers: Arc::new(balancers),
             rules,
             removed_rules,
@@ -2208,6 +2227,7 @@ impl Router {
             non_trie_rules,
             ip_rules,
             rule_sets,
+            proxy_groups,
             outbounds: handlers,
         })
     }
@@ -2219,6 +2239,17 @@ impl Router {
         dns: Option<dns::Config>,
         portals: Vec<Arc<crate::reverse::Portal>>,
     ) -> Result<Self> {
+        Self::new_with_proxy_groups(config, outbounds, allow, dns, portals, None)
+    }
+
+    pub fn new_with_proxy_groups(
+        config: RoutingConfig,
+        outbounds: Vec<Outbound>,
+        allow: Option<Vec<SocketAddr>>,
+        dns: Option<dns::Config>,
+        portals: Vec<Arc<crate::reverse::Portal>>,
+        proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
+    ) -> Result<Self> {
         let policy = Self::compile_policy(
             config,
             outbounds,
@@ -2228,6 +2259,7 @@ impl Router {
             None,
             portals,
             HashSet::new(),
+            proxy_groups,
         )?;
         let (routing_events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
@@ -2266,6 +2298,7 @@ impl Router {
             burst_observatory,
             portals,
             local,
+            self.proxy_groups(),
         )?;
         Ok(PreparedRouterPolicy(next))
     }
@@ -2304,6 +2337,10 @@ impl Router {
 
     pub fn rule_sets(&self) -> Arc<crate::srs::RuleSetManager> {
         self.policy.read().unwrap().rule_sets.clone()
+    }
+
+    pub fn proxy_groups(&self) -> Option<Arc<crate::proxy_groups::ProxyGroupManager>> {
+        self.policy.read().unwrap().proxy_groups.clone()
     }
 
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
@@ -2435,7 +2472,14 @@ impl Router {
     /// when a balancer has nothing to offer.
     fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> TagRef<'a> {
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => TagRef::Borrowed(tag.as_ref()),
+            Some(Destination::Outbound(tag)) => {
+                if let Some(pg) = policy.proxy_groups.as_ref()
+                    && let Some(resolved) = pg.resolve_arc(tag.as_ref())
+                {
+                    return TagRef::Shared(resolved);
+                }
+                TagRef::Borrowed(tag.as_ref())
+            }
             Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
                 Some(balancer) => balancer
                     .pick_arc(policy.observer.as_deref(), self.active_hints())
@@ -2454,7 +2498,14 @@ impl Router {
         static BLOCK_TAG: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
         let block = || Arc::clone(BLOCK_TAG.get_or_init(|| Arc::from("block")));
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => Arc::clone(tag),
+            Some(Destination::Outbound(tag)) => {
+                if let Some(pg) = policy.proxy_groups.as_ref()
+                    && let Some(resolved) = pg.resolve_arc(tag.as_ref())
+                {
+                    return resolved;
+                }
+                Arc::clone(tag)
+            }
             Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
                 Some(balancer) => balancer
                     .pick_arc(policy.observer.as_deref(), self.active_hints())
@@ -2582,6 +2633,7 @@ impl Router {
             .non_trie_rules
             .retain(|&idx| !removed_flags[idx as usize]);
         policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+        policy.recompute_has_process_rules();
         self.rules_gen.fetch_add(1, Release);
         true
     }
@@ -2677,6 +2729,7 @@ impl Router {
             policy.rules.push(Arc::new(outcome.rule));
             policy.removed_rules.push(false);
         }
+        policy.recompute_has_process_rules();
         self.rules_gen.fetch_add(1, Release);
         Ok(())
     }
@@ -2886,6 +2939,16 @@ impl Router {
                         .any(|p| p.eq_ignore_ascii_case("bittorrent"))
             })
         })
+    }
+
+    /// Fast-path check indicating whether any active routing rule inspects
+    /// local process metadata (`processName`, `processPath`, `packageName`, `uid`).
+    ///
+    /// Returns `false` via the thread-local policy cache with zero allocations
+    /// and zero syscalls when no process rules are configured.
+    #[inline]
+    pub fn has_process_rules(&self) -> bool {
+        self.with_policy(|_, policy| policy.has_process_rules)
     }
 
     pub fn active_hints(&self) -> Option<&crate::hints::HintCache> {
@@ -3110,6 +3173,17 @@ impl Router {
             .try_with(|l| u16::try_from(*l).unwrap_or(u16::MAX))
             .unwrap_or(0);
         let mut current_inbound = Cow::Borrowed(flow.inbound);
+        let process_info = if self.has_process_rules() {
+            let proto = if network.eq_ignore_ascii_case("udp") {
+                crate::process_match::SocketProtocol::Udp
+            } else {
+                crate::process_match::SocketProtocol::Tcp
+            };
+            let remote = (flow.listener.port() != 0).then_some(flow.listener);
+            crate::process_match::lookup_process_async(proto, flow.peer, remote).await
+        } else {
+            None
+        };
         let mut resolved_ips: Option<Arc<[IpAddr]>> = None;
         let mut loopback_hops = 0u8;
         let (tag, egress, action, balancer, open, system_dns) = loop {
@@ -3132,7 +3206,7 @@ impl Router {
                     inbound: &current_inbound,
                     user: flow.email,
                     protocol: detected.protocol,
-                    process: None,
+                    process: process_info.clone(),
                     attrs: None,
                 };
                 self.with_policy(|gen_before, policy| -> Result<RouteStep> {
@@ -3258,7 +3332,7 @@ impl Router {
                         inbound: &current_inbound,
                         user: flow.email,
                         protocol: detected.protocol,
-                        process: None,
+                        process: process_info.clone(),
                         attrs: None,
                     };
                     self.with_policy(|cur_gen, policy| -> Result<RouteStep> {
@@ -3469,6 +3543,7 @@ impl Router {
                     .non_trie_rules
                     .retain(|&idx| !removed_flags[idx as usize]);
                 policy.ip_rules.retain(|&idx| !removed_flags[idx as usize]);
+                policy.recompute_has_process_rules();
             }
             policy.outbounds.remove(tag);
         });
@@ -5527,5 +5602,126 @@ mod tests {
                 .0,
             "DIRECT"
         );
+    }
+
+    #[test]
+    fn router_resolves_and_switches_select_proxy_group() {
+        use crate::proxy_groups::{ProxyGroupConfig, ProxyGroupManager, ProxyGroupType};
+
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "node-a", "protocol": "freedom" },
+            { "tag": "node-b", "protocol": "freedom" }
+        ]))
+        .unwrap();
+
+        let routing: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "domain": ["full:app.example.com"],
+                    "outboundTag": "Proxy"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let manager = Arc::new(ProxyGroupManager::new(
+            vec![ProxyGroupConfig {
+                name: "Proxy".to_owned(),
+                kind: ProxyGroupType::Select,
+                proxies: vec!["node-a".to_owned(), "node-b".to_owned()],
+                use_providers: Vec::new(),
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 150,
+                lazy: true,
+            }],
+            Vec::new(),
+        ));
+
+        let router = Router::new_with_proxy_groups(
+            routing,
+            outbounds,
+            None,
+            None,
+            Vec::new(),
+            Some(manager.clone()),
+        )
+        .unwrap();
+
+        assert!(router.proxy_groups().is_some());
+        assert_eq!(
+            router
+                .eval_route_sync(Some("app.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "node-a"
+        );
+
+        manager.select("Proxy", "node-b").unwrap();
+        assert_eq!(
+            router
+                .eval_route_sync(Some("app.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "node-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn router_has_process_rules_fast_path_and_dynamic_updates() {
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "proxy", "protocol": "blackhole"}
+        ]))
+        .unwrap();
+
+        let routing_no_proc: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "rules": [
+                {"type": "field", "domain": ["domain:example.com"], "outboundTag": "proxy"}
+            ]
+        }))
+        .unwrap();
+        let router = Router::new(routing_no_proc, outbounds, None, None).unwrap();
+        assert!(!router.has_process_rules());
+
+        // Dynamically adding a process rule flips `has_process_rules()` to true.
+        let proc_rule: RuleConfig = serde_json::from_value(serde_json::json!({
+            "type": "field",
+            "ruleTag": "proc-rule",
+            "processName": ["curl"],
+            "outboundTag": "proxy"
+        }))
+        .unwrap();
+        router.add_rules(vec![proc_rule], true).unwrap();
+        assert!(router.has_process_rules());
+
+        // Routing through `Router::route` with `has_process_rules() == true` completes cleanly.
+        let flow = crate::backend::Flow {
+            inbound: "in",
+            email: "",
+            id: uuid::Uuid::nil(),
+            route: 0,
+            peer: "127.0.0.1:45678".parse().unwrap(),
+            listener: "127.0.0.1:1080".parse().unwrap(),
+        };
+        let target = Target {
+            host: Host::Ip(IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))),
+            port: 443,
+        };
+        let route = router
+            .route(
+                &target,
+                "tcp",
+                flow,
+                &crate::sniff::Sniffing::default(),
+                &crate::sniff::Detected::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(route.tag.as_ref(), "direct");
+
+        // Removing the process rule flips `has_process_rules()` back to false.
+        assert!(router.remove_rule("proc-rule"));
+        assert!(!router.has_process_rules());
     }
 }
