@@ -1,6 +1,5 @@
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod imp {
-    use std::cell::RefCell;
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -9,9 +8,8 @@ mod imp {
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
 
-    const LOCAL_PIPE_LIMIT: usize = 8;
-    const POOL_SHARDS: usize = 8;
-    const GLOBAL_PIPE_CAP: usize = 512;
+    // A pipe holds two FDs; keep at most eight idle descriptors process-wide.
+    const IDLE_PIPE_CAP: usize = 4;
     /// Go's maxSpliceSize: the most one splice asks for, and the capacity of a busy pipe.
     const CHUNK: usize = 1 << 20;
     /// Capacity of every other pipe; the kernel's per-user quota holds about a thousand.
@@ -21,23 +19,8 @@ mod imp {
     /// Large pipes at once: half of the default quota of an unprivileged user.
     const BIG_PIPES: usize = 32;
     static BIG: AtomicUsize = AtomicUsize::new(0);
-    static SHARD_POOLS: [Mutex<Vec<Pipe>>; POOL_SHARDS] = [
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-        Mutex::new(Vec::new()),
-    ];
-    static NEXT_THREAD_SHARD: AtomicUsize = AtomicUsize::new(0);
+    static IDLE_PIPES: Mutex<Vec<Pipe>> = Mutex::new(Vec::new());
     static OPEN: AtomicUsize = AtomicUsize::new(0);
-
-    thread_local! {
-        static LOCAL_PIPES: RefCell<Vec<Pipe>> = const { RefCell::new(Vec::new()) };
-        static THREAD_SHARD: usize = NEXT_THREAD_SHARD.fetch_add(1, Relaxed) & (POOL_SHARDS - 1);
-    }
 
     fn default_pipe_is_small() -> bool {
         static IS_4K_PAGE: OnceLock<bool> = OnceLock::new();
@@ -47,9 +30,8 @@ mod imp {
         })
     }
 
-    fn global_shard_limit() -> usize {
-        let total = (max_open_pipes() / 4).min(GLOBAL_PIPE_CAP);
-        total.div_ceil(POOL_SHARDS)
+    fn idle_pipe_limit(max_open: usize) -> usize {
+        (max_open / 4).min(IDLE_PIPE_CAP)
     }
 
     fn pipe_budget(soft_fd_limit: usize) -> usize {
@@ -150,14 +132,7 @@ mod imp {
 
     impl Lease {
         fn acquire() -> io::Result<Self> {
-            let local = LOCAL_PIPES
-                .try_with(|pool| pool.borrow_mut().pop())
-                .ok()
-                .flatten();
-            let reused = local.or_else(|| {
-                let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                SHARD_POOLS[shard].lock().unwrap().pop()
-            });
+            let reused = IDLE_PIPES.try_lock().ok().and_then(|mut pool| pool.pop());
             let pipe = match reused {
                 Some(pipe) => pipe,
                 None => {
@@ -225,27 +200,12 @@ mod imp {
         fn drop(&mut self) {
             // Cancellation can leave payload in the pipe. Close that pipe to keep
             // data from different connections isolated.
-            if self.pending == 0 && self.pipe.as_mut().is_some_and(Pipe::shrink) {
-                let pipe = self.pipe.take().expect("active splice pipe");
-                let returned = LOCAL_PIPES.try_with(|pool| {
-                    let mut pool = pool.borrow_mut();
-                    if pool.len() < LOCAL_PIPE_LIMIT {
-                        pool.push(pipe);
-                        None
-                    } else {
-                        Some(pipe)
-                    }
-                });
-                if let Ok(Some(pipe)) = returned {
-                    let cap = global_shard_limit();
-                    if cap > 0 {
-                        let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                        let mut pool = SHARD_POOLS[shard].lock().unwrap();
-                        if pool.len() < cap {
-                            pool.push(pipe);
-                        }
-                    }
-                }
+            if self.pending == 0
+                && self.pipe.as_mut().is_some_and(Pipe::shrink)
+                && let Ok(mut pool) = IDLE_PIPES.try_lock()
+                && pool.len() < idle_pipe_limit(max_open_pipes())
+            {
+                pool.push(self.pipe.take().expect("active splice pipe"));
             }
         }
     }
@@ -522,6 +482,28 @@ mod imp {
             first.readable().await?;
             assert_eq!(first.try_read(&mut back)?, 4);
             assert_eq!(&back, b"back");
+            Ok(())
+        }
+
+        #[test]
+        fn workers_share_at_most_eight_idle_pipe_fds() -> io::Result<()> {
+            assert_eq!(idle_pipe_limit(3), 0);
+            assert_eq!(idle_pipe_limit(12), 3);
+            assert_eq!(idle_pipe_limit(4096), 4);
+            let mut leases = Vec::new();
+            for _ in 0..10 {
+                match Lease::acquire() {
+                    Ok(lease) => leases.push(lease),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            let other = leases.split_off(leases.len() / 2);
+            std::thread::spawn(move || drop(other)).join().unwrap();
+            drop(leases);
+            let pool = IDLE_PIPES.lock().unwrap();
+            assert!(pool.len() <= idle_pipe_limit(max_open_pipes()));
+            assert!(pool.iter().all(|pipe| pipe.big.is_none()));
             Ok(())
         }
 
