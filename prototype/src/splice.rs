@@ -136,6 +136,7 @@ mod imp {
         // Fields drop in declaration order: release the slot after both FDs close.
         _slot: PipeSlot<'static>,
         big: Option<PipeSlot<'static>>,
+        pooled: Option<PipeSlot<'static>>,
     }
 
     impl Pipe {
@@ -189,8 +190,8 @@ mod imp {
                 })
                 .or_else(|| SHARD_POOLS[shard].0.lock().unwrap().pop());
             let mut pipe = match reused {
-                Some(pipe) => {
-                    POOLED.0.fetch_sub(1, Relaxed);
+                Some(mut pipe) => {
+                    pipe.pooled = None;
                     pipe
                 }
                 None => {
@@ -212,6 +213,7 @@ mod imp {
                             write: OwnedFd::from_raw_fd(fds[1]),
                             _slot: slot,
                             big: None,
+                            pooled: None,
                         }
                     }
                 }
@@ -270,15 +272,10 @@ mod imp {
             let Some(mut pipe) = self.pipe.take() else {
                 return;
             };
-            if POOLED
-                .0
-                .fetch_update(Relaxed, Relaxed, |n| {
-                    (n < MAX_POOLED_PIPES).then_some(n + 1)
-                })
-                .is_err()
-            {
+            let Ok(pooled) = PipeSlot::acquire(&POOLED.0, MAX_POOLED_PIPES) else {
                 return;
-            }
+            };
+            pipe.pooled = Some(pooled);
             // A pipe with `pipe.big.is_some()` already holds a valid `PipeSlot` within
             // `BIG_PIPES`, so parking it in `LOCAL_BIG_PIPES` or `SHARD_BIG_POOLS`
             // cannot exceed the global big-pipe quota.
@@ -304,14 +301,10 @@ mod imp {
                         drop(pool);
                         pipe = p;
                     }
-                    Err(_) => {
-                        POOLED.0.fetch_sub(1, Relaxed);
-                        return;
-                    }
+                    Err(_) => return,
                 }
             }
             if !pipe.shrink() {
-                POOLED.0.fetch_sub(1, Relaxed);
                 return;
             }
             let returned = LOCAL_PIPES.try_with(|pool| {
@@ -323,22 +316,16 @@ mod imp {
                     Some(pipe)
                 }
             });
-            match returned {
-                Ok(None) => return,
-                Ok(Some(pipe)) => {
-                    let cap = global_shard_limit();
-                    if cap > 0 {
-                        let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
-                        let mut pool = SHARD_POOLS[shard].0.lock().unwrap();
-                        if pool.len() < cap {
-                            pool.push(pipe);
-                            return;
-                        }
+            if let Ok(Some(pipe)) = returned {
+                let cap = global_shard_limit();
+                if cap > 0 {
+                    let shard = THREAD_SHARD.try_with(|&s| s).unwrap_or(0);
+                    let mut pool = SHARD_POOLS[shard].0.lock().unwrap();
+                    if pool.len() < cap {
+                        pool.push(pipe);
                     }
                 }
-                Err(_) => {}
             }
-            POOLED.0.fetch_sub(1, Relaxed);
         }
     }
 
