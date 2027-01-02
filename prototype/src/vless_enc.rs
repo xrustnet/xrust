@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io;
 use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, SystemTime};
@@ -613,6 +613,8 @@ impl ClientInstance {
                     read_plain_start: 0,
                     read_plain_end: 0,
                     pending_read_err: None,
+                    direct_read: Arc::new(AtomicBool::new(false)),
+                    direct_write: Arc::new(AtomicBool::new(false)),
                 });
             }
         }
@@ -756,6 +758,8 @@ impl ClientInstance {
             read_plain_start: 0,
             read_plain_end: 0,
             pending_read_err: None,
+            direct_read: Arc::new(AtomicBool::new(false)),
+            direct_write: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -794,7 +798,9 @@ async fn send_ticket_noise<S: AsyncWrite + Unpin>(conn: &mut S) {
     let mut noise = vec![0u8; noise_len];
     loop {
         let _ = rand::fill(&mut noise);
-        let hdr = [noise[0], noise[1], noise[2], noise[3], noise[4]];
+        // The 0-RTT client consumes `noise[0..16]` as `server_random` and decodes
+        // `noise[16..21]` as the first record header.
+        let hdr = [noise[16], noise[17], noise[18], noise[19], noise[20]];
         if decode_header(&hdr).is_err() {
             break;
         }
@@ -1119,6 +1125,8 @@ impl ServerInstance {
                 read_plain_start: 0,
                 read_plain_end: 0,
                 pending_read_err: None,
+                direct_read: Arc::new(AtomicBool::new(false)),
+                direct_write: Arc::new(AtomicBool::new(false)),
             });
         }
 
@@ -1208,29 +1216,40 @@ impl ServerInstance {
         server_hello.extend_from_slice(&tag);
 
         padding_lens[0] += pfs_kex_len + enc_ticket_len;
-        let mut offset = 0usize;
-        for (idx, l) in padding_lens.iter().enumerate() {
-            if *l > 0 {
-                conn.write_all(&server_hello[offset..offset + *l]).await?;
-                conn.flush().await?;
-                offset += *l;
-            }
-            if let Some(gap) = padding_gaps.get(idx) {
-                if !gap.is_zero() {
-                    tokio::time::sleep(*gap).await;
+        // Write `server_hello` and read/verify `client_pad` concurrently so large
+        // padding over flow-controlled transports (e.g. 64 KiB HTTP/2/gRPC/XHTTP
+        // windows) cannot deadlock when both peers fill their send windows.
+        let (mut rd, mut wr) = tokio::io::split(conn);
+        let write_hello = async {
+            let mut offset = 0usize;
+            for (idx, l) in padding_lens.iter().enumerate() {
+                if *l > 0 {
+                    wr.write_all(&server_hello[offset..offset + *l]).await?;
+                    wr.flush().await?;
+                    offset += *l;
+                }
+                if let Some(gap) = padding_gaps.get(idx) {
+                    if !gap.is_zero() {
+                        tokio::time::sleep(*gap).await;
+                    }
                 }
             }
-        }
-
-        // Read and verify client's padding
-        let mut client_pad_len_enc = [0u8; 18];
-        conn.read_exact(&mut client_pad_len_enc).await?;
-        let client_pad_len_plain = nfs_aead.open_in_place(None, &[], &mut client_pad_len_enc)?;
-        let client_pad_len =
-            u16::from_be_bytes([client_pad_len_plain[0], client_pad_len_plain[1]]) as usize;
-        let mut client_pad_enc = vec![0u8; client_pad_len];
-        conn.read_exact(&mut client_pad_enc).await?;
-        nfs_aead.open_in_place(None, &[], &mut client_pad_enc)?;
+            Ok::<(), anyhow::Error>(())
+        };
+        let read_client_pad = async {
+            let mut client_pad_len_enc = [0u8; 18];
+            rd.read_exact(&mut client_pad_len_enc).await?;
+            let client_pad_len_plain =
+                nfs_aead.open_in_place(None, &[], &mut client_pad_len_enc)?;
+            let client_pad_len =
+                u16::from_be_bytes([client_pad_len_plain[0], client_pad_len_plain[1]]) as usize;
+            let mut client_pad_enc = vec![0u8; client_pad_len];
+            rd.read_exact(&mut client_pad_enc).await?;
+            nfs_aead.open_in_place(None, &[], &mut client_pad_enc)?;
+            Ok::<(), anyhow::Error>(())
+        };
+        tokio::try_join!(write_hello, read_client_pad)?;
+        let conn = rd.unsplit(wr);
 
         let (out_xor, in_xor) = if self.xor_mode == 2 {
             (
@@ -1261,6 +1280,8 @@ impl ServerInstance {
             read_plain_start: 0,
             read_plain_end: 0,
             pending_read_err: None,
+            direct_read: Arc::new(AtomicBool::new(false)),
+            direct_write: Arc::new(AtomicBool::new(false)),
         })
     }
 }
@@ -1349,6 +1370,33 @@ pub struct EncryptedStream<S> {
     read_plain_start: usize,
     read_plain_end: usize,
     pending_read_err: Option<io::Error>,
+    direct_read: Arc<AtomicBool>,
+    direct_write: Arc<AtomicBool>,
+}
+
+impl<S> EncryptedStream<S> {
+    pub fn direct_read_control(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.direct_read)
+    }
+
+    pub fn direct_write_switch(&self) -> crate::tls_stream::DirectWrite {
+        crate::tls_stream::DirectWrite {
+            switch: Arc::clone(&self.direct_write),
+            socket: None,
+        }
+    }
+
+    fn invalidate_0rtt_ticket(&mut self) -> bool {
+        if let Some(client) = self.client_0rtt.take() {
+            let mut st = client.state.write().unwrap();
+            if !st.pfs_key.is_empty() && self.united_key.starts_with(&st.pfs_key) {
+                st.expire = None;
+            }
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl<S> Drop for EncryptedStream<S> {
@@ -1359,6 +1407,37 @@ impl<S> Drop for EncryptedStream<S> {
 }
 
 impl<S: AsyncWrite + Unpin> EncryptedStream<S> {
+    fn enqueue_pre_write(&mut self) -> io::Result<()> {
+        if let Some(pre) = self.pre_write.take() {
+            debug_assert_eq!(self.write_pos, self.write_buf.len());
+            if self.write_buf.capacity() < pre.len() {
+                release_enc_buf(&mut self.write_buf);
+                self.write_buf = take_enc_buf(pre.len());
+            } else {
+                self.write_buf.clear();
+            }
+            self.write_buf.extend_from_slice(&pre);
+            if let Some(ref mut out_xor) = self.out_xor {
+                if let Err(e) = out_xor.transform_out(&mut self.write_buf) {
+                    release_enc_buf(&mut self.write_buf);
+                    self.write_pos = 0;
+                    return Err(io::Error::other(e));
+                }
+            }
+            self.write_pos = 0;
+        }
+        Ok(())
+    }
+
+    fn poll_drain_pre_and_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        ready!(self.poll_drain_write(cx))?;
+        if self.pre_write.is_some() {
+            self.enqueue_pre_write()?;
+            ready!(self.poll_drain_write(cx))?;
+        }
+        Poll::Ready(Ok(()))
+    }
+
     fn poll_drain_write(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.write_pos < self.write_buf.len() {
             let n = ready!(
@@ -1390,6 +1469,39 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_drain_write(cx))?;
+
+        if self.direct_write.load(Ordering::Relaxed) {
+            if self.pre_write.is_some() {
+                self.enqueue_pre_write()?;
+                ready!(self.poll_drain_write(cx))?;
+            }
+            let this = self.get_mut();
+            if this.xor_mode != 2 || this.out_xor.is_none() {
+                if this.write_buf.capacity() > 0 {
+                    release_enc_buf(&mut this.write_buf);
+                    this.write_pos = 0;
+                }
+                return Pin::new(&mut this.inner).poll_write(cx, buf);
+            }
+            let total = buf.len().min(MAX_WRITE_BATCH_PLAIN);
+            if this.write_buf.capacity() < total {
+                release_enc_buf(&mut this.write_buf);
+                this.write_buf = take_enc_buf(total);
+            } else {
+                this.write_buf.clear();
+            }
+            this.write_buf.extend_from_slice(&buf[..total]);
+            if let Some(ref mut out_xor) = this.out_xor {
+                if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
+                    release_enc_buf(&mut this.write_buf);
+                    this.write_pos = 0;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+            }
+            this.write_pos = 0;
+            let _ = this.poll_drain_write(cx)?;
+            return Poll::Ready(Ok(total));
+        }
 
         let total = buf.len().min(MAX_WRITE_BATCH_PLAIN);
         let num_records = total.div_ceil(MAX_RECORD_PLAIN);
@@ -1450,7 +1562,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
     }
 
     fn is_write_vectored(&self) -> bool {
-        true
+        if self.direct_write.load(Ordering::Relaxed) && self.xor_mode != 2 {
+            self.inner.is_write_vectored()
+        } else {
+            true
+        }
     }
 
     fn poll_write_vectored(
@@ -1466,6 +1582,50 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_drain_write(cx))?;
+
+        if self.direct_write.load(Ordering::Relaxed) {
+            if self.pre_write.is_some() {
+                self.enqueue_pre_write()?;
+                ready!(self.poll_drain_write(cx))?;
+            }
+            let this = self.get_mut();
+            if this.xor_mode != 2 || this.out_xor.is_none() {
+                if this.write_buf.capacity() > 0 {
+                    release_enc_buf(&mut this.write_buf);
+                    this.write_pos = 0;
+                }
+                return Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
+            }
+            let total = total_avail.min(MAX_WRITE_BATCH_PLAIN);
+            if this.write_buf.capacity() < total {
+                release_enc_buf(&mut this.write_buf);
+                this.write_buf = take_enc_buf(total);
+            } else {
+                this.write_buf.clear();
+            }
+            let mut remaining = total;
+            for slice in bufs {
+                if remaining == 0 {
+                    break;
+                }
+                if slice.is_empty() {
+                    continue;
+                }
+                let take = remaining.min(slice.len());
+                this.write_buf.extend_from_slice(&slice[..take]);
+                remaining -= take;
+            }
+            if let Some(ref mut out_xor) = this.out_xor {
+                if let Err(e) = out_xor.transform_out(&mut this.write_buf) {
+                    release_enc_buf(&mut this.write_buf);
+                    this.write_pos = 0;
+                    return Poll::Ready(Err(io::Error::other(e)));
+                }
+            }
+            this.write_pos = 0;
+            let _ = this.poll_drain_write(cx)?;
+            return Poll::Ready(Ok(total));
+        }
 
         let total = total_avail.min(MAX_WRITE_BATCH_PLAIN);
         let num_records = total.div_ceil(MAX_RECORD_PLAIN);
@@ -1549,13 +1709,13 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for EncryptedStream<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_drain_write(cx))?;
+        ready!(self.poll_drain_pre_and_write(cx))?;
         release_enc_buf(&mut self.write_buf);
         Pin::new(&mut self.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        ready!(self.poll_drain_write(cx))?;
+        ready!(self.poll_drain_pre_and_write(cx))?;
         release_enc_buf(&mut self.write_buf);
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
@@ -1686,15 +1846,69 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                 return Poll::Ready(Err(this.pending_read_err.take().unwrap()));
             }
 
+            if this.direct_read.load(Ordering::Relaxed) {
+                if wrote_any {
+                    return Poll::Ready(Ok(()));
+                }
+                let unread = this.read_buf.len() - this.read_raw_start;
+                if unread > 0 {
+                    let start = this.read_raw_start;
+                    let take = unread.min(dst.remaining());
+                    if this.xor_mode == 2 {
+                        if let Some(ref mut in_xor) = this.in_xor {
+                            if let Err(e) =
+                                in_xor.transform_in(&mut this.read_buf[start..start + take])
+                            {
+                                this.read_raw_start += take;
+                                return Poll::Ready(Err(io::Error::other(e)));
+                            }
+                        }
+                    }
+                    dst.put_slice(&this.read_buf[start..start + take]);
+                    this.read_raw_start += take;
+                    if this.read_raw_start == this.read_buf.len() {
+                        this.read_raw_start = 0;
+                        this.read_plain_start = 0;
+                        this.read_plain_end = 0;
+                        release_enc_buf(&mut this.read_buf);
+                    }
+                    return Poll::Ready(Ok(()));
+                }
+                if this.read_buf.capacity() > 0 {
+                    this.read_raw_start = 0;
+                    this.read_plain_start = 0;
+                    this.read_plain_end = 0;
+                    release_enc_buf(&mut this.read_buf);
+                }
+                let before = dst.filled().len();
+                ready!(Pin::new(&mut this.inner).poll_read(cx, dst))?;
+                let after = dst.filled().len();
+                if after > before && this.xor_mode == 2 {
+                    if let Some(ref mut in_xor) = this.in_xor {
+                        in_xor
+                            .transform_in(&mut dst.filled_mut()[before..after])
+                            .map_err(io::Error::other)?;
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+
             match this.read_stage {
                 ReadStage::WaitServerRandom => {
                     if this.read_buf.len() - this.read_raw_start < 16 {
                         if wrote_any {
                             return Poll::Ready(Ok(()));
                         }
-                        let ok = ready!(this.poll_fill_raw(cx, 16, false))?;
-                        if !ok {
-                            return Poll::Ready(Ok(()));
+                        match ready!(this.poll_fill_raw(cx, 16, false)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                this.invalidate_0rtt_ticket();
+                                return Poll::Ready(Ok(()));
+                            }
+                            Err(err) => {
+                                this.invalidate_0rtt_ticket();
+                                return Poll::Ready(Err(err));
+                            }
                         }
                     }
                     let mut server_random = [0u8; 16];
@@ -1715,6 +1929,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                         let ctr = match AesCtr::new(&this.united_key, &server_random) {
                             Ok(c) => c,
                             Err(e) => {
+                                this.invalidate_0rtt_ticket();
                                 let err = io::Error::other(e);
                                 if wrote_any {
                                     this.pending_read_err = Some(err);
@@ -1784,9 +1999,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                         if wrote_any {
                             return Poll::Ready(Ok(()));
                         }
-                        let ok = ready!(this.poll_fill_raw(cx, 5, true))?;
-                        if !ok {
-                            return Poll::Ready(Ok(()));
+                        match ready!(this.poll_fill_raw(cx, 5, true)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                this.invalidate_0rtt_ticket();
+                                return Poll::Ready(Ok(()));
+                            }
+                            Err(err) => {
+                                this.invalidate_0rtt_ticket();
+                                return Poll::Ready(Err(err));
+                            }
                         }
                     }
                     let start = this.read_raw_start;
@@ -1794,6 +2016,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                     if let Some(ref mut in_xor) = this.in_xor {
                         if let Err(e) = in_xor.transform_in(&mut this.read_buf[start..end]) {
                             this.read_raw_start = end;
+                            this.invalidate_0rtt_ticket();
                             let err = io::Error::other(e);
                             if wrote_any {
                                 this.pending_read_err = Some(err);
@@ -1817,11 +2040,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                     let body_len = match decode_header(&header) {
                         Ok(l) => l,
                         Err(e) => {
-                            let err = if let Some(client) = this.client_0rtt.take() {
-                                let mut st = client.state.write().unwrap();
-                                if this.united_key.starts_with(&st.pfs_key) {
-                                    st.expire = None;
-                                }
+                            let err = if this.invalidate_0rtt_ticket() {
                                 io::Error::new(io::ErrorKind::InvalidData, "new handshake needed")
                             } else {
                                 io::Error::new(io::ErrorKind::InvalidData, e)
@@ -1833,7 +2052,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                             return Poll::Ready(Err(err));
                         }
                     };
-                    this.client_0rtt = None;
                     this.read_stage = ReadStage::WaitBody { header, body_len };
                 }
                 ReadStage::WaitBody { header, body_len } => {
@@ -1841,9 +2059,16 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                         if wrote_any {
                             return Poll::Ready(Ok(()));
                         }
-                        let ok = ready!(this.poll_fill_raw(cx, body_len, false))?;
-                        if !ok {
-                            return Poll::Ready(Ok(()));
+                        match ready!(this.poll_fill_raw(cx, body_len, false)) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                this.invalidate_0rtt_ticket();
+                                return Poll::Ready(Ok(()));
+                            }
+                            Err(err) => {
+                                this.invalidate_0rtt_ticket();
+                                return Poll::Ready(Err(err));
+                            }
                         }
                     }
                     let start = this.read_raw_start;
@@ -1852,6 +2077,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                         if let Err(e) = in_xor.transform_in(&mut this.read_buf[start..end]) {
                             this.read_raw_start = end;
                             this.read_stage = ReadStage::WaitHeader;
+                            this.invalidate_0rtt_ticket();
                             let err = io::Error::other(e);
                             if wrote_any {
                                 this.pending_read_err = Some(err);
@@ -1881,13 +2107,20 @@ impl<S: AsyncRead + Unpin> AsyncRead for EncryptedStream<S> {
                     this.read_raw_start = end;
                     this.read_stage = ReadStage::WaitHeader;
                     let plain_len = match open_res {
-                        Ok(l) => l,
+                        Ok(l) => {
+                            this.client_0rtt = None;
+                            l
+                        }
                         Err(e) => {
                             if this.read_raw_start == this.read_buf.len() {
                                 this.read_buf.clear();
                                 this.read_raw_start = 0;
                             }
-                            let err = io::Error::new(io::ErrorKind::InvalidData, e);
+                            let err = if this.invalidate_0rtt_ticket() {
+                                io::Error::new(io::ErrorKind::InvalidData, "new handshake needed")
+                            } else {
+                                io::Error::new(io::ErrorKind::InvalidData, e)
+                            };
                             if wrote_any {
                                 this.pending_read_err = Some(err);
                                 return Poll::Ready(Ok(()));
@@ -2015,7 +2248,7 @@ mod tests {
         let mut noise = Vec::new();
         client.read_to_end(&mut noise).await.unwrap();
         assert!((1279..2279).contains(&noise.len()));
-        assert!(decode_header(&[noise[0], noise[1], noise[2], noise[3], noise[4]]).is_err());
+        assert!(decode_header(&[noise[16], noise[17], noise[18], noise[19], noise[20]]).is_err());
     }
 
     #[test]
@@ -2234,5 +2467,285 @@ mod tests {
             ctr_dec.xor_in_place(chunk).unwrap();
         }
         assert_eq!(chunked, payload);
+    }
+
+    #[tokio::test]
+    async fn encrypted_stream_vision_direct_copy_native_and_random() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        for mode in ["native", "random"] {
+            let dec_str = format!(
+                "mlkem768x25519plus.{mode}.600s.100-35-50.{}",
+                x25519.private_key
+            );
+            let enc_str = format!(
+                "mlkem768x25519plus.{mode}.1rtt.100-35-50.{}",
+                x25519.public_key
+            );
+            let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
+            let client = ClientInstance::parse(&enc_str).unwrap().unwrap();
+
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let (mut c_stream, mut s_stream) =
+                tokio::try_join!(client.handshake(c_io), server.handshake(s_io)).unwrap();
+
+            let c_direct_read = c_stream.direct_read_control();
+            let c_direct_write = c_stream.direct_write_switch();
+            let s_direct_read = s_stream.direct_read_control();
+            let s_direct_write = s_stream.direct_write_switch();
+            assert!(c_direct_write.socket.is_none());
+            assert!(s_direct_write.socket.is_none());
+
+            // Pre-DIRECT AEAD phase (simulating Vision DIRECT command frame) followed
+            // immediately by raw inner TLS 1.3 Application Data records in one flight,
+            // exercising buffered read_buf handoff + streaming inner reads/writes.
+            let pre_c2s = b"vision-direct-frame-c2s";
+            let pre_s2c = b"vision-direct-frame-s2c";
+            let mut inner_tls_c2s = Vec::new();
+            for chunk_len in [37usize, 512, 4096] {
+                inner_tls_c2s.extend_from_slice(&[0x17, 0x03, 0x03]);
+                inner_tls_c2s.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                inner_tls_c2s.extend((0..chunk_len).map(|i| (i.wrapping_mul(13) ^ 0x5a) as u8));
+            }
+            let mut inner_tls_s2c = Vec::new();
+            for chunk_len in [19usize, 1024, 3000] {
+                inner_tls_s2c.extend_from_slice(&[0x17, 0x03, 0x03]);
+                inner_tls_s2c.extend_from_slice(&(chunk_len as u16).to_be_bytes());
+                inner_tls_s2c.extend((0..chunk_len).map(|i| (i.wrapping_mul(29) ^ 0xa5) as u8));
+            }
+
+            let expected_c2s = inner_tls_c2s.clone();
+            let expected_s2c = inner_tls_s2c.clone();
+
+            let client_task = async move {
+                // 1. Send pre-DIRECT AEAD record, flush, switch write to direct, and pipeline raw inner TLS.
+                c_stream.write_all(pre_c2s).await.unwrap();
+                c_stream.flush().await.unwrap();
+                c_direct_write.switch.store(true, Ordering::Relaxed);
+                // Split across header/payload boundaries and exercise both write & write_vectored.
+                c_stream.write_all(&inner_tls_c2s[..3]).await.unwrap();
+                let slices = [
+                    io::IoSlice::new(&inner_tls_c2s[3..42]),
+                    io::IoSlice::new(&inner_tls_c2s[42..]),
+                ];
+                let mut off = 3usize;
+                let mut rem_slices = slices.as_slice();
+                while off < inner_tls_c2s.len() {
+                    let n = c_stream.write_vectored(rem_slices).await.unwrap();
+                    assert!(n > 0);
+                    off += n;
+                    if off >= 42 {
+                        break;
+                    }
+                    rem_slices = &[];
+                }
+                if off < inner_tls_c2s.len() {
+                    c_stream.write_all(&inner_tls_c2s[off..]).await.unwrap();
+                }
+                c_stream.flush().await.unwrap();
+
+                // 2. Read exact pre-DIRECT AEAD frame, switch read to direct, read raw inner TLS.
+                let mut got_pre = vec![0u8; pre_s2c.len()];
+                c_stream.read_exact(&mut got_pre).await.unwrap();
+                assert_eq!(got_pre, pre_s2c);
+                c_direct_read.store(true, Ordering::Relaxed);
+
+                let mut got_raw = vec![0u8; expected_s2c.len()];
+                c_stream.read_exact(&mut got_raw).await.unwrap();
+                assert_eq!(got_raw, expected_s2c);
+            };
+
+            let server_task = async move {
+                let mut got_pre = vec![0u8; pre_c2s.len()];
+                s_stream.read_exact(&mut got_pre).await.unwrap();
+                assert_eq!(got_pre, pre_c2s);
+                s_direct_read.store(true, Ordering::Relaxed);
+
+                // Read raw inner TLS with mixed tiny + large reads to exercise read_buf + inner path.
+                let mut got_raw = Vec::with_capacity(expected_c2s.len());
+                let mut tiny = [0u8; 7];
+                while got_raw.len() < 35 {
+                    let n = s_stream.read(&mut tiny).await.unwrap();
+                    assert!(n > 0);
+                    got_raw.extend_from_slice(&tiny[..n]);
+                }
+                let mut rest = vec![0u8; expected_c2s.len() - got_raw.len()];
+                s_stream.read_exact(&mut rest).await.unwrap();
+                got_raw.extend_from_slice(&rest);
+                assert_eq!(got_raw, expected_c2s);
+
+                s_stream.write_all(pre_s2c).await.unwrap();
+                s_stream.flush().await.unwrap();
+                s_direct_write.switch.store(true, Ordering::Relaxed);
+                s_stream.write_all(&inner_tls_s2c).await.unwrap();
+                s_stream.flush().await.unwrap();
+            };
+
+            tokio::join!(client_task, server_task);
+        }
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_ticket_invalidated_on_wait_server_random_header_and_body_failures() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        let dec_str = format!(
+            "mlkem768x25519plus.native.600s.100-35-50.{}",
+            x25519.private_key
+        );
+        let enc_str = format!(
+            "mlkem768x25519plus.native.0rtt.100-35-50.{}",
+            x25519.public_key
+        );
+        let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
+        let client = ClientInstance::parse(&enc_str).unwrap().unwrap();
+
+        let populate_ticket = |client: Arc<ClientInstance>, server: Arc<ServerInstance>| async move {
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let (mut c_stream, mut s_stream) =
+                tokio::try_join!(client.handshake(c_io), server.handshake(s_io)).unwrap();
+            c_stream.write_all(b"seed").await.unwrap();
+            c_stream.flush().await.unwrap();
+            let mut b = [0u8; 4];
+            s_stream.read_exact(&mut b).await.unwrap();
+            assert!(client.state.read().unwrap().expire.is_some());
+        };
+
+        // Case 1: Early EOF in WaitServerRandom (< 16 bytes) invalidates cached 0-RTT ticket.
+        populate_ticket(client.clone(), server.clone()).await;
+        {
+            let (c_io, mut s_io) = tokio::io::duplex(4096);
+            let mut c_stream = client.handshake(c_io).await.unwrap();
+            assert!(c_stream.client_0rtt.is_some());
+            s_io.write_all(&[0x11; 8]).await.unwrap();
+            drop(s_io);
+            let mut buf = [0u8; 16];
+            assert!(c_stream.read(&mut buf).await.is_err());
+            assert!(client.state.read().unwrap().expire.is_none());
+        }
+
+        // Case 2: Early EOF in WaitHeader (16 bytes server_random + 3 truncated header bytes).
+        populate_ticket(client.clone(), server.clone()).await;
+        {
+            let (c_io, mut s_io) = tokio::io::duplex(4096);
+            let mut c_stream = client.handshake(c_io).await.unwrap();
+            assert!(c_stream.client_0rtt.is_some());
+            s_io.write_all(&[0x22; 19]).await.unwrap();
+            drop(s_io);
+            let mut buf = [0u8; 16];
+            assert!(c_stream.read(&mut buf).await.is_err());
+            assert!(client.state.read().unwrap().expire.is_none());
+        }
+
+        // Case 3: Valid header [0x17, 0x03, 0x03, 0x00, 0x14] followed by forged AEAD body
+        // fails in WaitBody and still invalidates the cached 0-RTT ticket.
+        populate_ticket(client.clone(), server.clone()).await;
+        {
+            let (c_io, mut s_io) = tokio::io::duplex(4096);
+            let mut c_stream = client.handshake(c_io).await.unwrap();
+            assert!(c_stream.client_0rtt.is_some());
+            let mut bad = vec![0x33u8; 16]; // server_random
+            bad.extend_from_slice(&encode_header(20)); // valid 5-byte header (4B plain + 16B tag)
+            bad.extend_from_slice(&[0xAAu8; 20]); // forged body
+            s_io.write_all(&bad).await.unwrap();
+            drop(s_io);
+            let mut buf = [0u8; 16];
+            assert!(c_stream.read(&mut buf).await.is_err());
+            assert!(client.state.read().unwrap().expire.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn one_rtt_large_padding_over_64k_duplex_does_not_deadlock() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        // ~65 KiB padding on both client and server over a 64 KiB duplex stream.
+        let dec_str = format!(
+            "mlkem768x25519plus.native.600s.100-65000-65000.{}",
+            x25519.private_key
+        );
+        let enc_str = format!(
+            "mlkem768x25519plus.native.1rtt.100-65000-65000.{}",
+            x25519.public_key
+        );
+        let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
+        let client = ClientInstance::parse(&enc_str).unwrap().unwrap();
+
+        let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+        let (mut c_stream, mut s_stream) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(client.handshake(c_io), server.handshake(s_io))
+        })
+        .await
+        .expect("1-RTT handshake with ~65 KiB padding must not deadlock")
+        .unwrap();
+
+        let client_io = async {
+            c_stream.write_all(b"ping-large-pad").await.unwrap();
+            c_stream.flush().await.unwrap();
+            let mut got = [0u8; 14];
+            c_stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"pong-large-pad");
+        };
+        let server_io = async {
+            let mut got = [0u8; 14];
+            s_stream.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping-large-pad");
+            s_stream.write_all(b"pong-large-pad").await.unwrap();
+            s_stream.flush().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(client_io, server_io)
+        })
+        .await
+        .expect("post-handshake I/O with large padding must complete");
+    }
+
+    #[tokio::test]
+    async fn zero_rtt_server_immediate_shutdown_flushes_server_random() {
+        let x25519 = crate::cli::generate_x25519(None, false).unwrap();
+        for mode in ["native", "random"] {
+            let dec_str = format!(
+                "mlkem768x25519plus.{mode}.600s.100-35-50.{}",
+                x25519.private_key
+            );
+            let enc_str = format!(
+                "mlkem768x25519plus.{mode}.0rtt.100-35-50.{}",
+                x25519.public_key
+            );
+            let server = ServerInstance::parse(&dec_str).unwrap().unwrap();
+            let client = ClientInstance::parse(&enc_str).unwrap().unwrap();
+
+            // Round 1: 1-RTT to populate 0-RTT ticket.
+            {
+                let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+                let (mut c_stream, mut s_stream) =
+                    tokio::try_join!(client.handshake(c_io), server.handshake(s_io)).unwrap();
+                c_stream.write_all(b"init").await.unwrap();
+                c_stream.flush().await.unwrap();
+                let mut b = [0u8; 4];
+                s_stream.read_exact(&mut b).await.unwrap();
+            }
+
+            // Round 2: 0-RTT where server shuts down immediately without writing payload.
+            let (c_io, s_io) = tokio::io::duplex(64 * 1024);
+            let srv = server.clone();
+            let cli = client.clone();
+            let client_task = async move {
+                let mut c_stream = cli.handshake(c_io).await.unwrap();
+                c_stream.write_all(b"0rtt-req").await.unwrap();
+                c_stream.flush().await.unwrap();
+                let mut got = Vec::new();
+                // Must observe clean EOF (Ok(0)), not UnexpectedEof in WaitServerRandom.
+                let n = c_stream.read_to_end(&mut got).await.unwrap();
+                assert_eq!(n, 0);
+                assert!(got.is_empty());
+            };
+            let server_task = async move {
+                let mut s_stream = srv.handshake(s_io).await.unwrap();
+                let mut req = [0u8; 8];
+                s_stream.read_exact(&mut req).await.unwrap();
+                assert_eq!(&req, b"0rtt-req");
+                // Immediate shutdown must flush 16-byte `server_random` from `pre_write`.
+                s_stream.shutdown().await.unwrap();
+            };
+            tokio::join!(client_task, server_task);
+        }
     }
 }

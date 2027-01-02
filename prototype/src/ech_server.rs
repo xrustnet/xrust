@@ -12,6 +12,7 @@
 //!   copying and `ech_outer_extensions` (`0xfd00`) expansion) with safe
 //!   fallback to `ClientHelloOuter` on GREASE or unknown `config_id`.
 
+use std::borrow::Cow;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -39,6 +40,9 @@ pub const KDF_HKDF_SHA256: u16 = 0x0001;
 pub const AEAD_AES_128_GCM: u16 = 0x0001;
 /// HPKE AEAD ID: `ChaCha20Poly1305`.
 pub const AEAD_CHACHA20_POLY1305: u16 = 0x0003;
+
+/// Maximum plaintext payload length of a single TLS record (RFC 8446 §5.1).
+pub const MAX_TLS_RECORD_PLAINTEXT: usize = 16_384;
 
 const HPKE_MODE_BASE: u8 = 0x00;
 const ECH_TYPE_OUTER: u8 = 0;
@@ -208,7 +212,8 @@ pub enum EchDecryptOutcome {
     Decrypted {
         /// Reconstructed `ClientHelloInner` handshake message (`0x01` + 3-byte len + body).
         inner_client_hello: Vec<u8>,
-        /// Reconstructed `ClientHelloInner` wrapped in a TLS 1.0/1.2 record (`0x16 0x03 0x01 ...`).
+        /// Reconstructed `ClientHelloInner` wrapped in one or more TLS 1.0/1.2
+        /// handshake records (`0x16 0x03 0x01 ...`, each `<= 16,384` bytes).
         inner_tls_record: Vec<u8>,
         /// Extracted SNI from `ClientHelloInner`, if present.
         inner_sni: Option<String>,
@@ -352,11 +357,17 @@ impl EchServerConfig {
         })
     }
 
-    /// Looks up a configured ECH key entry by `config_id`.
+    /// Looks up the first configured ECH key entry matching `config_id`.
     pub fn lookup_config(&self, config_id: u8) -> Option<&EchKeyEntry> {
+        self.lookup_configs(config_id).next()
+    }
+
+    /// Returns an iterator over all configured ECH key entries matching `config_id`
+    /// (draft-ietf-tls-esni-18 §7.1 allows multiple keys to share an 8-bit `config_id`).
+    pub fn lookup_configs(&self, config_id: u8) -> impl Iterator<Item = &EchKeyEntry> {
         self.entries
             .iter()
-            .find(|entry| entry.config.config_id == config_id)
+            .filter(move |entry| entry.config.config_id == config_id)
     }
 
     /// Returns the fallback `public_name` advertised by this server configuration.
@@ -384,144 +395,291 @@ impl EchServerConfig {
         out
     }
 
-    /// Processes a TLS record (starting with `0x16`) or raw handshake message (starting with `0x01`)
-    /// containing a `ClientHello`.
+    /// Builds the TLS `EncryptedExtensions` `encrypted_client_hello` (`0xfe0d`) extension
+    /// carrying `retry_configs` (`ECHConfigList`) per draft-ietf-tls-esni-18 §5 / §7.1.
+    pub fn ech_retry_configs_extension(&self) -> Vec<u8> {
+        let list = self.ech_config_list_bytes();
+        let mut out = Vec::with_capacity(4 + list.len());
+        out.extend_from_slice(&EXT_ENCRYPTED_CLIENT_HELLO.to_be_bytes());
+        out.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        out.extend_from_slice(&list);
+        out
+    }
+
+    /// Processes a TLS record sequence (starting with `0x16`) or raw handshake message
+    /// (starting with `0x01`) containing a `ClientHello`.
     ///
     /// - Returns [`EchDecryptOutcome::NotEch`] if no `0xfe0d` extension is present.
     /// - Returns [`EchDecryptOutcome::Decrypted`] with reconstructed `ClientHelloInner` on success.
     /// - Returns [`EchDecryptOutcome::FallbackToOuter`] on unknown `config_id`, unsupported suite,
     ///   or HPKE decryption failure (GREASE).
+    /// - Returns `Err` on fatal protocol violations (`ech_type == inner` in outer ClientHello,
+    ///   or invalid/malformed `EncodedClientHelloInner` after successful HPKE decryption).
     pub fn process_client_hello(&self, input: &[u8]) -> Result<EchDecryptOutcome> {
-        let ch_body = extract_client_hello_body(input)?;
-        self.process_client_hello_body(ch_body)
+        let (hs, _) = extract_client_hello_handshake(input)?;
+        self.process_client_hello_body(&hs[4..])
     }
 
-    /// Fast-path ECH decryption returning only the reconstructed `ClientHelloInner`
-    /// TLS record (`0x16 0x03 0x01 ...`) in a single allocation, skipping
-    /// `inner_client_hello` and `inner_sni` extraction.
+    /// Processes a `ClientHello` and, on successful ECH decryption, also returns the
+    /// stateful [`EchHpkeContext`] (at `seq == 1`) for decrypting a subsequent post-HRR
+    /// `ClientHello2` with empty `enc`.
+    pub fn process_client_hello_with_context(
+        &self,
+        input: &[u8],
+    ) -> Result<(EchDecryptOutcome, Option<EchHpkeContext>)> {
+        let (hs, _) = extract_client_hello_handshake(input)?;
+        self.process_client_hello_body_with_context(&hs[4..])
+    }
+
+    /// Fast-path ECH decryption returning the reconstructed `ClientHelloInner`
+    /// TLS handshake record(s) (`0x16 0x03 0x01 ...`, chunked to `<= 16,384` bytes each)
+    /// along with the total outer input bytes consumed.
     ///
-    /// Returns `Ok(Some(inner_tls_record))` on successful ECH decryption, or
-    /// `Ok(None)` when the ClientHello has no ECH extension or falls back to outer.
-    pub fn process_client_hello_for_tls_record(&self, input: &[u8]) -> Result<Option<Vec<u8>>> {
-        let ch_body = extract_client_hello_body(input)?;
-        let outer = parse_client_hello_header(ch_body)?;
-        let Some((ech_ext_data, ech_data_offset)) =
-            scan_outer_extensions_for_ech(ch_body, outer.extensions_raw)?
-        else {
-            return Ok(None);
-        };
-
-        let Some(outer_ech) = parse_ech_outer_extension_borrowed(ech_ext_data)? else {
-            return Ok(None);
-        };
-
-        let Some(entry) = self.lookup_config(outer_ech.config_id) else {
-            return Ok(None);
-        };
-
-        let Some(precomputed) = entry
-            .precomputed_suite(outer_ech.cipher_suite)
-            .filter(|_| entry.config.cipher_suites.contains(&outer_ech.cipher_suite))
-        else {
-            return Ok(None);
-        };
-
-        let aad = build_client_hello_outer_aad_buf(ch_body, ech_data_offset, ech_ext_data.len())?;
-        let mut pt_buf = SmallBuf::from_slice(outer_ech.payload);
-        let Ok(pt_len) = hpke_open_in_place(
-            &entry.private_key,
-            &entry.public_key,
-            outer_ech.cipher_suite,
-            precomputed,
-            outer_ech.enc,
-            aad.as_slice(),
-            pt_buf.as_mut_slice(),
-        ) else {
-            return Ok(None);
-        };
-
-        match reconstruct_client_hello_inner_record(&pt_buf.as_slice()[..pt_len], &outer, false) {
-            Ok((inner_tls_record, _)) => Ok(Some(inner_tls_record)),
-            Err(_) => Ok(None),
+    /// - Returns `Ok(Some((inner_tls_records, outer_records_consumed)))` on successful ECH decryption.
+    /// - Returns `Ok(None)` on `NotEch` or `FallbackToOuter` (unknown `config_id`, unsupported suite,
+    ///   or HPKE open failure).
+    /// - Returns `Err(...)` on framing errors, `ech_type == inner` in outer ClientHello, or fatal
+    ///   post-decryption validation/reconstruction failure.
+    pub fn process_client_hello_for_tls_records(
+        &self,
+        input: &[u8],
+    ) -> Result<Option<(Vec<u8>, usize)>> {
+        let (hs, consumed) = extract_client_hello_handshake(input)?;
+        let ch_body = &hs[4..];
+        match self.decrypt_outer_client_hello_body(ch_body)? {
+            OuterDecryptStep::NotEch | OuterDecryptStep::Fallback { .. } => Ok(None),
+            OuterDecryptStep::Decrypted {
+                outer,
+                plaintext,
+                plaintext_len,
+                ..
+            } => {
+                let (_, inner_tls_records, _) = reconstruct_client_hello_inner_record(
+                    &plaintext.as_slice()[..plaintext_len],
+                    &outer,
+                    false,
+                    false,
+                )?;
+                Ok(Some((inner_tls_records, consumed)))
+            }
         }
+    }
+
+    /// Backwards-compatible wrapper over [`Self::process_client_hello_for_tls_records`]
+    /// returning only the reconstructed `ClientHelloInner` TLS record bytes.
+    pub fn process_client_hello_for_tls_record(&self, input: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .process_client_hello_for_tls_records(input)?
+            .map(|(records, _)| records))
     }
 
     /// Processes a raw `ClientHello` body (starting at `legacy_version`, without the 4-byte
     /// handshake header).
     pub fn process_client_hello_body(&self, ch_body: &[u8]) -> Result<EchDecryptOutcome> {
+        Ok(self.process_client_hello_body_with_context(ch_body)?.0)
+    }
+
+    /// Processes a raw `ClientHello` body and returns the stateful [`EchHpkeContext`]
+    /// alongside [`EchDecryptOutcome::Decrypted`].
+    pub fn process_client_hello_body_with_context(
+        &self,
+        ch_body: &[u8],
+    ) -> Result<(EchDecryptOutcome, Option<EchHpkeContext>)> {
+        match self.decrypt_outer_client_hello_body(ch_body)? {
+            OuterDecryptStep::NotEch => Ok((EchDecryptOutcome::NotEch, None)),
+            OuterDecryptStep::Fallback {
+                public_name,
+                reason,
+            } => Ok((
+                EchDecryptOutcome::FallbackToOuter {
+                    public_name,
+                    reason,
+                },
+                None,
+            )),
+            OuterDecryptStep::Decrypted {
+                outer,
+                plaintext,
+                plaintext_len,
+                config_id,
+                ctx,
+            } => {
+                let (inner_client_hello, inner_tls_record, inner_sni) =
+                    reconstruct_client_hello_inner_record(
+                        &plaintext.as_slice()[..plaintext_len],
+                        &outer,
+                        true,
+                        true,
+                    )?;
+                Ok((
+                    EchDecryptOutcome::Decrypted {
+                        inner_client_hello: inner_client_hello
+                            .expect("inner_client_hello requested"),
+                        inner_tls_record,
+                        inner_sni,
+                        config_id,
+                    },
+                    Some(ctx),
+                ))
+            }
+        }
+    }
+
+    /// Decrypts a post-HelloRetryRequest `ClientHello2` (TLS record(s) or raw handshake
+    /// message) using the existing stateful [`EchHpkeContext`] at `seq >= 1` with empty `enc`.
+    pub fn process_hrr_client_hello(
+        &self,
+        input: &[u8],
+        ctx: &mut EchHpkeContext,
+    ) -> Result<EchDecryptOutcome> {
+        let (hs, _) = extract_client_hello_handshake(input)?;
+        self.process_hrr_client_hello_body(&hs[4..], ctx)
+    }
+
+    /// Decrypts a post-HelloRetryRequest `ClientHello2` body using the existing stateful
+    /// [`EchHpkeContext`] (requiring empty `enc`, matching `config_id` and `cipher_suite`).
+    pub fn process_hrr_client_hello_body(
+        &self,
+        ch_body: &[u8],
+        ctx: &mut EchHpkeContext,
+    ) -> Result<EchDecryptOutcome> {
+        let outer = parse_client_hello_header(ch_body)?;
+        let Some((ech_ext_data, ech_data_offset)) =
+            scan_outer_extensions_for_ech(ch_body, outer.extensions_raw)?
+        else {
+            bail!("missing encrypted_client_hello extension in post-HRR ClientHello");
+        };
+        let Some(outer_ech) = parse_ech_outer_extension_borrowed(ech_ext_data)? else {
+            bail!("received ECH inner extension in outer post-HRR ClientHello");
+        };
+        ensure!(
+            outer_ech.enc.is_empty(),
+            "post-HRR ECH ClientHello must have empty enc, got {} bytes",
+            outer_ech.enc.len()
+        );
+        ensure!(
+            outer_ech.config_id == ctx.config_id(),
+            "post-HRR ECH config_id mismatch: expected {}, got {}",
+            ctx.config_id(),
+            outer_ech.config_id
+        );
+        ensure!(
+            outer_ech.cipher_suite == ctx.cipher_suite(),
+            "post-HRR ECH cipher_suite mismatch"
+        );
+
+        let aad = build_client_hello_outer_aad_buf(ch_body, ech_data_offset, ech_ext_data.len())?;
+        let mut pt_buf = SmallBuf::from_slice(outer_ech.payload);
+        let pt_len = ctx.open_in_place(aad.as_slice(), pt_buf.as_mut_slice())?;
+        let (inner_client_hello, inner_tls_record, inner_sni) =
+            reconstruct_client_hello_inner_record(
+                &pt_buf.as_slice()[..pt_len],
+                &outer,
+                true,
+                true,
+            )?;
+        Ok(EchDecryptOutcome::Decrypted {
+            inner_client_hello: inner_client_hello.expect("inner_client_hello requested"),
+            inner_tls_record,
+            inner_sni,
+            config_id: outer_ech.config_id,
+        })
+    }
+
+    fn decrypt_outer_client_hello_body<'a>(
+        &self,
+        ch_body: &'a [u8],
+    ) -> Result<OuterDecryptStep<'a>> {
         // Zero-allocation fast scan for extension 0xfe0d before any heap work.
         let outer = parse_client_hello_header(ch_body)?;
         let Some((ech_ext_data, ech_data_offset)) =
             scan_outer_extensions_for_ech(ch_body, outer.extensions_raw)?
         else {
-            return Ok(EchDecryptOutcome::NotEch);
+            return Ok(OuterDecryptStep::NotEch);
         };
 
         let Some(outer_ech) = parse_ech_outer_extension_borrowed(ech_ext_data)? else {
-            // `ech_type == inner (1)` in an outer ClientHello: treat as non-outer / invalid.
-            return Ok(EchDecryptOutcome::FallbackToOuter {
-                public_name: self.public_name.clone(),
-                reason: EchFallbackReason::InvalidInnerClientHello(
-                    "received ECH inner extension in outer ClientHello".into(),
-                ),
-            });
+            // draft-ietf-tls-esni-18 §7.1: receiving `ech_type == inner` in ClientHelloOuter
+            // is a fatal illegal_parameter error.
+            bail!("received ECH inner extension in outer ClientHello");
         };
 
-        let Some(entry) = self.lookup_config(outer_ech.config_id) else {
-            return Ok(EchDecryptOutcome::FallbackToOuter {
-                public_name: self.public_name.clone(),
-                reason: EchFallbackReason::UnknownConfigId(outer_ech.config_id),
-            });
-        };
+        let mut matched_any_id = false;
+        let mut matched_any_suite = false;
+        let mut fallback_public_name: Option<&str> = None;
+        let mut aad_buf: Option<SmallBuf> = None;
 
-        let Some(precomputed) = entry
-            .precomputed_suite(outer_ech.cipher_suite)
-            .filter(|_| entry.config.cipher_suites.contains(&outer_ech.cipher_suite))
-        else {
-            return Ok(EchDecryptOutcome::FallbackToOuter {
-                public_name: entry.config.public_name.clone(),
-                reason: EchFallbackReason::UnsupportedCipherSuite(outer_ech.cipher_suite),
-            });
-        };
+        for entry in self.lookup_configs(outer_ech.config_id) {
+            matched_any_id = true;
+            if fallback_public_name.is_none() {
+                fallback_public_name = Some(entry.config.public_name.as_str());
+            }
+            if !entry.config.cipher_suites.contains(&outer_ech.cipher_suite)
+                || entry.precomputed_suite(outer_ech.cipher_suite).is_none()
+            {
+                continue;
+            }
+            matched_any_suite = true;
 
-        // Build ClientHelloOuterAAD: ClientHello body with ECH `payload` bytes zeroed.
-        let aad = build_client_hello_outer_aad_buf(ch_body, ech_data_offset, ech_ext_data.len())?;
+            let aad = match aad_buf.as_ref() {
+                Some(buf) => buf,
+                None => {
+                    let built = build_client_hello_outer_aad_buf(
+                        ch_body,
+                        ech_data_offset,
+                        ech_ext_data.len(),
+                    )?;
+                    aad_buf.insert(built)
+                }
+            };
 
-        let mut pt_buf = SmallBuf::from_slice(outer_ech.payload);
-        let pt_len = match hpke_open_in_place(
-            &entry.private_key,
-            &entry.public_key,
-            outer_ech.cipher_suite,
-            precomputed,
-            outer_ech.enc,
-            aad.as_slice(),
-            pt_buf.as_mut_slice(),
-        ) {
-            Ok(len) => len,
-            Err(_) => {
-                return Ok(EchDecryptOutcome::FallbackToOuter {
-                    public_name: entry.config.public_name.clone(),
-                    reason: EchFallbackReason::DecryptionFailed,
+            let Ok(mut ctx) =
+                EchHpkeContext::setup_base_r(entry, outer_ech.cipher_suite, outer_ech.enc)
+            else {
+                continue;
+            };
+            let mut pt_buf = SmallBuf::from_slice(outer_ech.payload);
+            if let Ok(pt_len) = ctx.open_in_place(aad.as_slice(), pt_buf.as_mut_slice()) {
+                return Ok(OuterDecryptStep::Decrypted {
+                    outer,
+                    plaintext: pt_buf,
+                    plaintext_len: pt_len,
+                    config_id: outer_ech.config_id,
+                    ctx,
                 });
             }
-        };
-
-        match reconstruct_client_hello_inner_record(&pt_buf.as_slice()[..pt_len], &outer, true) {
-            Ok((inner_tls_record, inner_sni)) => {
-                let inner_client_hello = inner_tls_record[5..].to_vec();
-                Ok(EchDecryptOutcome::Decrypted {
-                    inner_client_hello,
-                    inner_tls_record,
-                    inner_sni,
-                    config_id: outer_ech.config_id,
-                })
-            }
-            Err(err) => Ok(EchDecryptOutcome::FallbackToOuter {
-                public_name: entry.config.public_name.clone(),
-                reason: EchFallbackReason::InvalidInnerClientHello(err.to_string()),
-            }),
         }
+
+        let public_name = fallback_public_name
+            .unwrap_or(self.public_name.as_str())
+            .to_owned();
+        let reason = if !matched_any_id {
+            EchFallbackReason::UnknownConfigId(outer_ech.config_id)
+        } else if !matched_any_suite {
+            EchFallbackReason::UnsupportedCipherSuite(outer_ech.cipher_suite)
+        } else {
+            EchFallbackReason::DecryptionFailed
+        };
+        Ok(OuterDecryptStep::Fallback {
+            public_name,
+            reason,
+        })
     }
+}
+
+enum OuterDecryptStep<'a> {
+    NotEch,
+    Fallback {
+        public_name: String,
+        reason: EchFallbackReason,
+    },
+    Decrypted {
+        outer: ClientHelloHeader<'a>,
+        plaintext: SmallBuf,
+        plaintext_len: usize,
+        config_id: u8,
+        ctx: EchHpkeContext,
+    },
 }
 
 /// Parses an `ECHConfigList` (`u16 length` followed by one or more `ECHConfig` entries).
@@ -806,33 +964,143 @@ fn hpke_key_schedule_base(
     hpke_key_schedule_with_context(suite, &precomputed, shared_secret)
 }
 
-fn hpke_open_in_place(
-    priv_key: &PrivateKey,
-    pk_r: &[u8; 32],
-    suite: HpkeCipherSuite,
-    precomputed: &PrecomputedHpkeSuite,
-    enc: &[u8],
-    aad: &[u8],
-    in_out: &mut [u8],
-) -> Result<usize> {
-    let shared_secret = dhkem_x25519_decap_with_key(priv_key, pk_r, enc)?;
-    let (key_buf, key_len, nonce_bytes) =
-        hpke_key_schedule_with_context(suite, precomputed, &shared_secret)?;
+/// Stateful RFC 9180 HPKE Base-mode receiver context supporting multi-message
+/// ECH decryption (`seq = 0` for initial `ClientHello1` with 32-byte `enc`,
+/// `seq = 1` for post-HRR `ClientHello2` with empty `enc` where
+/// `nonce = base_nonce XOR seq_be_12`).
+pub struct EchHpkeContext {
+    key: LessSafeKey,
+    base_nonce: [u8; 12],
+    seq: u64,
+    cipher_suite: HpkeCipherSuite,
+    config_id: u8,
+}
 
-    let alg = match suite.aead_id {
-        AEAD_AES_128_GCM => &AES_128_GCM,
-        AEAD_CHACHA20_POLY1305 => &CHACHA20_POLY1305,
-        other => bail!("unsupported HPKE AEAD: 0x{other:04x}"),
-    };
-    let unbound = UnboundKey::new(alg, &key_buf[..key_len])
-        .map_err(|_| anyhow::anyhow!("failed to initialize HPKE AEAD key"))?;
-    let key = LessSafeKey::new(unbound);
-    let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+impl std::fmt::Debug for EchHpkeContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EchHpkeContext")
+            .field("seq", &self.seq)
+            .field("cipher_suite", &self.cipher_suite)
+            .field("config_id", &self.config_id)
+            .finish_non_exhaustive()
+    }
+}
 
-    let plaintext = key
-        .open_in_place(nonce, Aad::from(aad), in_out)
-        .map_err(|_| anyhow::anyhow!("HPKE AEAD decryption failed"))?;
-    Ok(plaintext.len())
+fn compute_hpke_nonce(base_nonce: &[u8; 12], seq: u64) -> [u8; 12] {
+    let mut nonce = *base_nonce;
+    let seq_bytes = seq.to_be_bytes();
+    for i in 0..8 {
+        nonce[4 + i] ^= seq_bytes[i];
+    }
+    nonce
+}
+
+impl EchHpkeContext {
+    fn setup_base_r_internal(
+        priv_key: &PrivateKey,
+        pk_r: &[u8; 32],
+        suite: HpkeCipherSuite,
+        precomputed: &PrecomputedHpkeSuite,
+        enc: &[u8],
+        config_id: u8,
+    ) -> Result<Self> {
+        let shared_secret = dhkem_x25519_decap_with_key(priv_key, pk_r, enc)?;
+        let (key_buf, key_len, base_nonce) =
+            hpke_key_schedule_with_context(suite, precomputed, &shared_secret)?;
+        let alg = match suite.aead_id {
+            AEAD_AES_128_GCM => &AES_128_GCM,
+            AEAD_CHACHA20_POLY1305 => &CHACHA20_POLY1305,
+            other => bail!("unsupported HPKE AEAD: 0x{other:04x}"),
+        };
+        let unbound = UnboundKey::new(alg, &key_buf[..key_len])
+            .map_err(|_| anyhow::anyhow!("failed to initialize HPKE AEAD key"))?;
+        Ok(Self {
+            key: LessSafeKey::new(unbound),
+            base_nonce,
+            seq: 0,
+            cipher_suite: suite,
+            config_id,
+        })
+    }
+
+    /// Initializes a stateful HPKE Base-mode receiver context from a configured [`EchKeyEntry`].
+    pub fn setup_base_r(entry: &EchKeyEntry, suite: HpkeCipherSuite, enc: &[u8]) -> Result<Self> {
+        ensure!(
+            entry.config.cipher_suites.contains(&suite),
+            "unsupported HPKE cipher suite for ECH config_id {}",
+            entry.config.config_id
+        );
+        let precomputed = entry
+            .precomputed_suite(suite)
+            .context("unsupported HPKE cipher suite")?;
+        Self::setup_base_r_internal(
+            &entry.private_key,
+            &entry.public_key,
+            suite,
+            precomputed,
+            enc,
+            entry.config.config_id,
+        )
+    }
+
+    /// Initializes a stateful HPKE Base-mode receiver context directly from raw X25519 key bytes
+    /// and HPKE `info`.
+    pub fn setup_base_r_raw(
+        sk_r: &[u8; 32],
+        pk_r: &[u8; 32],
+        suite: HpkeCipherSuite,
+        enc: &[u8],
+        info: &[u8],
+        config_id: u8,
+    ) -> Result<Self> {
+        ensure!(suite.is_supported(), "unsupported HPKE cipher suite");
+        let priv_key = PrivateKey::from_private_key(&X25519, sk_r)
+            .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
+        let precomputed = PrecomputedHpkeSuite::new(suite, info);
+        Self::setup_base_r_internal(&priv_key, pk_r, suite, &precomputed, enc, config_id)
+    }
+
+    /// Decrypts a ciphertext in-place at the current sequence number
+    /// (`nonce = base_nonce XOR seq_be_12`), incrementing `seq` only on success
+    /// per RFC 9180 §5.2.
+    pub fn open_in_place(&mut self, aad: &[u8], in_out: &mut [u8]) -> Result<usize> {
+        let next_seq = self
+            .seq
+            .checked_add(1)
+            .context("HPKE sequence number overflow")?;
+        let nonce_bytes = compute_hpke_nonce(&self.base_nonce, self.seq);
+        let nonce = Nonce::assume_unique_for_key(nonce_bytes);
+        let plaintext = self
+            .key
+            .open_in_place(nonce, Aad::from(aad), in_out)
+            .map_err(|_| anyhow::anyhow!("HPKE AEAD decryption failed"))?;
+        let pt_len = plaintext.len();
+        self.seq = next_seq;
+        Ok(pt_len)
+    }
+
+    /// Decrypts a ciphertext into a newly allocated plaintext buffer, incrementing `seq` on success.
+    pub fn open(&mut self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let mut buf = ciphertext.to_vec();
+        let pt_len = self.open_in_place(aad, &mut buf)?;
+        buf.truncate(pt_len);
+        Ok(buf)
+    }
+
+    /// Returns the next HPKE AEAD sequence number.
+    pub fn seq(&self) -> u64 {
+        self.seq
+    }
+
+    /// Returns the HPKE cipher suite bound to this context.
+    pub fn cipher_suite(&self) -> HpkeCipherSuite {
+        self.cipher_suite
+    }
+
+    /// Returns the ECH `config_id` bound to this context.
+    pub fn config_id(&self) -> u8 {
+        self.config_id
+    }
 }
 
 /// Single-shot HPKE Base-mode decryption (`OpenBase` at sequence number 0).
@@ -845,14 +1113,92 @@ pub fn hpke_open_single_shot(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>> {
-    ensure!(suite.is_supported(), "unsupported HPKE cipher suite");
-    let priv_key = PrivateKey::from_private_key(&X25519, sk_r)
-        .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
-    let precomputed = PrecomputedHpkeSuite::new(suite, info);
-    let mut buf = ciphertext.to_vec();
-    let pt_len = hpke_open_in_place(&priv_key, pk_r, suite, &precomputed, enc, aad, &mut buf)?;
-    buf.truncate(pt_len);
-    Ok(buf)
+    let mut ctx = EchHpkeContext::setup_base_r_raw(sk_r, pk_r, suite, enc, info, 0)?;
+    ctx.open(aad, ciphertext)
+}
+
+// ---------------------------------------------------------------------------
+// draft-ietf-tls-esni-18 §7.2 accept_confirmation derivation
+// ---------------------------------------------------------------------------
+
+/// TLS 1.3 handshake transcript hash algorithm for ECH `accept_confirmation`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EchTranscriptHash {
+    Sha256,
+    Sha384,
+}
+
+fn compute_ech_confirmation(
+    client_hello_inner_random: &[u8; 32],
+    label: &[u8],
+    transcript_hash: &[u8],
+    hash_alg: EchTranscriptHash,
+) -> Result<[u8; 8]> {
+    const TLS13_LABEL_PREFIX: &[u8] = b"tls13 ";
+    let (hmac_alg, hash_len) = match hash_alg {
+        EchTranscriptHash::Sha256 => (hmac::HMAC_SHA256, 32usize),
+        EchTranscriptHash::Sha384 => (hmac::HMAC_SHA384, 48usize),
+    };
+    ensure!(
+        transcript_hash.len() == hash_len,
+        "invalid ECH transcript hash length: expected {hash_len}, got {}",
+        transcript_hash.len()
+    );
+    let full_label_len = TLS13_LABEL_PREFIX.len() + label.len();
+    ensure!(full_label_len <= 255, "TLS 1.3 HKDF label too long");
+
+    // HKDF-Extract(0, ClientHelloInner.random)
+    let zero_salt = [0u8; 48];
+    let extract_key = hmac::Key::new(hmac_alg, &zero_salt[..hash_len]);
+    let prk = hmac::sign(&extract_key, client_hello_inner_random);
+
+    // HKDF-Expand-Label(prk, label, transcript_hash, 8)
+    let expand_key = hmac::Key::new(hmac_alg, prk.as_ref());
+    let mut ctx = hmac::Context::with_key(&expand_key);
+    ctx.update(&8u16.to_be_bytes());
+    ctx.update(&[full_label_len as u8]);
+    ctx.update(TLS13_LABEL_PREFIX);
+    ctx.update(label);
+    ctx.update(&[transcript_hash.len() as u8]);
+    ctx.update(transcript_hash);
+    ctx.update(&[1u8]);
+    let tag = ctx.sign();
+
+    let mut out = [0u8; 8];
+    out.copy_from_slice(&tag.as_ref()[..8]);
+    Ok(out)
+}
+
+/// Computes the 8-byte `ServerHello.random[24..32]` ECH `accept_confirmation`
+/// value per draft-ietf-tls-esni-18 §7.2:
+/// `HKDF-Expand-Label(HKDF-Extract(0, ClientHelloInner.random), "ech accept confirmation", transcript_hash, 8)`.
+pub fn compute_accept_confirmation(
+    client_hello_inner_random: &[u8; 32],
+    transcript_hash: &[u8],
+    hash_alg: EchTranscriptHash,
+) -> Result<[u8; 8]> {
+    compute_ech_confirmation(
+        client_hello_inner_random,
+        b"ech accept confirmation",
+        transcript_hash,
+        hash_alg,
+    )
+}
+
+/// Computes the 8-byte HelloRetryRequest `encrypted_client_hello` (`0xfe0d`)
+/// `accept_confirmation` value per draft-ietf-tls-esni-18 §7.2.1:
+/// `HKDF-Expand-Label(HKDF-Extract(0, ClientHelloInner.random), "hrr ech accept confirmation", transcript_hash, 8)`.
+pub fn compute_hrr_accept_confirmation(
+    client_hello_inner_random: &[u8; 32],
+    transcript_hash: &[u8],
+    hash_alg: EchTranscriptHash,
+) -> Result<[u8; 8]> {
+    compute_ech_confirmation(
+        client_hello_inner_random,
+        b"hrr ech accept confirmation",
+        transcript_hash,
+        hash_alg,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -989,40 +1335,195 @@ struct ParsedClientHello<'a> {
     extensions: Vec<ParsedExtension<'a>>,
 }
 
-fn extract_client_hello_handshake(input: &[u8]) -> Result<&[u8]> {
+/// Inspects a buffered TCP prefix for a complete TLS `ClientHello` carried across one or more
+/// contiguous `0x16` TLS Handshake records.
+///
+/// - Returns `Ok(None)` if `input` is empty or has a valid `0x16` TLS Handshake record prefix
+///   whose `ClientHello` handshake message is not yet completely buffered across contiguous
+///   `0x16` records.
+/// - Returns `Ok(Some(total_record_bytes))` once all contiguous `0x16` TLS records covering the
+///   full `0x01` `ClientHello` handshake message are present (rejecting `rec_len == 0 || rec_len > 16_384`).
+/// - Returns `Err(...)` if any record header is invalid (not `0x16`, legacy version
+///   `bytes[1] != 0x03 || bytes[2] > 0x04`, `rec_len == 0 || rec_len > 16_384`, or first
+///   handshake byte `!= 0x01`).
+pub fn outer_client_hello_record_len(input: &[u8]) -> Result<Option<usize>> {
+    if input.is_empty() {
+        return Ok(None);
+    }
+
+    let mut pos = 0usize;
+    let mut hs_header = [0u8; 4];
+    let mut hs_header_len = 0usize;
+    let mut total_hs_bytes = 0usize;
+
+    loop {
+        let rem = &input[pos..];
+        if rem.is_empty() {
+            return Ok(None);
+        }
+        ensure!(
+            rem[0] == 0x16,
+            "expected TLS Handshake record (0x16), got 0x{:02x}",
+            rem[0]
+        );
+        if rem.len() >= 2 {
+            ensure!(
+                rem[1] == 0x03,
+                "invalid TLS record legacy version major: 0x{:02x}",
+                rem[1]
+            );
+        }
+        if rem.len() >= 3 {
+            ensure!(
+                rem[2] <= 0x04,
+                "invalid TLS record legacy version minor: 0x{:02x}",
+                rem[2]
+            );
+        }
+        if rem.len() < 5 {
+            return Ok(None);
+        }
+
+        let rec_len = u16::from_be_bytes([rem[3], rem[4]]) as usize;
+        ensure!(
+            rec_len > 0 && rec_len <= MAX_TLS_RECORD_PLAINTEXT,
+            "invalid TLS handshake record length: {rec_len}"
+        );
+
+        let avail = rem.len() - 5;
+        if hs_header_len == 0 && avail >= 1 {
+            ensure!(
+                rem[5] == 0x01,
+                "expected TLS ClientHello handshake type (0x01), got 0x{:02x}",
+                rem[5]
+            );
+        }
+        if avail < rec_len {
+            return Ok(None);
+        }
+
+        let payload = &rem[5..5 + rec_len];
+        if hs_header_len < 4 {
+            let need = (4 - hs_header_len).min(payload.len());
+            hs_header[hs_header_len..hs_header_len + need].copy_from_slice(&payload[..need]);
+            hs_header_len += need;
+            ensure!(
+                hs_header[0] == 0x01,
+                "expected TLS ClientHello handshake type (0x01), got 0x{:02x}",
+                hs_header[0]
+            );
+        }
+
+        pos += 5 + rec_len;
+        total_hs_bytes += rec_len;
+
+        if hs_header_len == 4 {
+            let msg_len = ((hs_header[1] as usize) << 16)
+                | ((hs_header[2] as usize) << 8)
+                | (hs_header[3] as usize);
+            let expected_hs_len = 4 + msg_len;
+            if total_hs_bytes >= expected_hs_len {
+                return Ok(Some(pos));
+            }
+        }
+    }
+}
+
+fn extract_client_hello_handshake(input: &[u8]) -> Result<(Cow<'_, [u8]>, usize)> {
     ensure!(!input.is_empty(), "empty ClientHello input");
     if input[0] == 0x16 {
-        // TLS Handshake record: 5-byte header + payload.
         ensure!(input.len() >= 5, "truncated TLS record header");
+        ensure!(
+            input[1] == 0x03 && input[2] <= 0x04,
+            "invalid TLS record legacy version: 0x{:02x}{:02x}",
+            input[1],
+            input[2]
+        );
         let rec_len = u16::from_be_bytes([input[3], input[4]]) as usize;
+        ensure!(
+            rec_len > 0 && rec_len <= MAX_TLS_RECORD_PLAINTEXT,
+            "invalid TLS handshake record length: {rec_len}"
+        );
         ensure!(
             input.len() >= 5 + rec_len,
             "truncated TLS handshake record payload"
         );
-        Ok(&input[5..5 + rec_len])
+        let first_payload = &input[5..5 + rec_len];
+        ensure!(
+            first_payload[0] == 0x01,
+            "expected TLS ClientHello handshake message"
+        );
+
+        // Zero-copy fast path: entire ClientHello fits in the first TLS record.
+        if first_payload.len() >= 4 {
+            let msg_len = ((first_payload[1] as usize) << 16)
+                | ((first_payload[2] as usize) << 8)
+                | (first_payload[3] as usize);
+            let expected_hs_len = 4 + msg_len;
+            if first_payload.len() >= expected_hs_len {
+                return Ok((
+                    Cow::Borrowed(&first_payload[..expected_hs_len]),
+                    5 + rec_len,
+                ));
+            }
+        }
+
+        // Multi-record reassembly across contiguous 0x16 TLS Handshake records.
+        let mut hs = Vec::with_capacity(rec_len * 2);
+        hs.extend_from_slice(first_payload);
+        let mut pos = 5 + rec_len;
+        loop {
+            if hs.len() >= 4 {
+                let msg_len = ((hs[1] as usize) << 16) | ((hs[2] as usize) << 8) | (hs[3] as usize);
+                let expected_hs_len = 4 + msg_len;
+                if hs.len() >= expected_hs_len {
+                    hs.truncate(expected_hs_len);
+                    return Ok((Cow::Owned(hs), pos));
+                }
+            }
+            ensure!(
+                input.len() >= pos + 5,
+                "truncated ClientHello handshake message"
+            );
+            ensure!(
+                input[pos] == 0x16,
+                "expected TLS Handshake record (0x16) during ClientHello reassembly, got 0x{:02x}",
+                input[pos]
+            );
+            ensure!(
+                input[pos + 1] == 0x03 && input[pos + 2] <= 0x04,
+                "invalid TLS record legacy version: 0x{:02x}{:02x}",
+                input[pos + 1],
+                input[pos + 2]
+            );
+            let next_len = u16::from_be_bytes([input[pos + 3], input[pos + 4]]) as usize;
+            ensure!(
+                next_len > 0 && next_len <= MAX_TLS_RECORD_PLAINTEXT,
+                "invalid TLS handshake record length: {next_len}"
+            );
+            ensure!(
+                input.len() >= pos + 5 + next_len,
+                "truncated TLS handshake record payload"
+            );
+            hs.extend_from_slice(&input[pos + 5..pos + 5 + next_len]);
+            pos += 5 + next_len;
+        }
     } else if input[0] == 0x01 {
-        Ok(input)
+        ensure!(input.len() >= 4, "truncated ClientHello handshake message");
+        let msg_len =
+            ((input[1] as usize) << 16) | ((input[2] as usize) << 8) | (input[3] as usize);
+        let expected_hs_len = 4 + msg_len;
+        ensure!(
+            input.len() >= expected_hs_len,
+            "truncated ClientHello handshake message"
+        );
+        Ok((Cow::Borrowed(&input[..expected_hs_len]), expected_hs_len))
     } else {
         bail!(
             "expected TLS record (0x16) or ClientHello (0x01), got 0x{:02x}",
             input[0]
         )
     }
-}
-
-fn extract_client_hello_body(input: &[u8]) -> Result<&[u8]> {
-    let handshake = extract_client_hello_handshake(input)?;
-    ensure!(
-        handshake.len() >= 4 && handshake[0] == 0x01,
-        "expected TLS ClientHello handshake message"
-    );
-    let msg_len =
-        ((handshake[1] as usize) << 16) | ((handshake[2] as usize) << 8) | (handshake[3] as usize);
-    ensure!(
-        handshake.len() >= 4 + msg_len,
-        "truncated ClientHello handshake message"
-    );
-    Ok(&handshake[4..4 + msg_len])
 }
 
 fn parse_client_hello_header(body: &[u8]) -> Result<ClientHelloHeader<'_>> {
@@ -1056,7 +1557,7 @@ fn parse_client_hello_header(body: &[u8]) -> Result<ClientHelloHeader<'_>> {
     })
 }
 
-/// Validates all extensions in `extensions_raw` and locates the first
+/// Validates all extensions in `extensions_raw` and locates the
 /// `encrypted_client_hello` (`0xfe0d`) extension without allocating.
 fn scan_outer_extensions_for_ech<'a>(
     ch_body: &'a [u8],
@@ -1070,7 +1571,11 @@ fn scan_outer_extensions_for_ech<'a>(
     while !ext_buf.is_empty() {
         let ext_type = read_u16(&mut ext_buf).context("truncated extension type")?;
         let ext_data = read_u16_vec(&mut ext_buf).context("truncated extension data")?;
-        if ext_type == EXT_ENCRYPTED_CLIENT_HELLO && found.is_none() {
+        if ext_type == EXT_ENCRYPTED_CLIENT_HELLO {
+            ensure!(
+                found.is_none(),
+                "duplicate encrypted_client_hello extension in ClientHelloOuter"
+            );
             let data_offset = (ext_data.as_ptr() as usize) - base_ptr;
             found = Some((ext_data, data_offset));
         }
@@ -1079,8 +1584,12 @@ fn scan_outer_extensions_for_ech<'a>(
 }
 
 /// Scans a pre-validated raw ClientHello extensions slice for the first
-/// extension matching `target_type`.
-fn find_extension_in_raw(mut ext_buf: &[u8], target_type: u16) -> Option<&[u8]> {
+/// extension matching `target_type`, returning its 0-based position and payload.
+fn find_extension_in_raw_with_index(
+    mut ext_buf: &[u8],
+    target_type: u16,
+) -> Option<(usize, &[u8])> {
+    let mut idx = 0usize;
     while ext_buf.len() >= 4 {
         let ext_type = u16::from_be_bytes([ext_buf[0], ext_buf[1]]);
         let ext_len = usize::from(u16::from_be_bytes([ext_buf[2], ext_buf[3]]));
@@ -1090,9 +1599,10 @@ fn find_extension_in_raw(mut ext_buf: &[u8], target_type: u16) -> Option<&[u8]> 
         }
         let ext_data = &ext_buf[..ext_len];
         if ext_type == target_type {
-            return Some(ext_data);
+            return Some((idx, ext_data));
         }
         ext_buf = &ext_buf[ext_len..];
+        idx += 1;
     }
     None
 }
@@ -1156,13 +1666,35 @@ fn build_client_hello_outer_aad_buf(
     Ok(aad)
 }
 
-/// Reconstructs `ClientHelloInner` wrapped in a TLS 1.0/1.2 handshake record
-/// (`0x16 0x03 0x01 <rec_len> 0x01 <body_len> <body>`) in a single `Vec<u8>`.
+/// Wraps a serialized handshake message (`0x01 || u24_len || body`) into one or more
+/// `0x16 0x03 0x01 <chunk_len>` TLS Handshake records, each `<= MAX_TLS_RECORD_PLAINTEXT` (16,384 B).
+fn wrap_handshake_in_tls_records(handshake: &[u8]) -> Vec<u8> {
+    let record_count = handshake.len().div_ceil(MAX_TLS_RECORD_PLAINTEXT);
+    let mut out = Vec::with_capacity(handshake.len() + 5 * record_count);
+    for chunk in handshake.chunks(MAX_TLS_RECORD_PLAINTEXT) {
+        out.extend_from_slice(&[0x16, 0x03, 0x01]);
+        out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+        out.extend_from_slice(chunk);
+    }
+    out
+}
+
+/// Reconstructs `ClientHelloInner` and wraps it in one or more TLS 1.0/1.2 handshake records
+/// (`0x16 0x03 0x01 <chunk_len> ...`, each `<= 16,384` bytes).
+///
+/// Enforces draft-ietf-tls-esni-18 §5.1 / §7.1 validation:
+/// - `legacy_session_id` must be empty in `EncodedClientHelloInner`
+/// - trailing padding bytes must all be zero
+/// - all emitted extension types (direct + expanded `0xfd00`) must be unique
+/// - at most one `ech_outer_extensions` (`0xfd00`), non-empty, cannot reference `0xfd00`/`0xfe0d`,
+///   and referenced outer extensions must appear in strictly increasing order matching `ClientHelloOuter`
+/// - `encrypted_client_hello` (`0xfe0d`) must be present with exact 1-byte payload `[0x01]`
 fn reconstruct_client_hello_inner_record(
     encoded_inner: &[u8],
     outer: &ClientHelloHeader<'_>,
+    need_handshake: bool,
     need_sni: bool,
-) -> Result<(Vec<u8>, Option<String>)> {
+) -> Result<(Option<Vec<u8>>, Vec<u8>, Option<String>)> {
     let inner = parse_client_hello_header(encoded_inner)
         .context("failed to parse EncodedClientHelloInner")?;
     ensure!(
@@ -1180,7 +1712,9 @@ fn reconstruct_client_hello_inner_record(
 
     // Reconstruct extensions, expanding `ech_outer_extensions` (0xfd00) in place.
     let mut expanded_exts = SmallExtList::new();
-    let mut seen_outer_refs = SmallU16Set::new();
+    let mut seen_exts = SmallU16Set::new();
+    let mut seen_outer_exts_ext = false;
+    let mut saw_inner_ech_ext = false;
     let mut inner_sni: Option<String> = None;
     let mut exts_total_len: usize = 0;
 
@@ -1190,13 +1724,20 @@ fn reconstruct_client_hello_inner_record(
             let ext_type = read_u16(&mut ext_buf).context("truncated extension type")?;
             let ext_data = read_u16_vec(&mut ext_buf).context("truncated extension data")?;
             if ext_type == EXT_ECH_OUTER_EXTENSIONS {
+                ensure!(
+                    !seen_outer_exts_ext,
+                    "duplicate ech_outer_extensions (0xfd00) in ClientHelloInner"
+                );
+                seen_outer_exts_ext = true;
+
                 let mut list = ext_data;
                 let mut types_bytes =
                     read_u8_vec(&mut list).context("invalid ech_outer_extensions length")?;
                 ensure!(
-                    list.is_empty() && types_bytes.len() % 2 == 0,
-                    "malformed ech_outer_extensions payload"
+                    list.is_empty() && !types_bytes.is_empty() && types_bytes.len() % 2 == 0,
+                    "malformed or empty ech_outer_extensions payload"
                 );
+                let mut last_outer_idx: Option<usize> = None;
                 while !types_bytes.is_empty() {
                     let ref_type = read_u16(&mut types_bytes)?;
                     ensure!(
@@ -1205,15 +1746,25 @@ fn reconstruct_client_hello_inner_record(
                         "ech_outer_extensions cannot reference 0x{ref_type:04x}"
                     );
                     ensure!(
-                        seen_outer_refs.insert(ref_type),
-                        "duplicate extension 0x{ref_type:04x} in ech_outer_extensions"
+                        seen_exts.insert(ref_type),
+                        "duplicate extension 0x{ref_type:04x} in ClientHelloInner"
                     );
-                    let outer_ext_data =
-                        find_extension_in_raw(outer_exts_raw, ref_type).with_context(|| {
-                            format!(
-                                "ech_outer_extensions referenced missing outer extension 0x{ref_type:04x}"
-                            )
-                        })?;
+                    let (outer_idx, outer_ext_data) =
+                        find_extension_in_raw_with_index(outer_exts_raw, ref_type).with_context(
+                            || {
+                                format!(
+                                    "ech_outer_extensions referenced missing outer extension 0x{ref_type:04x}"
+                                )
+                            },
+                        )?;
+                    if let Some(prev_idx) = last_outer_idx {
+                        ensure!(
+                            outer_idx > prev_idx,
+                            "ech_outer_extensions referenced out-of-order outer extension 0x{ref_type:04x}"
+                        );
+                    }
+                    last_outer_idx = Some(outer_idx);
+
                     if need_sni && ref_type == EXT_SERVER_NAME && inner_sni.is_none() {
                         inner_sni = parse_sni_extension(outer_ext_data);
                     }
@@ -1221,6 +1772,17 @@ fn reconstruct_client_hello_inner_record(
                     expanded_exts.push((ref_type, outer_ext_data));
                 }
             } else {
+                ensure!(
+                    seen_exts.insert(ext_type),
+                    "duplicate extension 0x{ext_type:04x} in ClientHelloInner"
+                );
+                if ext_type == EXT_ENCRYPTED_CLIENT_HELLO {
+                    ensure!(
+                        ext_data == [ECH_TYPE_INNER],
+                        "ClientHelloInner encrypted_client_hello extension must have payload [0x01]"
+                    );
+                    saw_inner_ech_ext = true;
+                }
                 if need_sni && ext_type == EXT_SERVER_NAME {
                     inner_sni = parse_sni_extension(ext_data);
                 }
@@ -1230,7 +1792,11 @@ fn reconstruct_client_hello_inner_record(
         }
     }
 
-    // Serialize TLS record header (5) + Handshake header (4) + ClientHelloInner body directly.
+    ensure!(
+        saw_inner_ech_ext,
+        "ClientHelloInner missing encrypted_client_hello (0xfe0d) inner extension"
+    );
+
     let exts_len_u16 = u16::try_from(exts_total_len).context("inner extensions overflow u16")?;
     let session_id_len_u8 =
         u8::try_from(outer.legacy_session_id.len()).context("session_id overflow")?;
@@ -1250,33 +1816,44 @@ fn reconstruct_client_hello_inner_record(
         + exts_total_len;
     ensure!(body_len <= 0x00ff_ffff, "ClientHello body too large");
     let handshake_len = 4 + body_len;
-    let record_len =
-        u16::try_from(handshake_len).context("ClientHello exceeds single TLS record")?;
 
-    let mut out = Vec::with_capacity(5 + handshake_len);
-    out.extend_from_slice(&[0x16, 0x03, 0x01]);
-    out.extend_from_slice(&record_len.to_be_bytes());
-    out.push(0x01);
-    out.push(((body_len >> 16) & 0xff) as u8);
-    out.push(((body_len >> 8) & 0xff) as u8);
-    out.push((body_len & 0xff) as u8);
-    out.extend_from_slice(&inner.legacy_version);
-    out.extend_from_slice(inner.random);
-    out.push(session_id_len_u8);
-    out.extend_from_slice(outer.legacy_session_id);
-    out.extend_from_slice(&cipher_suites_len_u16.to_be_bytes());
-    out.extend_from_slice(inner.cipher_suites);
-    out.push(comp_len_u8);
-    out.extend_from_slice(inner.legacy_compression_methods);
-    out.extend_from_slice(&exts_len_u16.to_be_bytes());
-    for &(ext_type, ext_data) in expanded_exts.iter() {
-        out.extend_from_slice(&ext_type.to_be_bytes());
-        out.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
-        out.extend_from_slice(ext_data);
+    let write_handshake_into = |out: &mut Vec<u8>| {
+        out.push(0x01);
+        out.push(((body_len >> 16) & 0xff) as u8);
+        out.push(((body_len >> 8) & 0xff) as u8);
+        out.push((body_len & 0xff) as u8);
+        out.extend_from_slice(&inner.legacy_version);
+        out.extend_from_slice(inner.random);
+        out.push(session_id_len_u8);
+        out.extend_from_slice(outer.legacy_session_id);
+        out.extend_from_slice(&cipher_suites_len_u16.to_be_bytes());
+        out.extend_from_slice(inner.cipher_suites);
+        out.push(comp_len_u8);
+        out.extend_from_slice(inner.legacy_compression_methods);
+        out.extend_from_slice(&exts_len_u16.to_be_bytes());
+        for &(ext_type, ext_data) in expanded_exts.iter() {
+            out.extend_from_slice(&ext_type.to_be_bytes());
+            out.extend_from_slice(&(ext_data.len() as u16).to_be_bytes());
+            out.extend_from_slice(ext_data);
+        }
+    };
+
+    // Single-allocation fast path when caller only wants TLS records and handshake fits in one record.
+    if !need_handshake && handshake_len <= MAX_TLS_RECORD_PLAINTEXT {
+        let mut out = Vec::with_capacity(5 + handshake_len);
+        out.extend_from_slice(&[0x16, 0x03, 0x01]);
+        out.extend_from_slice(&(handshake_len as u16).to_be_bytes());
+        write_handshake_into(&mut out);
+        debug_assert_eq!(out.len(), 5 + handshake_len);
+        return Ok((None, out, inner_sni));
     }
 
-    debug_assert_eq!(out.len(), 5 + handshake_len);
-    Ok((out, inner_sni))
+    let mut handshake = Vec::with_capacity(handshake_len);
+    write_handshake_into(&mut handshake);
+    debug_assert_eq!(handshake.len(), handshake_len);
+
+    let tls_records = wrap_handshake_in_tls_records(&handshake);
+    Ok((need_handshake.then_some(handshake), tls_records, inner_sni))
 }
 
 #[cfg(test)]
@@ -1838,5 +2415,761 @@ mod tests {
         assert!(!set.insert(31));
         assert!(!set.insert(32));
         assert!(!set.insert(47));
+    }
+
+    /// Test-only stateful HPKE Base-mode sender (`SetupBaseS` + `Seal` with seq counter).
+    struct TestHpkeSender {
+        enc: Vec<u8>,
+        key: LessSafeKey,
+        base_nonce: [u8; 12],
+        seq: u64,
+    }
+
+    impl TestHpkeSender {
+        fn setup_base_s(
+            pk_r: &[u8; 32],
+            suite: HpkeCipherSuite,
+            info: &[u8],
+            eph_sk_bytes: [u8; 32],
+        ) -> Self {
+            let eph_priv = PrivateKey::from_private_key(&X25519, &eph_sk_bytes).unwrap();
+            let enc = eph_priv.compute_public_key().unwrap().as_ref().to_vec();
+            let peer_pub = UnparsedPublicKey::new(&X25519, pk_r);
+            let dh = agreement::agree(&eph_priv, &peer_pub, (), |s| Ok(s.to_vec())).unwrap();
+
+            let mut kem_context = [0u8; 64];
+            kem_context[..32].copy_from_slice(&enc);
+            kem_context[32..].copy_from_slice(pk_r);
+
+            let suite_id = kem_suite_id();
+            let eae_prk = labeled_extract(&suite_id, b"", b"eae_prk", &dh);
+            let mut shared_arr = [0u8; 32];
+            labeled_expand_into(
+                &suite_id,
+                &eae_prk,
+                b"shared_secret",
+                &kem_context,
+                &mut shared_arr,
+            )
+            .unwrap();
+
+            let (key_buf, key_len, base_nonce) =
+                hpke_key_schedule_base(suite, &shared_arr, info).unwrap();
+            let alg = match suite.aead_id {
+                AEAD_AES_128_GCM => &AES_128_GCM,
+                AEAD_CHACHA20_POLY1305 => &CHACHA20_POLY1305,
+                _ => unreachable!(),
+            };
+            let key = LessSafeKey::new(UnboundKey::new(alg, &key_buf[..key_len]).unwrap());
+            Self {
+                enc,
+                key,
+                base_nonce,
+                seq: 0,
+            }
+        }
+
+        fn seal(&mut self, aad: &[u8], plaintext: &[u8]) -> Vec<u8> {
+            let nonce =
+                Nonce::assume_unique_for_key(compute_hpke_nonce(&self.base_nonce, self.seq));
+            let mut ct = plaintext.to_vec();
+            self.key
+                .seal_in_place_append_tag(nonce, Aad::from(aad), &mut ct)
+                .unwrap();
+            self.seq += 1;
+            ct
+        }
+    }
+
+    fn build_outer_ech_ext(
+        suite: HpkeCipherSuite,
+        config_id: u8,
+        enc: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut ext = Vec::new();
+        ext.push(ECH_TYPE_OUTER);
+        ext.extend_from_slice(&suite.kdf_id.to_be_bytes());
+        ext.extend_from_slice(&suite.aead_id.to_be_bytes());
+        ext.push(config_id);
+        ext.extend_from_slice(&(enc.len() as u16).to_be_bytes());
+        ext.extend_from_slice(enc);
+        ext.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        ext.extend_from_slice(payload);
+        ext
+    }
+
+    fn seal_outer_client_hello_body(
+        pk_r: &[u8; 32],
+        raw_cfg: &[u8],
+        config_id: u8,
+        suite: HpkeCipherSuite,
+        session_id: &[u8],
+        outer_extra_exts: &[(u16, Vec<u8>)],
+        encoded_inner: &[u8],
+    ) -> Vec<u8> {
+        let mut info = Vec::new();
+        info.extend_from_slice(ECH_INFO_PREFIX);
+        info.extend_from_slice(raw_cfg);
+
+        let payload_len = encoded_inner.len() + 16;
+        let (enc, _) = hpke_seal_single_shot(pk_r, suite, &info, b"", encoded_inner);
+        let mut aad_exts = outer_extra_exts.to_vec();
+        aad_exts.push((
+            EXT_ENCRYPTED_CLIENT_HELLO,
+            build_outer_ech_ext(suite, config_id, &enc, &vec![0u8; payload_len]),
+        ));
+        let outer_aad = build_client_hello_body(session_id, &aad_exts);
+
+        let (enc2, real_payload) =
+            hpke_seal_single_shot(pk_r, suite, &info, &outer_aad, encoded_inner);
+        assert_eq!(enc, enc2);
+
+        let mut real_exts = outer_extra_exts.to_vec();
+        real_exts.push((
+            EXT_ENCRYPTED_CLIENT_HELLO,
+            build_outer_ech_ext(suite, config_id, &enc2, &real_payload),
+        ));
+        build_client_hello_body(session_id, &real_exts)
+    }
+
+    fn split_handshake_into_records(handshake: &[u8], chunk_sizes: &[usize]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut offset = 0usize;
+        for &sz in chunk_sizes {
+            if offset >= handshake.len() {
+                break;
+            }
+            let end = (offset + sz).min(handshake.len());
+            let chunk = &handshake[offset..end];
+            out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+            offset = end;
+        }
+        while offset < handshake.len() {
+            let end = (offset + MAX_TLS_RECORD_PLAINTEXT).min(handshake.len());
+            let chunk = &handshake[offset..end];
+            out.extend_from_slice(&[0x16, 0x03, 0x01]);
+            out.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            out.extend_from_slice(chunk);
+            offset = end;
+        }
+        out
+    }
+
+    #[test]
+    fn large_reconstructed_client_hello_inner_is_chunked_into_16k_records() {
+        let (sk, pk) = test_keypair();
+        let raw_cfg = build_test_ech_config(11, &pk, "outer.example.com");
+        let list = build_test_ech_config_list(&[raw_cfg.clone()]);
+        let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
+        let suite = HpkeCipherSuite {
+            kdf_id: KDF_HKDF_SHA256,
+            aead_id: AEAD_AES_128_GCM,
+        };
+
+        // Construct an outer extension > 16,384 bytes referenced via 0xfd00 (e.g. huge PQ key_share
+        // / padding), so reconstructed ClientHelloInner exceeds MAX_TLS_RECORD_PLAINTEXT (16,384 B).
+        let big_ext_data = vec![0xab; 18_000];
+        let encoded_inner = build_client_hello_body(
+            &[],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("pq-large.example.com")),
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0x00, 0x33]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+
+        let outer_body = seal_outer_client_hello_body(
+            &pk,
+            &raw_cfg,
+            11,
+            suite,
+            &[0x22; 32],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("outer.example.com")),
+                (0x0033, big_ext_data.clone()),
+            ],
+            &encoded_inner,
+        );
+        let outer_hs = wrap_handshake_client_hello(&outer_body).unwrap();
+        assert!(outer_hs.len() > MAX_TLS_RECORD_PLAINTEXT);
+        let outer_records = wrap_handshake_in_tls_records(&outer_hs);
+
+        // Verify outer_client_hello_record_len handles multi-record >16 KiB outer CH.
+        assert_eq!(
+            outer_client_hello_record_len(&outer_records).unwrap(),
+            Some(outer_records.len())
+        );
+
+        // Verify process_client_hello returns multi-record inner_tls_record and intact inner_client_hello.
+        let outcome = server_cfg.process_client_hello(&outer_records).unwrap();
+        let (inner_hs, inner_records) = match outcome {
+            EchDecryptOutcome::Decrypted {
+                inner_client_hello,
+                inner_tls_record,
+                inner_sni,
+                config_id,
+            } => {
+                assert_eq!(config_id, 11);
+                assert_eq!(inner_sni.as_deref(), Some("pq-large.example.com"));
+                assert!(inner_client_hello.len() > MAX_TLS_RECORD_PLAINTEXT);
+                (inner_client_hello, inner_tls_record)
+            }
+            other => panic!("expected Decrypted, got {other:?}"),
+        };
+
+        // Walk each TLS record in inner_records and verify <= 16,384 bytes and exact reassembly.
+        let mut pos = 0usize;
+        let mut record_count = 0usize;
+        let mut reassembled = Vec::new();
+        while pos < inner_records.len() {
+            assert_eq!(&inner_records[pos..pos + 3], &[0x16, 0x03, 0x01]);
+            let rec_len =
+                u16::from_be_bytes([inner_records[pos + 3], inner_records[pos + 4]]) as usize;
+            assert!(rec_len > 0 && rec_len <= MAX_TLS_RECORD_PLAINTEXT);
+            reassembled.extend_from_slice(&inner_records[pos + 5..pos + 5 + rec_len]);
+            pos += 5 + rec_len;
+            record_count += 1;
+        }
+        assert_eq!(pos, inner_records.len());
+        assert_eq!(record_count, 2);
+        assert_eq!(reassembled, inner_hs);
+        assert_eq!(
+            outer_client_hello_record_len(&inner_records).unwrap(),
+            Some(inner_records.len())
+        );
+
+        // Verify fast-path process_client_hello_for_tls_records matches and reports consumed bytes.
+        let (fast_records, consumed) = server_cfg
+            .process_client_hello_for_tls_records(&outer_records)
+            .unwrap()
+            .expect("expected decrypted records");
+        assert_eq!(consumed, outer_records.len());
+        assert_eq!(fast_records, inner_records);
+    }
+
+    #[test]
+    fn fragmented_outer_client_hello_reassembly_and_record_len_checks() {
+        let (sk, pk) = test_keypair();
+        let raw_cfg = build_test_ech_config(23, &pk, "outer.example.com");
+        let list = build_test_ech_config_list(&[raw_cfg.clone()]);
+        let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
+        let suite = HpkeCipherSuite {
+            kdf_id: KDF_HKDF_SHA256,
+            aead_id: AEAD_AES_128_GCM,
+        };
+
+        let encoded_inner = build_client_hello_body(
+            &[],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("frag.example.com")),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        let outer_body = seal_outer_client_hello_body(
+            &pk,
+            &raw_cfg,
+            23,
+            suite,
+            &[0x44; 16],
+            &[(EXT_SERVER_NAME, build_sni_ext("outer.example.com"))],
+            &encoded_inner,
+        );
+        let outer_hs = wrap_handshake_client_hello(&outer_body).unwrap();
+
+        // Split aggressively: 1 byte (just 0x01), 3 bytes (u24 length), 17 bytes, 31 bytes, rest.
+        let fragmented = split_handshake_into_records(&outer_hs, &[1, 3, 17, 31]);
+
+        // Every strict prefix must return Ok(None) from outer_client_hello_record_len.
+        assert_eq!(outer_client_hello_record_len(&[]).unwrap(), None);
+        for prefix_len in 1..fragmented.len() {
+            assert_eq!(
+                outer_client_hello_record_len(&fragmented[..prefix_len]).unwrap(),
+                None,
+                "prefix_len={prefix_len} should be incomplete"
+            );
+        }
+        assert_eq!(
+            outer_client_hello_record_len(&fragmented).unwrap(),
+            Some(fragmented.len())
+        );
+
+        // Append trailing pipelined bytes (e.g. ChangeCipherSpec) and verify consumed length stops at outer CH.
+        let mut with_trailing = fragmented.clone();
+        with_trailing.extend_from_slice(&[0x14, 0x03, 0x03, 0x00, 0x01, 0x01]);
+        assert_eq!(
+            outer_client_hello_record_len(&with_trailing).unwrap(),
+            Some(fragmented.len())
+        );
+
+        let (inner_records, consumed) = server_cfg
+            .process_client_hello_for_tls_records(&with_trailing)
+            .unwrap()
+            .expect("expected decrypted fragmented ClientHello");
+        assert_eq!(consumed, fragmented.len());
+        match server_cfg.process_client_hello(&with_trailing).unwrap() {
+            EchDecryptOutcome::Decrypted {
+                inner_sni,
+                inner_tls_record,
+                ..
+            } => {
+                assert_eq!(inner_sni.as_deref(), Some("frag.example.com"));
+                assert_eq!(inner_tls_record, inner_records);
+            }
+            other => panic!("expected Decrypted, got {other:?}"),
+        }
+
+        // Invalid record headers must error.
+        assert!(outer_client_hello_record_len(&[0x17, 0x03, 0x03, 0x00, 0x05]).is_err());
+        assert!(outer_client_hello_record_len(&[0x16, 0x02, 0x01, 0x00, 0x05]).is_err());
+        assert!(outer_client_hello_record_len(&[0x16, 0x03, 0x05, 0x00, 0x05]).is_err());
+        assert!(outer_client_hello_record_len(&[0x16, 0x03, 0x01, 0x00, 0x00]).is_err());
+        assert!(outer_client_hello_record_len(&[0x16, 0x03, 0x01, 0x40, 0x01]).is_err());
+        assert!(outer_client_hello_record_len(&[0x16, 0x03, 0x01, 0x00, 0x04, 0x02]).is_err());
+    }
+
+    #[test]
+    fn strict_validation_and_fatal_post_decryption_errors() {
+        let (sk, pk) = test_keypair();
+        let raw_cfg = build_test_ech_config(5, &pk, "outer.example.com");
+        let list = build_test_ech_config_list(&[raw_cfg.clone()]);
+        let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
+        let suite = HpkeCipherSuite {
+            kdf_id: KDF_HKDF_SHA256,
+            aead_id: AEAD_AES_128_GCM,
+        };
+        let outer_exts = vec![
+            (EXT_SERVER_NAME, build_sni_ext("outer.example.com")),
+            (0x002b, vec![0x02, 0x03, 0x04]),
+            (0x0033, vec![0xaa, 0xbb]),
+        ];
+
+        let assert_fatal = |label: &str, encoded_inner: &[u8]| {
+            let outer_body = seal_outer_client_hello_body(
+                &pk,
+                &raw_cfg,
+                5,
+                suite,
+                &[0x12; 16],
+                &outer_exts,
+                encoded_inner,
+            );
+            let outer_rec =
+                wrap_tls_handshake_record(&wrap_handshake_client_hello(&outer_body).unwrap())
+                    .unwrap();
+            assert!(
+                server_cfg.process_client_hello(&outer_rec).is_err(),
+                "{label}: process_client_hello must return fatal Err"
+            );
+            assert!(
+                server_cfg
+                    .process_client_hello_for_tls_records(&outer_rec)
+                    .is_err(),
+                "{label}: process_client_hello_for_tls_records must return fatal Err"
+            );
+        };
+
+        // 1. Missing 0xfe0d inner extension
+        let missing_ech =
+            build_client_hello_body(&[], &[(EXT_SERVER_NAME, build_sni_ext("a.example.com"))]);
+        assert_fatal("missing 0xfe0d", &missing_ech);
+
+        // 2. Wrong 0xfe0d payload (not [0x01])
+        let wrong_ech = build_client_hello_body(
+            &[],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("a.example.com")),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![0x01, 0x00]),
+            ],
+        );
+        assert_fatal("wrong 0xfe0d payload", &wrong_ech);
+
+        // 3. Duplicate extension across inner and expanded outer (SNI in both)
+        let dup_sni = build_client_hello_body(
+            &[],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("a.example.com")),
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0x00, 0x00]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("duplicate SNI across inner and 0xfd00", &dup_sni);
+
+        // 4. Duplicate extension across expanded outer then inner (0x002b in 0xfd00 then direct)
+        let dup_after = build_client_hello_body(
+            &[],
+            &[
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0x00, 0x2b]),
+                (0x002b, vec![0x02, 0x03, 0x04]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("duplicate ext across 0xfd00 and inner", &dup_after);
+
+        // 5. Empty 0xfd00 list
+        let empty_outer_exts = build_client_hello_body(
+            &[],
+            &[
+                (EXT_ECH_OUTER_EXTENSIONS, vec![0u8]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("empty 0xfd00", &empty_outer_exts);
+
+        // 6. Multiple 0xfd00 extensions
+        let multi_outer_exts = build_client_hello_body(
+            &[],
+            &[
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0x00, 0x2b]),
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0x00, 0x33]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("multiple 0xfd00", &multi_outer_exts);
+
+        // 7. Out-of-order 0xfd00 references (outer has 0x002b before 0x0033)
+        let out_of_order = build_client_hello_body(
+            &[],
+            &[
+                (EXT_ECH_OUTER_EXTENSIONS, vec![4u8, 0x00, 0x33, 0x00, 0x2b]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("out-of-order 0xfd00", &out_of_order);
+
+        // 8. 0xfd00 referencing 0xfe0d or 0xfd00
+        let ref_ech = build_client_hello_body(
+            &[],
+            &[
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0xfe, 0x0d]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("0xfd00 referencing 0xfe0d", &ref_ech);
+
+        let ref_self = build_client_hello_body(
+            &[],
+            &[
+                (EXT_ECH_OUTER_EXTENSIONS, vec![2u8, 0xfd, 0x00]),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+        assert_fatal("0xfd00 referencing 0xfd00", &ref_self);
+
+        // 9. Post-decryption non-empty legacy_session_id or non-zero padding -> fatal Err
+        let non_empty_sid = build_client_hello_body(
+            &[0x01, 0x02],
+            &[(EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER])],
+        );
+        assert_fatal("non-empty inner legacy_session_id", &non_empty_sid);
+
+        let mut bad_padding =
+            build_client_hello_body(&[], &[(EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER])]);
+        bad_padding.extend_from_slice(&[0x00, 0x00, 0x01]);
+        assert_fatal("non-zero padding", &bad_padding);
+
+        // 10. ClientHelloOuter carrying ech_type == inner (1) -> fatal Err
+        let outer_with_inner_ech =
+            build_client_hello_body(&[], &[(EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER])]);
+        let outer_inner_rec =
+            wrap_tls_handshake_record(&wrap_handshake_client_hello(&outer_with_inner_ech).unwrap())
+                .unwrap();
+        assert!(server_cfg.process_client_hello(&outer_inner_rec).is_err());
+        assert!(
+            server_cfg
+                .process_client_hello_for_tls_records(&outer_inner_rec)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn multiple_entries_sharing_same_config_id_tries_all_keys() {
+        let sk1 = [0x11u8; 32];
+        let pk1 = derive_x25519_public_key(&sk1).unwrap();
+        let sk2 = [0x22u8; 32];
+        let pk2 = derive_x25519_public_key(&sk2).unwrap();
+
+        let shared_id = 77u8;
+        let cfg1 = build_test_ech_config(shared_id, &pk1, "first.example.com");
+        let cfg2 = build_test_ech_config(shared_id, &pk2, "second.example.com");
+
+        // Build binary key bundle containing both entries under the same config_id = 77.
+        let mut bundle = Vec::new();
+        for (sk, cfg) in [(&sk1, &cfg1), (&sk2, &cfg2)] {
+            bundle.extend_from_slice(&(sk.len() as u16).to_be_bytes());
+            bundle.extend_from_slice(sk);
+            bundle.extend_from_slice(&(cfg.len() as u16).to_be_bytes());
+            bundle.extend_from_slice(cfg);
+        }
+
+        let server_cfg = EchServerConfig::from_binary_key_bundle(&bundle).unwrap();
+        assert_eq!(server_cfg.lookup_configs(shared_id).count(), 2);
+
+        let suite = HpkeCipherSuite {
+            kdf_id: KDF_HKDF_SHA256,
+            aead_id: AEAD_AES_128_GCM,
+        };
+        let encoded_inner = build_client_hello_body(
+            &[],
+            &[
+                (EXT_SERVER_NAME, build_sni_ext("key2.example.com")),
+                (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+            ],
+        );
+
+        // Encrypt using the SECOND key (sk2/pk2) with the shared config_id = 77.
+        let outer_body = seal_outer_client_hello_body(
+            &pk2,
+            &cfg2,
+            shared_id,
+            suite,
+            &[0x88; 32],
+            &[(EXT_SERVER_NAME, build_sni_ext("second.example.com"))],
+            &encoded_inner,
+        );
+        let outer_rec =
+            wrap_tls_handshake_record(&wrap_handshake_client_hello(&outer_body).unwrap()).unwrap();
+
+        // First entry fails HPKE open, second entry succeeds!
+        match server_cfg.process_client_hello(&outer_rec).unwrap() {
+            EchDecryptOutcome::Decrypted {
+                inner_sni,
+                config_id,
+                ..
+            } => {
+                assert_eq!(config_id, shared_id);
+                assert_eq!(inner_sni.as_deref(), Some("key2.example.com"));
+            }
+            other => panic!("expected Decrypted via second key, got {other:?}"),
+        }
+        assert!(
+            server_cfg
+                .process_client_hello_for_tls_records(&outer_rec)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn stateful_hpke_context_hrr_seq0_and_seq1_with_empty_enc() {
+        let (sk, pk) = test_keypair();
+        let raw_cfg = build_test_ech_config(33, &pk, "hrr.example.com");
+        let list = build_test_ech_config_list(&[raw_cfg.clone()]);
+        let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
+
+        for aead_id in [AEAD_AES_128_GCM, AEAD_CHACHA20_POLY1305] {
+            let suite = HpkeCipherSuite {
+                kdf_id: KDF_HKDF_SHA256,
+                aead_id,
+            };
+            let mut info = Vec::new();
+            info.extend_from_slice(ECH_INFO_PREFIX);
+            info.extend_from_slice(&raw_cfg);
+
+            let mut sender = TestHpkeSender::setup_base_s(&pk, suite, &info, [0x5au8; 32]);
+            let enc = sender.enc.clone();
+
+            // CH1 (seq = 0, 32-byte enc)
+            let inner1 = build_client_hello_body(
+                &[],
+                &[
+                    (EXT_SERVER_NAME, build_sni_ext("hrr-inner.example.com")),
+                    (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+                ],
+            );
+            let outer1_aad = build_client_hello_body(
+                &[0xaa; 32],
+                &[(
+                    EXT_ENCRYPTED_CLIENT_HELLO,
+                    build_outer_ech_ext(suite, 33, &enc, &vec![0u8; inner1.len() + 16]),
+                )],
+            );
+            let ct1 = sender.seal(&outer1_aad, &inner1);
+            let outer1_body = build_client_hello_body(
+                &[0xaa; 32],
+                &[(
+                    EXT_ENCRYPTED_CLIENT_HELLO,
+                    build_outer_ech_ext(suite, 33, &enc, &ct1),
+                )],
+            );
+            let outer1_rec =
+                wrap_tls_handshake_record(&wrap_handshake_client_hello(&outer1_body).unwrap())
+                    .unwrap();
+
+            let (outcome1, ctx_opt) = server_cfg
+                .process_client_hello_with_context(&outer1_rec)
+                .unwrap();
+            let mut ctx = ctx_opt.expect("expected EchHpkeContext after CH1");
+            assert_eq!(ctx.seq(), 1);
+            assert_eq!(ctx.config_id(), 33);
+            assert_eq!(ctx.cipher_suite(), suite);
+            assert!(matches!(
+                outcome1,
+                EchDecryptOutcome::Decrypted {
+                    inner_sni: Some(ref s),
+                    ..
+                } if s == "hrr-inner.example.com"
+            ));
+
+            // Failed open at seq=1 must NOT advance seq.
+            assert!(ctx.open(b"bad-aad", &ct1).is_err());
+            assert_eq!(ctx.seq(), 1);
+
+            // CH2 after HRR (seq = 1, EMPTY enc)
+            let inner2 = build_client_hello_body(
+                &[],
+                &[
+                    (EXT_SERVER_NAME, build_sni_ext("hrr-inner-ch2.example.com")),
+                    (0x0033, vec![0xde, 0xad, 0xbe, 0xef]),
+                    (EXT_ENCRYPTED_CLIENT_HELLO, vec![ECH_TYPE_INNER]),
+                ],
+            );
+            let outer2_aad = build_client_hello_body(
+                &[0xaa; 32],
+                &[(
+                    EXT_ENCRYPTED_CLIENT_HELLO,
+                    build_outer_ech_ext(suite, 33, &[], &vec![0u8; inner2.len() + 16]),
+                )],
+            );
+            let ct2 = sender.seal(&outer2_aad, &inner2);
+            let outer2_body = build_client_hello_body(
+                &[0xaa; 32],
+                &[(
+                    EXT_ENCRYPTED_CLIENT_HELLO,
+                    build_outer_ech_ext(suite, 33, &[], &ct2),
+                )],
+            );
+            let outer2_rec =
+                wrap_tls_handshake_record(&wrap_handshake_client_hello(&outer2_body).unwrap())
+                    .unwrap();
+
+            // Non-empty enc on HRR CH2 must be rejected.
+            let bad_outer2_body = build_client_hello_body(
+                &[0xaa; 32],
+                &[(
+                    EXT_ENCRYPTED_CLIENT_HELLO,
+                    build_outer_ech_ext(suite, 33, &enc, &ct2),
+                )],
+            );
+            let bad_outer2_rec =
+                wrap_tls_handshake_record(&wrap_handshake_client_hello(&bad_outer2_body).unwrap())
+                    .unwrap();
+            assert!(
+                server_cfg
+                    .process_hrr_client_hello(&bad_outer2_rec, &mut ctx)
+                    .is_err()
+            );
+            assert_eq!(ctx.seq(), 1);
+
+            // Valid HRR CH2 with empty enc succeeds and advances seq to 2.
+            let outcome2 = server_cfg
+                .process_hrr_client_hello(&outer2_rec, &mut ctx)
+                .unwrap();
+            assert_eq!(ctx.seq(), 2);
+            assert!(matches!(
+                outcome2,
+                EchDecryptOutcome::Decrypted {
+                    inner_sni: Some(ref s),
+                    ..
+                } if s == "hrr-inner-ch2.example.com"
+            ));
+        }
+    }
+
+    #[test]
+    fn accept_confirmation_and_retry_configs_extension() {
+        use aws_lc_rs::hkdf::{HKDF_SHA256, HKDF_SHA384, KeyType, Salt};
+
+        struct Len8;
+        impl KeyType for Len8 {
+            fn len(&self) -> usize {
+                8
+            }
+        }
+
+        let random = [0x37u8; 32];
+        let hash256 = [0x89u8; 32];
+        let hash384 = [0x9au8; 48];
+
+        let hkdf_ref = |alg, salt_len: usize, label: &[u8], th: &[u8]| -> [u8; 8] {
+            let zero = vec![0u8; salt_len];
+            let prk = Salt::new(alg, &zero).extract(&random);
+            let full_label_len = (6 + label.len()) as u8;
+            let mut hkdf_label = Vec::new();
+            hkdf_label.extend_from_slice(&8u16.to_be_bytes());
+            hkdf_label.push(full_label_len);
+            hkdf_label.extend_from_slice(b"tls13 ");
+            hkdf_label.extend_from_slice(label);
+            hkdf_label.push(th.len() as u8);
+            hkdf_label.extend_from_slice(th);
+            let info = [hkdf_label.as_slice()];
+            let okm = prk.expand(&info, Len8).unwrap();
+            let mut out = [0u8; 8];
+            okm.fill(&mut out).unwrap();
+            out
+        };
+
+        // SHA-256 regular + HRR match independent aws_lc_rs::hkdf reference.
+        let conf256 =
+            compute_accept_confirmation(&random, &hash256, EchTranscriptHash::Sha256).unwrap();
+        let ref256 = hkdf_ref(HKDF_SHA256, 32, b"ech accept confirmation", &hash256);
+        assert_eq!(conf256, ref256);
+
+        let hrr256 =
+            compute_hrr_accept_confirmation(&random, &hash256, EchTranscriptHash::Sha256).unwrap();
+        let ref_hrr256 = hkdf_ref(HKDF_SHA256, 32, b"hrr ech accept confirmation", &hash256);
+        assert_eq!(hrr256, ref_hrr256);
+        assert_ne!(conf256, hrr256);
+
+        // SHA-384 regular + HRR match independent aws_lc_rs::hkdf reference.
+        let conf384 =
+            compute_accept_confirmation(&random, &hash384, EchTranscriptHash::Sha384).unwrap();
+        let ref384 = hkdf_ref(HKDF_SHA384, 48, b"ech accept confirmation", &hash384);
+        assert_eq!(conf384, ref384);
+
+        let hrr384 =
+            compute_hrr_accept_confirmation(&random, &hash384, EchTranscriptHash::Sha384).unwrap();
+        let ref_hrr384 = hkdf_ref(HKDF_SHA384, 48, b"hrr ech accept confirmation", &hash384);
+        assert_eq!(hrr384, ref_hrr384);
+        assert_ne!(conf384, hrr384);
+        assert_ne!(conf256, conf384);
+
+        // Sensitivity to ClientHelloInner.random and transcript_hash.
+        let mut random2 = random;
+        random2[0] ^= 0x01;
+        assert_ne!(
+            compute_accept_confirmation(&random2, &hash256, EchTranscriptHash::Sha256).unwrap(),
+            conf256
+        );
+        let mut hash256_b = hash256;
+        hash256_b[31] ^= 0x01;
+        assert_ne!(
+            compute_accept_confirmation(&random, &hash256_b, EchTranscriptHash::Sha256).unwrap(),
+            conf256
+        );
+
+        // Wrong transcript hash length must error.
+        assert!(compute_accept_confirmation(&random, &hash384, EchTranscriptHash::Sha256).is_err());
+        assert!(compute_accept_confirmation(&random, &hash256, EchTranscriptHash::Sha384).is_err());
+        assert!(
+            compute_hrr_accept_confirmation(&random, &[0u8; 16], EchTranscriptHash::Sha256)
+                .is_err()
+        );
+
+        // Verify ech_retry_configs_extension() wire encoding.
+        let (sk, pk) = test_keypair();
+        let raw_cfg = build_test_ech_config(9, &pk, "retry.example.com");
+        let list = build_test_ech_config_list(&[raw_cfg]);
+        let server_cfg = EchServerConfig::from_config_list_and_key(&list, &sk).unwrap();
+        let ext = server_cfg.ech_retry_configs_extension();
+        assert_eq!(
+            u16::from_be_bytes([ext[0], ext[1]]),
+            EXT_ENCRYPTED_CLIENT_HELLO
+        );
+        assert_eq!(u16::from_be_bytes([ext[2], ext[3]]) as usize, list.len());
+        assert_eq!(&ext[4..], list.as_slice());
+        assert_eq!(parse_ech_config_list(&ext[4..]).unwrap().len(), 1);
     }
 }
