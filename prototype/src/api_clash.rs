@@ -574,6 +574,7 @@ pub struct ClashApiState {
     bytes: Box<[ClashByteShard; CLASH_BYTE_SHARDS]>,
     log_tx: broadcast::Sender<LogEntry>,
     fakeip_flush_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+    proxy_groups: RwLock<Option<Arc<crate::proxy_groups::ProxyGroupManager>>>,
 }
 
 impl Default for ClashApiState {
@@ -605,6 +606,46 @@ impl ClashApiState {
             bytes: Box::new(std::array::from_fn(|_| ClashByteShard::default())),
             log_tx,
             fakeip_flush_hook: RwLock::new(None),
+            proxy_groups: RwLock::new(None),
+        }
+    }
+
+    /// Attaches a live [`crate::proxy_groups::ProxyGroupManager`] and syncs its groups into `self.proxies`.
+    pub fn set_proxy_groups(&self, manager: Option<Arc<crate::proxy_groups::ProxyGroupManager>>) {
+        *self.proxy_groups.write().unwrap_or_else(|e| e.into_inner()) = manager;
+        self.sync_proxy_groups();
+    }
+
+    fn sync_proxy_groups(&self) {
+        let manager = self
+            .proxy_groups
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(manager) = manager else {
+            return;
+        };
+        let statuses = manager.list_groups();
+        let mut proxies = self.proxies.write().unwrap_or_else(|e| e.into_inner());
+        for status in statuses {
+            let kind = proxy_group_kind_str(status.kind).to_owned();
+            if let Some(existing) = proxies.get_mut(&status.name) {
+                existing.kind = kind;
+                existing.all = status.all;
+                existing.now = status.now;
+            } else {
+                proxies.insert(
+                    status.name.clone(),
+                    ProxyNode {
+                        name: status.name,
+                        kind,
+                        udp: true,
+                        all: status.all,
+                        now: status.now,
+                        history: Vec::new(),
+                    },
+                );
+            }
         }
     }
 
@@ -1160,6 +1201,7 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
         (Method::GET, "/configs") => json_response(StatusCode::OK, &state.runtime_config()),
         (Method::PATCH, "/configs") => handle_patch_configs(req, state).await,
         (Method::GET, "/proxies") => {
+            state.sync_proxy_groups();
             let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
             json_response(StatusCode::OK, &ProxiesResponse { proxies: &proxies })
         }
@@ -1173,6 +1215,7 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
         }
         (Method::GET, p) if p.starts_with("/proxies/") => {
             let name = decode_segment(&p["/proxies/".len()..]);
+            state.sync_proxy_groups();
             let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
             match proxies.get(&name) {
                 Some(proxy) => json_response(StatusCode::OK, proxy),
@@ -1188,12 +1231,7 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
             let name = decode_segment(&p["/group/".len()..]);
             handle_get_group(state, &name)
         }
-        (Method::GET, "/providers/proxies") => json_response(
-            StatusCode::OK,
-            &EmptyProvidersResponse {
-                providers: EmptyObject {},
-            },
-        ),
+        (Method::GET, "/providers/proxies") => handle_get_proxy_providers(state),
         (Method::GET, "/providers/rules") => json_response(
             StatusCode::OK,
             &EmptyProvidersResponse {
@@ -1296,6 +1334,21 @@ async fn handle_select_proxy(
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json: {err}")),
     };
 
+    let manager = state
+        .proxy_groups
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(manager) = manager
+        && manager.contains_group(group_name)
+    {
+        if let Err(err) = manager.select(group_name, &payload.name) {
+            return json_error(StatusCode::BAD_REQUEST, &err.to_string());
+        }
+        state.sync_proxy_groups();
+        return empty_response(StatusCode::NO_CONTENT);
+    }
+
     let mut proxies = state.proxies.write().unwrap_or_else(|e| e.into_inner());
     let Some(group) = proxies.get_mut(group_name) else {
         return json_error(StatusCode::NOT_FOUND, "proxy not found");
@@ -1310,6 +1363,42 @@ async fn handle_select_proxy(
     empty_response(StatusCode::NO_CONTENT)
 }
 
+fn proxy_group_kind_str(kind: crate::proxy_groups::ProxyGroupType) -> &'static str {
+    match kind {
+        crate::proxy_groups::ProxyGroupType::Select => "Selector",
+        crate::proxy_groups::ProxyGroupType::UrlTest => "URLTest",
+        crate::proxy_groups::ProxyGroupType::Fallback => "Fallback",
+        crate::proxy_groups::ProxyGroupType::LoadBalance => "LoadBalance",
+    }
+}
+
+#[derive(Serialize)]
+struct ProxyProvidersResponse {
+    providers: BTreeMap<String, crate::proxy_groups::ProxyProviderStatus>,
+}
+
+fn handle_get_proxy_providers(state: &ClashApiState) -> Response<ApiBody> {
+    let manager = state
+        .proxy_groups
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let Some(manager) = manager else {
+        return json_response(
+            StatusCode::OK,
+            &EmptyProvidersResponse {
+                providers: EmptyObject {},
+            },
+        );
+    };
+    let providers: BTreeMap<String, crate::proxy_groups::ProxyProviderStatus> = manager
+        .list_providers()
+        .into_iter()
+        .map(|p| (p.name.clone(), p))
+        .collect();
+    json_response(StatusCode::OK, &ProxyProvidersResponse { providers })
+}
+
 fn is_proxy_group(node: &ProxyNode) -> bool {
     !node.all.is_empty()
         || matches!(
@@ -1319,6 +1408,7 @@ fn is_proxy_group(node: &ProxyNode) -> bool {
 }
 
 fn handle_get_groups(state: &ClashApiState) -> Response<ApiBody> {
+    state.sync_proxy_groups();
     let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
     let groups: Vec<&ProxyNode> = proxies
         .values()
@@ -1328,6 +1418,7 @@ fn handle_get_groups(state: &ClashApiState) -> Response<ApiBody> {
 }
 
 fn handle_get_group(state: &ClashApiState, name: &str) -> Response<ApiBody> {
+    state.sync_proxy_groups();
     let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
     match proxies.get(name) {
         Some(node) if is_proxy_group(node) => json_response(StatusCode::OK, node),
@@ -1415,13 +1506,41 @@ async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> R
                     }
                 }
             }
+            if let Some(manager) = state
+                .proxy_groups
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                manager.record_delay(name, Some(delay));
+            }
             json_response(StatusCode::OK, &DelayResponse { delay })
         }
-        Ok(Err(err)) => json_error(
-            StatusCode::GATEWAY_TIMEOUT,
-            &format!("delay probe failed: {err}"),
-        ),
-        Err(_) => json_error(StatusCode::GATEWAY_TIMEOUT, "delay probe timed out"),
+        Ok(Err(err)) => {
+            if let Some(manager) = state
+                .proxy_groups
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                manager.record_delay(name, None);
+            }
+            json_error(
+                StatusCode::GATEWAY_TIMEOUT,
+                &format!("delay probe failed: {err}"),
+            )
+        }
+        Err(_) => {
+            if let Some(manager) = state
+                .proxy_groups
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+            {
+                manager.record_delay(name, None);
+            }
+            json_error(StatusCode::GATEWAY_TIMEOUT, "delay probe timed out")
+        }
     }
 }
 
@@ -2995,5 +3114,119 @@ mod tests {
             let _write_guard = crate::backend::test_clash_api_write_guard();
             assert!(crate::backend::clash_api_global().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn clash_api_proxy_groups_and_providers_integration() {
+        use crate::proxy_groups::{
+            ProxyGroupConfig, ProxyGroupManager, ProxyGroupType, ProxyProviderConfig,
+            ProxyProviderKind, parse_subscription,
+        };
+
+        let manager = Arc::new(ProxyGroupManager::new(
+            vec![ProxyGroupConfig {
+                name: "Proxy".to_owned(),
+                kind: ProxyGroupType::Select,
+                proxies: vec!["node-a".to_owned(), "node-b".to_owned()],
+                use_providers: vec!["sub1".to_owned()],
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 150,
+                lazy: true,
+            }],
+            vec![ProxyProviderConfig {
+                name: "sub1".to_owned(),
+                kind: ProxyProviderKind::File,
+                url: None,
+                path: Some("/tmp/sub1.txt".to_owned()),
+                interval_secs: 3600,
+            }],
+        ));
+        let nodes =
+            parse_subscription("vless://11111111-1111-1111-1111-111111111111@1.2.3.4:443#sub-node")
+                .unwrap();
+        manager.update_provider_nodes("sub1", nodes).unwrap();
+
+        let state = Arc::new(ClashApiState::new(None));
+        state.set_proxy_groups(Some(manager.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = watch::channel(false);
+        let cfg = ClashApiConfig {
+            listen: addr.to_string(),
+            secret: String::new(),
+            external_ui: None,
+            cors_allow_origins: vec!["*".to_owned()],
+        };
+        let server = tokio::spawn(serve_listener(listener, cfg, state.clone(), rx));
+
+        // GET /proxies reflects ProxyGroupManager group
+        let (status, _, body_str) = send_raw_http(
+            addr,
+            "GET /proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body_str}");
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["proxies"]["Proxy"]["now"], "node-a");
+        assert_eq!(body["proxies"]["Proxy"]["type"], "Selector");
+        assert_eq!(
+            body["proxies"]["Proxy"]["all"],
+            serde_json::json!(["node-a", "node-b", "sub-node"])
+        );
+
+        // GET /group lists the group
+        let (status, _, body_str) = send_raw_http(
+            addr,
+            "GET /group HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body_str}");
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["proxies"][0]["name"], "Proxy");
+        assert_eq!(body["proxies"][0]["now"], "node-a");
+
+        // PUT /proxies/Proxy switches selection in ProxyGroupManager
+        let payload = r#"{"name":"node-b"}"#;
+        let (status, _, body_str) = send_raw_http(
+            addr,
+            &format!(
+                "PUT /proxies/Proxy HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            ),
+        )
+        .await;
+        assert_eq!(status, 204, "body: {body_str}");
+        assert_eq!(manager.resolve("Proxy").as_deref(), Some("node-b"));
+
+        // GET /proxies/Proxy reflects updated selection
+        let (status, _, body_str) = send_raw_http(
+            addr,
+            "GET /proxies/Proxy HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body_str}");
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["now"], "node-b");
+
+        // GET /providers/proxies returns providers from ProxyGroupManager
+        let (status, _, body_str) = send_raw_http(
+            addr,
+            "GET /providers/proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body_str}");
+        let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+        assert_eq!(body["providers"]["sub1"]["name"], "sub1");
+        assert_eq!(body["providers"]["sub1"]["type"], "file");
+        assert_eq!(
+            body["providers"]["sub1"]["proxies"],
+            serde_json::json!(["sub-node"])
+        );
+
+        let _ = tx.send(true);
+        let _ = server.await;
     }
 }

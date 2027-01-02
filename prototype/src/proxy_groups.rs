@@ -302,6 +302,16 @@ pub struct ProxyGroupStatus {
     pub all: Vec<String>,
 }
 
+/// Snapshot of a proxy provider's runtime state for Clash API `GET /providers/proxies`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProxyProviderStatus {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: ProxyProviderKind,
+    /// Current node names loaded for this provider.
+    pub proxies: Vec<String>,
+}
+
 struct UrlTestState {
     sticky: Option<Arc<str>>,
     cached_version: u64,
@@ -554,6 +564,41 @@ impl ProxyGroupManager {
             return Some(tag.to_owned());
         }
         self.resolve_arc(tag).map(|s| s.to_string())
+    }
+
+    /// Returns `true` if a proxy group with the given name is registered.
+    pub fn contains_group(&self, name: &str) -> bool {
+        self.group_index.contains_key(name)
+    }
+
+    /// Returns `true` if neither proxy groups nor proxy providers are configured.
+    pub fn is_empty(&self) -> bool {
+        self.groups.is_empty() && self.providers.is_empty()
+    }
+
+    /// Return status snapshots for all configured proxy providers (for Clash API `GET /providers/proxies`).
+    pub fn list_providers(&self) -> Vec<ProxyProviderStatus> {
+        let pnodes = self
+            .provider_nodes
+            .read()
+            .expect("provider_nodes lock poisoned");
+        let mut out: Vec<ProxyProviderStatus> = self
+            .providers
+            .values()
+            .map(|cfg| {
+                let proxies = pnodes
+                    .get(&cfg.name)
+                    .map(|nodes| nodes.iter().map(|n| n.tag.clone()).collect())
+                    .unwrap_or_default();
+                ProxyProviderStatus {
+                    name: cfg.name.clone(),
+                    kind: cfg.kind,
+                    proxies,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
 
     /// Return status snapshots for all configured groups (for Clash API `GET /proxies`).

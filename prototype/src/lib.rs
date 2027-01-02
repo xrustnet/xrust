@@ -780,6 +780,9 @@ pub async fn run_cli() -> Result<()> {
         let clash_state = Arc::new(api_clash::ClashApiState::new(Some(
             config.state.stats.metrics.clone(),
         )));
+        if let Backend::Native(router) = config.backend.as_ref() {
+            clash_state.set_proxy_groups(router.proxy_groups());
+        }
         config.backend.set_clash_api(Some(clash_state.clone()));
         let backend = config.backend.clone();
         let shutdown = shutdown_rx.clone();

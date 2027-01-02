@@ -636,6 +636,10 @@ const PROFILE_FIELDS: &[&str] = &[
     "io_uring",
     "probeDefense",
     "probe_defense",
+    "proxyGroups",
+    "proxy_groups",
+    "proxyProviders",
+    "proxy_providers",
 ];
 
 #[derive(Deserialize)]
@@ -677,6 +681,10 @@ struct Profile {
     pub io_uring: crate::io_uring_copy::IoUringConfig,
     #[serde(default, rename = "probeDefense", alias = "probe_defense")]
     pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
+    #[serde(default, rename = "proxyGroups", alias = "proxy_groups")]
+    proxy_groups: Vec<crate::proxy_groups::ProxyGroupConfig>,
+    #[serde(default, rename = "proxyProviders", alias = "proxy_providers")]
+    proxy_providers: Vec<crate::proxy_groups::ProxyProviderConfig>,
 }
 
 #[derive(Deserialize)]
@@ -3768,7 +3776,57 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         let client_hints = crate::hints::client_enabled(profile.hints.as_ref());
         let hints_cfg = profile.hints.unwrap_or_default();
         let load_sampler = Arc::new(crate::hints::NodeLoadSampler::new(&hints_cfg)?);
-        let mut router = Router::new_with_reverse(routing, outbounds, None, dns, reverse_portals)?;
+        let proxy_groups = if !profile.proxy_groups.is_empty()
+            || !profile.proxy_providers.is_empty()
+        {
+            let file_providers: Vec<(String, String)> = profile
+                .proxy_providers
+                .iter()
+                .filter(|p| p.kind == crate::proxy_groups::ProxyProviderKind::File)
+                .filter_map(|p| p.path.as_ref().map(|path| (p.name.clone(), path.clone())))
+                .collect();
+            let manager = Arc::new(crate::proxy_groups::ProxyGroupManager::new(
+                profile.proxy_groups,
+                profile.proxy_providers,
+            ));
+            for (name, path) in file_providers {
+                match std::fs::read_to_string(&path) {
+                    Ok(raw) => match crate::proxy_groups::parse_subscription(&raw) {
+                        Ok(nodes) => {
+                            if let Err(err) = manager.update_provider_nodes(&name, nodes) {
+                                crate::log::warn(
+                                    "app/router",
+                                    &format!("proxy provider {name:?} update failed: {err}"),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            crate::log::warn(
+                                "app/router",
+                                &format!("proxy provider {name:?} parse failed ({path}): {err}"),
+                            );
+                        }
+                    },
+                    Err(err) => {
+                        crate::log::warn(
+                            "app/router",
+                            &format!("proxy provider {name:?} read failed ({path}): {err}"),
+                        );
+                    }
+                }
+            }
+            Some(manager)
+        } else {
+            None
+        };
+        let mut router = Router::new_with_proxy_groups(
+            routing,
+            outbounds,
+            None,
+            dns,
+            reverse_portals,
+            proxy_groups,
+        )?;
         router.set_hints_enabled(client_hints);
         if let Some(fakedns_cfg) = profile.fakedns {
             let fakedns = Arc::new(crate::fakedns::FakeDns::compile(fakedns_cfg.into_pools())?);
@@ -6019,5 +6077,68 @@ mod sockopt_null_tests {
         })
         .to_string();
         assert!(load_json(&cfg).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn config_parses_proxy_groups_and_providers_and_routes_to_group() {
+        let cfg = serde_json::json!({
+            "inbounds": [{
+                "tag": "local",
+                "listen": "127.0.0.1",
+                "port": 1080,
+                "protocol": "socks",
+                "settings": {}
+            }],
+            "outbounds": [
+                { "tag": "direct", "protocol": "freedom" },
+                { "tag": "node-1", "protocol": "freedom" },
+                { "tag": "node-2", "protocol": "freedom" }
+            ],
+            "proxyProviders": [{
+                "name": "airport",
+                "type": "http",
+                "url": "https://example.com/sub"
+            }],
+            "proxyGroups": [{
+                "name": "AutoSelect",
+                "type": "select",
+                "proxies": ["node-1", "node-2"],
+                "use": ["airport"]
+            }],
+            "routing": {
+                "rules": [{
+                    "type": "field",
+                    "domain": ["full:example.org"],
+                    "outboundTag": "AutoSelect"
+                }]
+            }
+        })
+        .to_string();
+
+        let loaded = load_json(&cfg)
+            .await
+            .expect("config with proxyGroups and proxyProviders should load");
+        let crate::backend::Backend::Native(router) = loaded.backend.as_ref() else {
+            panic!("expected native router backend");
+        };
+        let manager = router
+            .proxy_groups()
+            .expect("router should have ProxyGroupManager attached");
+        assert!(manager.contains_group("AutoSelect"));
+        assert_eq!(manager.list_providers().len(), 1);
+        assert_eq!(manager.list_providers()[0].name, "airport");
+        assert_eq!(
+            router
+                .eval_route_sync(Some("example.org"), None, 443, "tcp", "local", None)
+                .0,
+            "node-1"
+        );
+        manager.select("AutoSelect", "node-2").unwrap();
+        assert_eq!(
+            router
+                .eval_route_sync(Some("example.org"), None, 443, "tcp", "local", None)
+                .0,
+            "node-2"
+        );
     }
 }

@@ -1551,6 +1551,7 @@ struct Policy {
     /// Indices into `rules` of active non-indexed rules that carry a destination `ip` condition.
     ip_rules: Vec<u32>,
     rule_sets: Arc<crate::srs::RuleSetManager>,
+    proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
     outbounds: HashMap<Arc<str>, Arc<Egress>>,
 }
 
@@ -2042,6 +2043,7 @@ impl Router {
         burst_observatory: Option<BurstObservatoryConfig>,
         portals: Vec<Arc<crate::reverse::Portal>>,
         local: HashSet<String>,
+        proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
     ) -> Result<Policy> {
         let has_portals = portals.iter().any(|p| !p.is_vless());
         // As Xray: with no outbound there is no default handler and traffic is dropped.
@@ -2143,7 +2145,10 @@ impl Router {
         for rule in &rules {
             match &rule.tag {
                 Destination::Outbound(tag) => ensure!(
-                    handlers.contains_key(tag.as_ref()),
+                    handlers.contains_key(tag.as_ref())
+                        || proxy_groups
+                            .as_ref()
+                            .is_some_and(|pg| pg.contains_group(tag.as_ref())),
                     "rule references an unknown outbound or balancer"
                 ),
                 Destination::Balancer(tag) => ensure!(
@@ -2208,6 +2213,7 @@ impl Router {
             non_trie_rules,
             ip_rules,
             rule_sets,
+            proxy_groups,
             outbounds: handlers,
         })
     }
@@ -2219,6 +2225,17 @@ impl Router {
         dns: Option<dns::Config>,
         portals: Vec<Arc<crate::reverse::Portal>>,
     ) -> Result<Self> {
+        Self::new_with_proxy_groups(config, outbounds, allow, dns, portals, None)
+    }
+
+    pub fn new_with_proxy_groups(
+        config: RoutingConfig,
+        outbounds: Vec<Outbound>,
+        allow: Option<Vec<SocketAddr>>,
+        dns: Option<dns::Config>,
+        portals: Vec<Arc<crate::reverse::Portal>>,
+        proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
+    ) -> Result<Self> {
         let policy = Self::compile_policy(
             config,
             outbounds,
@@ -2228,6 +2245,7 @@ impl Router {
             None,
             portals,
             HashSet::new(),
+            proxy_groups,
         )?;
         let (routing_events, _) = tokio::sync::broadcast::channel(256);
         Ok(Self {
@@ -2266,6 +2284,7 @@ impl Router {
             burst_observatory,
             portals,
             local,
+            self.proxy_groups(),
         )?;
         Ok(PreparedRouterPolicy(next))
     }
@@ -2304,6 +2323,10 @@ impl Router {
 
     pub fn rule_sets(&self) -> Arc<crate::srs::RuleSetManager> {
         self.policy.read().unwrap().rule_sets.clone()
+    }
+
+    pub fn proxy_groups(&self) -> Option<Arc<crate::proxy_groups::ProxyGroupManager>> {
+        self.policy.read().unwrap().proxy_groups.clone()
     }
 
     pub fn set_fakedns(&mut self, fakedns: Arc<crate::fakedns::FakeDns>) {
@@ -2435,7 +2458,14 @@ impl Router {
     /// when a balancer has nothing to offer.
     fn destination<'a>(&'a self, policy: &'a Policy, rule: Option<&'a Rule>) -> TagRef<'a> {
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => TagRef::Borrowed(tag.as_ref()),
+            Some(Destination::Outbound(tag)) => {
+                if let Some(pg) = policy.proxy_groups.as_ref()
+                    && let Some(resolved) = pg.resolve_arc(tag.as_ref())
+                {
+                    return TagRef::Shared(resolved);
+                }
+                TagRef::Borrowed(tag.as_ref())
+            }
             Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
                 Some(balancer) => balancer
                     .pick_arc(policy.observer.as_deref(), self.active_hints())
@@ -2454,7 +2484,14 @@ impl Router {
         static BLOCK_TAG: std::sync::OnceLock<Arc<str>> = std::sync::OnceLock::new();
         let block = || Arc::clone(BLOCK_TAG.get_or_init(|| Arc::from("block")));
         match rule.map(|rule| &rule.tag) {
-            Some(Destination::Outbound(tag)) => Arc::clone(tag),
+            Some(Destination::Outbound(tag)) => {
+                if let Some(pg) = policy.proxy_groups.as_ref()
+                    && let Some(resolved) = pg.resolve_arc(tag.as_ref())
+                {
+                    return resolved;
+                }
+                Arc::clone(tag)
+            }
             Some(Destination::Balancer(tag)) => match policy.balancers.get(tag.as_ref()) {
                 Some(balancer) => balancer
                     .pick_arc(policy.observer.as_deref(), self.active_hints())
@@ -5526,6 +5563,69 @@ mod tests {
                 )
                 .0,
             "DIRECT"
+        );
+    }
+
+    #[test]
+    fn router_resolves_and_switches_select_proxy_group() {
+        use crate::proxy_groups::{ProxyGroupConfig, ProxyGroupManager, ProxyGroupType};
+
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            { "tag": "direct", "protocol": "freedom" },
+            { "tag": "node-a", "protocol": "freedom" },
+            { "tag": "node-b", "protocol": "freedom" }
+        ]))
+        .unwrap();
+
+        let routing: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "rules": [
+                {
+                    "type": "field",
+                    "domain": ["full:app.example.com"],
+                    "outboundTag": "Proxy"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let manager = Arc::new(ProxyGroupManager::new(
+            vec![ProxyGroupConfig {
+                name: "Proxy".to_owned(),
+                kind: ProxyGroupType::Select,
+                proxies: vec!["node-a".to_owned(), "node-b".to_owned()],
+                use_providers: Vec::new(),
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 150,
+                lazy: true,
+            }],
+            Vec::new(),
+        ));
+
+        let router = Router::new_with_proxy_groups(
+            routing,
+            outbounds,
+            None,
+            None,
+            Vec::new(),
+            Some(manager.clone()),
+        )
+        .unwrap();
+
+        assert!(router.proxy_groups().is_some());
+        assert_eq!(
+            router
+                .eval_route_sync(Some("app.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "node-a"
+        );
+
+        manager.select("Proxy", "node-b").unwrap();
+        assert_eq!(
+            router
+                .eval_route_sync(Some("app.example.com"), None, 443, "tcp", "in", None)
+                .0,
+            "node-b"
         );
     }
 }

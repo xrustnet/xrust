@@ -348,6 +348,10 @@ const PROFILE: Schema = &[
     ("io_uring", Obj(IO_URING_CONFIG)),
     ("probeDefense", Obj(PROBE_DEFENSE_CONFIG)),
     ("probe_defense", Obj(PROBE_DEFENSE_CONFIG)),
+    ("proxyGroups", Leaf),
+    ("proxy_groups", Leaf),
+    ("proxyProviders", Leaf),
+    ("proxy_providers", Leaf),
 ];
 
 const WEBHOOK_CONFIG: Schema = &[("url", Leaf), ("deduplication", Leaf), ("headers", Leaf)];
