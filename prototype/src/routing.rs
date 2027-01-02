@@ -2755,8 +2755,7 @@ impl Router {
         self.mutate_policy(|policy| policy.set_fakedns(fakedns));
     }
 
-    #[cfg(test)]
-    pub fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
+    pub(crate) fn fakedns(&self) -> Option<Arc<crate::fakedns::FakeDns>> {
         self.with_policy(|_, policy| policy.fakedns.clone())
     }
 

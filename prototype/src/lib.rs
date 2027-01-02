@@ -840,9 +840,10 @@ pub async fn run_cli() -> Result<()> {
     }
     if config.api_mode.enable_clash_rest() {
         let clash_cfg = config.clash_api.clone().unwrap_or_default();
-        let clash_state = Arc::new(api_clash::ClashApiState::new(Some(
-            config.state.stats.metrics.clone(),
-        )));
+        let clash_state = Arc::new(
+            api_clash::ClashApiState::new(Some(config.state.stats.metrics.clone()))
+                .with_backend(&config.backend),
+        );
         if let Backend::Native(router) = config.backend.as_ref() {
             clash_state.set_proxy_groups(router.proxy_groups());
         }
