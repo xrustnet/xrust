@@ -116,20 +116,26 @@ fn headers(head: &str) -> impl Iterator<Item = (&str, &str)> {
         .map(|(name, value)| (name.trim(), value.trim()))
 }
 
+fn header_has_token(value: &str, token: &str) -> bool {
+    value
+        .split(',')
+        .any(|part| part.trim().eq_ignore_ascii_case(token))
+}
+
 fn upgrades(head: &str) -> bool {
-    let mut has_connection = None;
-    let mut has_upgrade = None;
+    let mut has_connection = false;
+    let mut has_upgrade = false;
     for (name, value) in headers(head) {
-        if has_connection.is_none() && name.eq_ignore_ascii_case("connection") {
-            has_connection = Some(value.eq_ignore_ascii_case("upgrade"));
-        } else if has_upgrade.is_none() && name.eq_ignore_ascii_case("upgrade") {
-            has_upgrade = Some(value.eq_ignore_ascii_case("websocket"));
+        if name.eq_ignore_ascii_case("connection") {
+            has_connection |= header_has_token(value, "upgrade");
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            has_upgrade |= header_has_token(value, "websocket");
         }
-        if has_connection.is_some() && has_upgrade.is_some() {
-            break;
+        if has_connection && has_upgrade {
+            return true;
         }
     }
-    has_connection == Some(true) && has_upgrade == Some(true)
+    has_connection && has_upgrade
 }
 
 /// The server's side. The address is the client a trusted proxy names.
@@ -160,8 +166,8 @@ pub(crate) async fn accept_boxed(
     );
 
     let mut host_header: Option<&str> = None;
-    let mut connection_header: Option<&str> = None;
-    let mut upgrade_header: Option<&str> = None;
+    let mut has_connection_upgrade = false;
+    let mut has_upgrade_ws = false;
     let mut ws_key: Option<&str> = None;
     let mut forwarding_headers: Option<http::HeaderMap> = None;
     for line in lines {
@@ -171,10 +177,10 @@ pub(crate) async fn accept_boxed(
         let (name, value) = (name.trim(), value.trim());
         if host_header.is_none() && name.eq_ignore_ascii_case("host") {
             host_header = Some(value);
-        } else if connection_header.is_none() && name.eq_ignore_ascii_case("connection") {
-            connection_header = Some(value);
-        } else if upgrade_header.is_none() && name.eq_ignore_ascii_case("upgrade") {
-            upgrade_header = Some(value);
+        } else if name.eq_ignore_ascii_case("connection") {
+            has_connection_upgrade |= header_has_token(value, "upgrade");
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            has_upgrade_ws |= header_has_token(value, "websocket");
         } else if ws_key.is_none() && name.eq_ignore_ascii_case("sec-websocket-key") {
             ws_key = Some(value);
         } else if !trusted_forwarding_headers.is_empty()
@@ -203,8 +209,7 @@ pub(crate) async fn accept_boxed(
         );
     }
     ensure!(
-        connection_header.is_some_and(|value| value.eq_ignore_ascii_case("upgrade"))
-            && upgrade_header.is_some_and(|value| value.eq_ignore_ascii_case("websocket")),
+        has_connection_upgrade && has_upgrade_ws,
         "not an upgrade request"
     );
     let forwarded = forwarding_headers
@@ -391,5 +396,118 @@ mod tests {
         let mut got = [0u8; 4];
         stream.read_exact(&mut got).await.unwrap();
         assert_eq!(&got, b"rest");
+    }
+
+    #[test]
+    fn upgrade_header_token_matching_handles_multi_token_and_multi_line() {
+        // Multi-token Connection and Upgrade headers.
+        assert!(upgrades(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: keep-alive, Upgrade\r\n\
+             Upgrade: h2c, WebSocket\r\n\r\n"
+        ));
+        // Multi-line Connection and Upgrade headers.
+        assert!(upgrades(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: keep-alive\r\n\
+             Connection: upgrade\r\n\
+             Upgrade: h2c\r\n\
+             Upgrade: websocket\r\n\r\n"
+        ));
+        // Negative cases: missing token or partial substring match must fail.
+        assert!(!upgrades(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: keep-alive\r\n\
+             Upgrade: websocket\r\n\r\n"
+        ));
+        assert!(!upgrades(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: myupgrade\r\n\
+             Upgrade: websocket\r\n\r\n"
+        ));
+        assert!(!upgrades(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: mywebsocket\r\n\r\n"
+        ));
+        assert!(!upgrades(
+            "HTTP/1.1 101 Switching Protocols\r\n\
+             Connection: keep-alive, upgrade2\r\n\
+             Upgrade: websocket\r\n\r\n"
+        ));
+    }
+
+    #[tokio::test]
+    async fn accept_and_connect_handle_multi_token_and_multi_line_upgrade_headers() {
+        let settings = Settings {
+            path: "/u".into(),
+            ..Default::default()
+        };
+
+        // Server accepts multi-token and multi-line Connection / Upgrade headers.
+        for req in [
+            "GET /u HTTP/1.1\r\nHost: x\r\nConnection: keep-alive, Upgrade\r\nUpgrade: h2c, WebSocket\r\n\r\nok",
+            "GET /u HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nConnection: upgrade\r\nUpgrade: h2c\r\nUpgrade: websocket\r\n\r\nok",
+        ] {
+            let (mut near, far) = tokio::io::duplex(4096);
+            near.write_all(req.as_bytes()).await.unwrap();
+            let (mut server, _) = accept(far, &settings, &[]).await.unwrap();
+            let mut got = [0u8; 2];
+            server.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ok");
+        }
+
+        // Server rejects missing token and partial substring values.
+        for bad_req in [
+            "GET /u HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n\r\n",
+            "GET /u HTTP/1.1\r\nHost: x\r\nConnection: myupgrade\r\nUpgrade: websocket\r\n\r\n",
+            "GET /u HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: mywebsocket\r\n\r\n",
+        ] {
+            let (mut near, far) = tokio::io::duplex(4096);
+            near.write_all(bad_req.as_bytes()).await.unwrap();
+            assert!(
+                accept(far, &settings, &[]).await.is_err(),
+                "expected server rejection for: {bad_req:?}"
+            );
+        }
+
+        // Client accepts multi-token and multi-line 101 responses.
+        for resp in [
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive, Upgrade\r\nUpgrade: h2c, WebSocket\r\n\r\nhi",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\nConnection: upgrade\r\nUpgrade: h2c\r\nUpgrade: websocket\r\n\r\nhi",
+        ] {
+            let (near, mut far) = tokio::io::duplex(4096);
+            let resp_bytes = resp.as_bytes().to_vec();
+            let server = tokio::spawn(async move {
+                let _ = read_head(&mut far).await.unwrap();
+                far.write_all(&resp_bytes).await.unwrap();
+                far.flush().await.unwrap();
+            });
+            let mut client = connect(near, &settings, "a.test", "agent").await.unwrap();
+            let mut got = [0u8; 2];
+            client.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"hi");
+            server.await.unwrap();
+        }
+
+        // Client rejects partial substring / missing tokens in 101 responses.
+        for bad_resp in [
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: myupgrade\r\nUpgrade: websocket\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: mywebsocket\r\n\r\n",
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: keep-alive\r\nUpgrade: websocket\r\n\r\n",
+        ] {
+            let (near, mut far) = tokio::io::duplex(4096);
+            let resp_bytes = bad_resp.as_bytes().to_vec();
+            let server = tokio::spawn(async move {
+                let _ = read_head(&mut far).await.unwrap();
+                far.write_all(&resp_bytes).await.unwrap();
+                far.flush().await.unwrap();
+            });
+            assert!(
+                connect(near, &settings, "a.test", "agent").await.is_err(),
+                "expected client rejection for: {bad_resp:?}"
+            );
+            server.await.unwrap();
+        }
     }
 }

@@ -44,7 +44,7 @@ const OUTGOING_SLAB: usize = 2 * CHUNK;
 /// coalesced into a scratch slab to bound `VecDeque` metadata under tiny-frame floods.
 const COALESCE_THRESHOLD: usize = 4096;
 /// Per-session credit quantum borrowed from / returned to the global budget.
-const LOCAL_CREDIT_QUANTUM: usize = 256 * 1024;
+const LOCAL_CREDIT_QUANTUM: usize = 32 * 1024;
 const X_ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 const IDLE: Duration = Duration::from_secs(120);
 /// A session without a download request is forgotten after this.
@@ -133,6 +133,14 @@ impl Settings {
             store: self.store.clone(),
         }))
     }
+
+    fn response_config(&self, use_download: bool) -> &Config {
+        if use_download && let Some(dl) = &self.config.download_server {
+            &dl.xhttp
+        } else {
+            &self.config
+        }
+    }
 }
 
 impl Default for Settings {
@@ -186,7 +194,6 @@ impl ByteBudget {
         }
     }
 
-    #[cfg(test)]
     fn used(&self) -> usize {
         self.bytes.load(Acquire)
     }
@@ -219,13 +226,16 @@ impl ByteBudget {
 }
 
 /// Per-session local credit cache backed by the shared [`ProcessBudget`].
-/// Borrows and returns [`LOCAL_CREDIT_QUANTUM`] (256 KiB) quanta from `global`,
-/// falling back to exact amounts when remaining global capacity is smaller than
-/// a quantum so small/near-full budgets never falsely fail. Unused local credit
-/// is returned on session drain, global contention, or session drop.
+/// Borrows and returns [`LOCAL_CREDIT_QUANTUM`] (32 KiB) quanta from `global`
+/// only for claimed sessions while global usage stays below half of
+/// `global.limit`, falling back to exact amounts for unclaimed sessions or when
+/// global usage is at/above half capacity so idle or flooded sessions cannot
+/// hoard the process-wide budget. Unused local credit is returned on session
+/// drain, global contention, half-budget pressure, or session drop.
 struct SessionCredit {
     global: Arc<ProcessBudget>,
     local: AtomicUsize,
+    claimed: AtomicBool,
 }
 
 impl SessionCredit {
@@ -233,7 +243,16 @@ impl SessionCredit {
         Self {
             global,
             local: AtomicUsize::new(0),
+            claimed: AtomicBool::new(false),
         }
+    }
+
+    fn mark_claimed(&self) {
+        self.claimed.store(true, Release);
+    }
+
+    fn is_claimed(&self) -> bool {
+        self.claimed.load(Acquire)
     }
 
     #[cfg(test)]
@@ -264,15 +283,15 @@ impl SessionCredit {
             return true;
         }
         let need = amount - taken;
-        // Borrow a 256 KiB quantum when the global budget is large enough and
-        // uncontended; fall back to exact `need` when remaining global budget
-        // is smaller than a quantum (or under global contention).
-        if self.global.limit >= LOCAL_CREDIT_QUANTUM
+        // Borrow a bounded quantum only for claimed sessions when global usage
+        // stays below half of `global.limit` and uncontended; otherwise reserve
+        // exact `need` so unclaimed/idle sessions cannot exhaust `global`.
+        let half_limit = self.global.limit / 2;
+        if self.is_claimed()
+            && half_limit >= LOCAL_CREDIT_QUANTUM
             && need < LOCAL_CREDIT_QUANTUM
             && self.global.waiters.load(Relaxed) == 0
-            && self
-                .global
-                .try_reserve(LOCAL_CREDIT_QUANTUM, self.global.limit)
+            && self.global.try_reserve(LOCAL_CREDIT_QUANTUM, half_limit)
         {
             self.local.fetch_add(LOCAL_CREDIT_QUANTUM - need, AcqRel);
             return true;
@@ -292,9 +311,12 @@ impl SessionCredit {
         if amount == 0 {
             return;
         }
-        if self.global.limit < LOCAL_CREDIT_QUANTUM
+        let half_limit = self.global.limit / 2;
+        if !self.is_claimed()
+            || half_limit < LOCAL_CREDIT_QUANTUM
             || session_drained
             || self.global.waiters.load(SeqCst) > 0
+            || self.global.used() >= half_limit
         {
             let cached = self.local.swap(0, AcqRel);
             self.global.release(amount + cached);
@@ -302,15 +324,16 @@ impl SessionCredit {
         }
         let prev = self.local.fetch_add(amount, SeqCst);
         let now = prev + amount;
-        // Re-check global waiters after `SeqCst` update so a waiter that
-        // registered concurrently is never starved behind locally cached credit.
-        if self.global.waiters.load(SeqCst) > 0 {
+        // Re-check global waiters and half-limit after `SeqCst` update so a
+        // waiter that registered concurrently is never starved behind locally
+        // cached credit.
+        if self.global.waiters.load(SeqCst) > 0 || self.global.used() >= half_limit {
             self.drain_local();
             return;
         }
-        if now >= 2 * LOCAL_CREDIT_QUANTUM
+        if now > LOCAL_CREDIT_QUANTUM
             && let Ok(before) = self.local.try_update(AcqRel, Relaxed, |avail| {
-                (avail >= 2 * LOCAL_CREDIT_QUANTUM).then_some(LOCAL_CREDIT_QUANTUM)
+                (avail > LOCAL_CREDIT_QUANTUM).then_some(LOCAL_CREDIT_QUANTUM)
             })
         {
             self.global.release(before - LOCAL_CREDIT_QUANTUM);
@@ -763,81 +786,153 @@ enum Action {
     Download(Option<(String, Arc<Session>)>),
 }
 
-fn action(settings: &Arc<Settings>, request: &Parts) -> Action {
+fn host_matches(config: &Config, request: &Parts) -> bool {
+    if config.host.is_empty() {
+        return true;
+    }
+    if let Some(authority) = request.uri.authority() {
+        authority.host().eq_ignore_ascii_case(&config.host)
+    } else {
+        request
+            .headers
+            .get(HOST)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<Authority>().ok())
+            .is_some_and(|authority| authority.host().eq_ignore_ascii_case(&config.host))
+    }
+}
+
+fn endpoint_matches(config: &Config, request: &Parts) -> bool {
+    host_matches(config, request) && request.uri.path().starts_with(&config.path)
+}
+
+fn select_config<'a>(config: &'a Config, request: &Parts) -> (&'a Config, bool) {
+    let Some(dl) = &config.download_server else {
+        return (config, false);
+    };
+    if !matches!(request.method, Method::GET | Method::OPTIONS) {
+        return (config, false);
+    }
+    let dl_ok = endpoint_matches(&dl.xhttp, request);
+    if !dl_ok {
+        return (config, false);
+    }
+    let primary_ok = endpoint_matches(config, request);
+    if !primary_ok {
+        return (&dl.xhttp, true);
+    }
+    // Both endpoints match. For CORS preflight of an explicit non-GET method
+    // (e.g. POST upload), prefer the primary config.
+    if request.method == Method::OPTIONS
+        && request
+            .headers
+            .get(ACCESS_CONTROL_REQUEST_METHOD)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|method| !method.eq_ignore_ascii_case("GET"))
+    {
+        return (config, false);
+    }
+    // Prefer `dl.xhttp` when it is strictly more specific on path or host,
+    // or at least as specific on both.
+    let dl_explicit_host = !dl.xhttp.host.is_empty();
+    let primary_explicit_host = !config.host.is_empty();
+    let prefer_dl = dl.xhttp.path.len() > config.path.len()
+        || (dl_explicit_host && !primary_explicit_host)
+        || (dl.xhttp.path.len() == config.path.len()
+            && (dl_explicit_host || !primary_explicit_host));
+    if prefer_dl {
+        (&dl.xhttp, true)
+    } else {
+        (config, false)
+    }
+}
+
+fn classify_session_action(
+    settings: &Arc<Settings>,
+    config: &Config,
+    request: &Parts,
+    id: std::borrow::Cow<'_, str>,
+    seq: std::borrow::Cow<'_, str>,
+    use_download_config: bool,
+) -> (Action, bool) {
+    use Action::*;
+    let uplink = request.method != Method::GET || !seq.is_empty();
+    if !uplink {
+        if !(config.stream_up || config.packet_up) {
+            return (Refuse(StatusCode::BAD_REQUEST), use_download_config);
+        }
+        let Some(session) = settings.session(&id) else {
+            return (Refuse(StatusCode::SERVICE_UNAVAILABLE), use_download_config);
+        };
+        return (
+            Download(Some((id.into_owned(), session))),
+            use_download_config,
+        );
+    }
+    if seq.is_empty() {
+        if !config.stream_up {
+            return (Refuse(StatusCode::BAD_REQUEST), false);
+        }
+        let Some(session) = settings.session(&id) else {
+            return (Refuse(StatusCode::SERVICE_UNAVAILABLE), false);
+        };
+        // Clients that send padding in Referer, or obfuscated, expect keepalive bytes.
+        let keepalive = request.headers.contains_key(REFERER) || config.padding_obfs;
+        return (StreamUp(session, keepalive), false);
+    }
+    if !config.packet_up {
+        return (Refuse(StatusCode::BAD_REQUEST), false);
+    }
+    let Ok(seq) = seq.parse::<u64>() else {
+        return (Refuse(StatusCode::INTERNAL_SERVER_ERROR), false);
+    };
+    let Some(session) = settings.session(&id) else {
+        return (Refuse(StatusCode::SERVICE_UNAVAILABLE), false);
+    };
+    (Packet(session, seq), false)
+}
+
+fn action(settings: &Arc<Settings>, request: &Parts) -> (Action, bool) {
     use Action::*;
     let config = &settings.config;
-    // Check if this is a GET download request targeting server-side `downloadSettings`
-    // (different host or path on the same listener).
-    let active_config = if request.method == Method::GET {
-        if let Some(dl) = &config.download_server {
-            let primary_path_ok = request.uri.path().starts_with(&config.path);
-            let dl_path_ok = request.uri.path().starts_with(&dl.xhttp.path);
-            if dl_path_ok && !primary_path_ok {
-                &*dl.xhttp
-            } else {
-                config
-            }
-        } else {
-            config
-        }
-    } else {
-        config
-    };
-    if !active_config.host.is_empty() {
-        let host_ok = if let Some(authority) = request.uri.authority() {
-            authority.host().eq_ignore_ascii_case(&active_config.host)
-        } else {
-            request
-                .headers
-                .get(HOST)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<Authority>().ok())
-                .is_some_and(|authority| authority.host().eq_ignore_ascii_case(&active_config.host))
-        };
-        if !host_ok {
-            return Refuse(StatusCode::NOT_FOUND);
-        }
-    }
-    if !request.uri.path().starts_with(&active_config.path) {
-        return Refuse(StatusCode::NOT_FOUND);
+    let (active_config, use_download_config) = select_config(config, request);
+    if !endpoint_matches(active_config, request) {
+        return (Refuse(StatusCode::NOT_FOUND), false);
     }
     if request.method == Method::OPTIONS
         && request.headers.contains_key(ACCESS_CONTROL_REQUEST_METHOD)
     {
-        return Preflight;
+        return (Preflight, use_download_config);
     }
     if !active_config.padding_valid(&request.uri, &request.headers) {
-        return Refuse(StatusCode::BAD_REQUEST);
+        return (Refuse(StatusCode::BAD_REQUEST), use_download_config);
     }
     let (id, seq) = active_config.metadata(&request.uri, &request.headers);
     if id.is_empty() {
-        if !config.stream_one {
-            return Refuse(StatusCode::BAD_REQUEST);
+        if use_download_config || !config.stream_one {
+            return (Refuse(StatusCode::BAD_REQUEST), use_download_config);
         }
-        return Download(None);
+        return (Download(None), false);
     }
-    let Some(session) = settings.session(&id) else {
-        return Refuse(StatusCode::SERVICE_UNAVAILABLE);
-    };
-    let uplink = request.method != Method::GET || !seq.is_empty();
-    if !uplink {
-        return Download(Some((id.into_owned(), session)));
-    }
-    if seq.is_empty() {
-        if !config.stream_up {
-            return Refuse(StatusCode::BAD_REQUEST);
+    if use_download_config && (request.method != Method::GET || !seq.is_empty()) {
+        if !endpoint_matches(config, request) {
+            return (Refuse(StatusCode::BAD_REQUEST), true);
         }
-        // Clients that send padding in Referer, or obfuscated, expect keepalive bytes.
-        let keepalive = request.headers.contains_key(REFERER) || config.padding_obfs;
-        return StreamUp(session, keepalive);
+        // Request also matches primary and carries uplink metadata (e.g.
+        // `uplinkHTTPMethod: "GET"` sharing path/host with `downloadSettings`).
+        if !config.padding_valid(&request.uri, &request.headers) {
+            return (Refuse(StatusCode::BAD_REQUEST), false);
+        }
+        let (id, seq) = config.metadata(&request.uri, &request.headers);
+        if id.is_empty() {
+            if !config.stream_one {
+                return (Refuse(StatusCode::BAD_REQUEST), false);
+            }
+            return (Download(None), false);
+        }
+        return classify_session_action(settings, config, request, id, seq, false);
     }
-    if !config.packet_up {
-        return Refuse(StatusCode::BAD_REQUEST);
-    }
-    match seq.parse() {
-        Ok(seq) => Packet(session, seq),
-        Err(_) => Refuse(StatusCode::INTERNAL_SERVER_ERROR),
-    }
+    classify_session_action(settings, config, request, id, seq, use_download_config)
 }
 
 /// Headers every response carries.
@@ -1193,28 +1288,49 @@ type H3Send = h3::server::RequestStream<h3_quinn::SendStream<Bytes>, Bytes>;
 
 enum H3SendState {
     Idle(H3Send),
-    /// A real `poll_write` chunk is in flight; the writer owns `fut`'s waker.
-    Sending,
+    /// A real `poll_write` chunk of `usize` bytes is in flight; the writer
+    /// owns `fut`'s waker and `poll_write` has not yet returned `Ready(Ok(n))`.
+    Sending(usize),
     /// An idle abandonment probe (`send_data(Bytes::new())`) is in flight.
     Probing,
     Finishing,
     Closed,
 }
 
+enum H3WriteReady {
+    /// Ready to start a new send.
+    Idle,
+    /// A previously-pending chunk of `usize` bytes finished transmitting.
+    Completed(usize),
+}
+
 async fn drive_h3_send(
-    mut send: H3Send,
+    send: H3Send,
     data: Option<Bytes>,
-) -> (H3Send, Result<(), h3::error::StreamError>) {
+) -> Result<H3Send, h3::error::StreamError> {
+    struct ResetOnDrop(Option<H3Send>);
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            // Reset the QUIC stream before `quinn::SendStream::drop` can emit
+            // a clean `FIN` mid-HTTP/3-DATA-frame (which would abort the entire
+            // HTTP/3 connection with `H3_FRAME_ERROR`).
+            if let Some(mut send) = self.0.take() {
+                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+        }
+    }
+    let mut guard = ResetOnDrop(Some(send));
     let res = match data {
-        Some(buf) => send.send_data(buf).await,
-        None => send.finish().await,
+        Some(buf) => guard.0.as_mut().unwrap().send_data(buf).await,
+        None => guard.0.as_mut().unwrap().finish().await,
     };
-    (send, res)
+    res?;
+    Ok(guard.0.take().unwrap())
 }
 
 struct H3Sink {
     state: H3SendState,
-    fut: ReusableBoxFuture<'static, (H3Send, Result<(), h3::error::StreamError>)>,
+    fut: ReusableBoxFuture<'static, Result<H3Send, h3::error::StreamError>>,
     /// Lazily-created 15s abandonment probe timer for `Source::Queue` tunnels.
     probe: Option<Pin<Box<tokio::time::Sleep>>>,
     /// Set on every write so `poll_gone` postpones probing without calling
@@ -1232,22 +1348,30 @@ impl H3Sink {
         }
     }
 
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &self.state {
-            H3SendState::Idle(_) => Poll::Ready(Ok(())),
-            H3SendState::Sending | H3SendState::Probing => match self.fut.poll(cx) {
-                Poll::Ready((send, Ok(()))) => {
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<H3WriteReady>> {
+        match self.state {
+            H3SendState::Idle(_) => Poll::Ready(Ok(H3WriteReady::Idle)),
+            H3SendState::Sending(pending_len) => match self.fut.poll(cx) {
+                Poll::Ready(Ok(send)) => {
                     self.state = H3SendState::Idle(send);
-                    Poll::Ready(Ok(()))
+                    Poll::Ready(Ok(H3WriteReady::Completed(pending_len)))
                 }
-                Poll::Ready((_, Err(err))) => {
+                Poll::Ready(Err(err)) => {
                     self.state = H3SendState::Closed;
                     Poll::Ready(Err(io::Error::other(err)))
                 }
-                Poll::Pending => {
-                    self.state = H3SendState::Sending;
-                    Poll::Pending
+                Poll::Pending => Poll::Pending,
+            },
+            H3SendState::Probing => match self.fut.poll(cx) {
+                Poll::Ready(Ok(send)) => {
+                    self.state = H3SendState::Idle(send);
+                    Poll::Ready(Ok(H3WriteReady::Idle))
                 }
+                Poll::Ready(Err(err)) => {
+                    self.state = H3SendState::Closed;
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+                Poll::Pending => Poll::Pending,
             },
             H3SendState::Finishing | H3SendState::Closed => {
                 Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
@@ -1255,7 +1379,12 @@ impl H3Sink {
         }
     }
 
-    fn start_send(&mut self, cx: &mut Context<'_>, data: Bytes) -> io::Result<()> {
+    fn start_send(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: Bytes,
+        length: usize,
+    ) -> Poll<io::Result<usize>> {
         let send = match std::mem::replace(&mut self.state, H3SendState::Closed) {
             H3SendState::Idle(send) => send,
             _ => unreachable!(),
@@ -1263,17 +1392,17 @@ impl H3Sink {
         self.wrote_since_probe = true;
         self.fut.set(drive_h3_send(send, Some(data)));
         match self.fut.poll(cx) {
-            Poll::Ready((send, Ok(()))) => {
+            Poll::Ready(Ok(send)) => {
                 self.state = H3SendState::Idle(send);
-                Ok(())
+                Poll::Ready(Ok(length))
             }
-            Poll::Ready((_, Err(err))) => {
+            Poll::Ready(Err(err)) => {
                 self.state = H3SendState::Closed;
-                Err(io::Error::other(err))
+                Poll::Ready(Err(io::Error::other(err)))
             }
             Poll::Pending => {
-                self.state = H3SendState::Sending;
-                Ok(())
+                self.state = H3SendState::Sending(length);
+                Poll::Pending
             }
         }
     }
@@ -1281,9 +1410,9 @@ impl H3Sink {
     fn poll_gone(&mut self, cx: &mut Context<'_>) -> bool {
         match &self.state {
             H3SendState::Closed => true,
-            H3SendState::Sending | H3SendState::Finishing => false,
+            H3SendState::Sending(_) | H3SendState::Finishing => false,
             H3SendState::Probing => match self.fut.poll(cx) {
-                Poll::Ready((send, Ok(()))) => {
+                Poll::Ready(Ok(send)) => {
                     self.state = H3SendState::Idle(send);
                     self.wrote_since_probe = false;
                     let next = tokio::time::Instant::now() + PROBE;
@@ -1294,7 +1423,7 @@ impl H3Sink {
                     let _ = probe.as_mut().poll(cx);
                     false
                 }
-                Poll::Ready((_, Err(_))) => {
+                Poll::Ready(Err(_)) => {
                     self.state = H3SendState::Closed;
                     true
                 }
@@ -1325,13 +1454,13 @@ impl H3Sink {
                 };
                 self.fut.set(drive_h3_send(send, Some(Bytes::new())));
                 match self.fut.poll(cx) {
-                    Poll::Ready((send, Ok(()))) => {
+                    Poll::Ready(Ok(send)) => {
                         self.state = H3SendState::Idle(send);
                         probe.as_mut().reset(tokio::time::Instant::now() + PROBE);
                         let _ = probe.as_mut().poll(cx);
                         false
                     }
-                    Poll::Ready((_, Err(_))) => {
+                    Poll::Ready(Err(_)) => {
                         self.state = H3SendState::Closed;
                         true
                     }
@@ -1346,24 +1475,21 @@ impl H3Sink {
 
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match &self.state {
-            H3SendState::Sending | H3SendState::Probing => {
-                let (send, res) = ready!(self.fut.poll(cx));
-                match res {
-                    Ok(()) => {
-                        self.state = H3SendState::Idle(send);
-                        Poll::Ready(Ok(()))
-                    }
-                    Err(err) => {
-                        self.state = H3SendState::Closed;
-                        Poll::Ready(Err(io::Error::other(err)))
-                    }
+            H3SendState::Sending(_) | H3SendState::Probing => match ready!(self.fut.poll(cx)) {
+                Ok(send) => {
+                    self.state = H3SendState::Idle(send);
+                    Poll::Ready(Ok(()))
                 }
-            }
+                Err(err) => {
+                    self.state = H3SendState::Closed;
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+            },
             H3SendState::Finishing => {
-                let (_send, res) = ready!(self.fut.poll(cx));
+                let res = ready!(self.fut.poll(cx));
                 self.state = H3SendState::Closed;
                 match res {
-                    Ok(()) => Poll::Ready(Ok(())),
+                    Ok(_) => Poll::Ready(Ok(())),
                     Err(err) => Poll::Ready(Err(io::Error::other(err))),
                 }
             }
@@ -1374,16 +1500,13 @@ impl H3Sink {
     fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             match &self.state {
-                H3SendState::Sending | H3SendState::Probing => {
-                    let (send, res) = ready!(self.fut.poll(cx));
-                    match res {
-                        Ok(()) => self.state = H3SendState::Idle(send),
-                        Err(err) => {
-                            self.state = H3SendState::Closed;
-                            return Poll::Ready(Err(io::Error::other(err)));
-                        }
+                H3SendState::Sending(_) | H3SendState::Probing => match ready!(self.fut.poll(cx)) {
+                    Ok(send) => self.state = H3SendState::Idle(send),
+                    Err(err) => {
+                        self.state = H3SendState::Closed;
+                        return Poll::Ready(Err(io::Error::other(err)));
                     }
-                }
+                },
                 H3SendState::Idle(_) => {
                     let send = match std::mem::replace(&mut self.state, H3SendState::Closed) {
                         H3SendState::Idle(send) => send,
@@ -1393,10 +1516,10 @@ impl H3Sink {
                     self.state = H3SendState::Finishing;
                 }
                 H3SendState::Finishing => {
-                    let (_send, res) = ready!(self.fut.poll(cx));
+                    let res = ready!(self.fut.poll(cx));
                     self.state = H3SendState::Closed;
                     return match res {
-                        Ok(()) => Poll::Ready(Ok(())),
+                        Ok(_) => Poll::Ready(Ok(())),
                         Err(err) => Poll::Ready(Err(io::Error::other(err))),
                     };
                 }
@@ -1489,14 +1612,14 @@ impl Stream {
         &mut self,
         cx: &mut Context<'_>,
         requested: usize,
-    ) -> Poll<io::Result<usize>> {
+    ) -> Poll<io::Result<WriteAcquire>> {
         match &mut self.sink {
             Sink::Channel(sender, _) => {
                 let Some(sender) = sender else {
                     return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
                 };
                 match sender.poll_reserve(cx) {
-                    Poll::Ready(Ok(())) => Poll::Ready(Ok(requested)),
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(WriteAcquire::Ready(requested))),
                     Poll::Ready(Err(_)) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
                     Poll::Pending => Poll::Pending,
                 }
@@ -1518,25 +1641,42 @@ impl Stream {
                     }
                 }
                 self.writing = false;
-                Poll::Ready(Ok(cap.min(requested)))
+                Poll::Ready(Ok(WriteAcquire::Ready(cap.min(requested))))
             }
-            Sink::H3(h3) => {
-                ready!(h3.poll_ready(cx))?;
-                Poll::Ready(Ok(requested))
-            }
+            Sink::H3(h3) => match ready!(h3.poll_ready(cx))? {
+                H3WriteReady::Idle => Poll::Ready(Ok(WriteAcquire::Ready(requested))),
+                H3WriteReady::Completed(len) => Poll::Ready(Ok(WriteAcquire::Completed(len))),
+            },
         }
     }
 
-    fn send_data(&mut self, cx: &mut Context<'_>, data: Bytes) -> io::Result<()> {
+    fn send_data(
+        &mut self,
+        cx: &mut Context<'_>,
+        data: Bytes,
+        length: usize,
+    ) -> Poll<io::Result<usize>> {
         match &mut self.sink {
-            Sink::Channel(Some(sender), _) => sender
-                .send_item(data)
-                .map_err(|_| io::ErrorKind::BrokenPipe.into()),
-            Sink::Channel(None, _) => Err(io::ErrorKind::BrokenPipe.into()),
-            Sink::H2(send) => send.send_data(data, false).map_err(io::Error::other),
-            Sink::H3(h3) => h3.start_send(cx, data),
+            Sink::Channel(Some(sender), _) => Poll::Ready(
+                sender
+                    .send_item(data)
+                    .map(|()| length)
+                    .map_err(|_| io::ErrorKind::BrokenPipe.into()),
+            ),
+            Sink::Channel(None, _) => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            Sink::H2(send) => Poll::Ready(
+                send.send_data(data, false)
+                    .map(|()| length)
+                    .map_err(io::Error::other),
+            ),
+            Sink::H3(h3) => h3.start_send(cx, data, length),
         }
     }
+}
+
+enum WriteAcquire {
+    Ready(usize),
+    Completed(usize),
 }
 
 impl AsyncRead for Stream {
@@ -1636,12 +1776,22 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
         let stream = &mut *self;
-        let length = ready!(stream.poll_acquire_write(cx, buffer.len().min(CHUNK)))?;
+        let length = match ready!(stream.poll_acquire_write(cx, buffer.len().min(CHUNK)))? {
+            WriteAcquire::Ready(length) => length,
+            WriteAcquire::Completed(len) => {
+                return if len <= buffer.len() {
+                    Poll::Ready(Ok(len))
+                } else {
+                    Poll::Ready(Err(io::Error::other(
+                        "HTTP/3 write buffer shrank while send was pending",
+                    )))
+                };
+            }
+        };
         ensure_outgoing_slab(&mut stream.outgoing, length);
         stream.outgoing.extend_from_slice(&buffer[..length]);
         let data = stream.outgoing.split().freeze();
-        stream.send_data(cx, data)?;
-        Poll::Ready(Ok(length))
+        stream.send_data(cx, data, length)
     }
 
     fn poll_write_vectored(
@@ -1660,7 +1810,18 @@ impl AsyncWrite for Stream {
             return Poll::Ready(Ok(0));
         }
         let stream = &mut *self;
-        let length = ready!(stream.poll_acquire_write(cx, requested))?;
+        let length = match ready!(stream.poll_acquire_write(cx, requested))? {
+            WriteAcquire::Ready(length) => length,
+            WriteAcquire::Completed(len) => {
+                return if len <= requested {
+                    Poll::Ready(Ok(len))
+                } else {
+                    Poll::Ready(Err(io::Error::other(
+                        "HTTP/3 write buffer shrank while send was pending",
+                    )))
+                };
+            }
+        };
         ensure_outgoing_slab(&mut stream.outgoing, length);
         let mut remaining = length;
         for slice in bufs {
@@ -1676,8 +1837,7 @@ impl AsyncWrite for Stream {
         }
         debug_assert_eq!(remaining, 0);
         let data = stream.outgoing.split().freeze();
-        stream.send_data(cx, data)?;
-        Poll::Ready(Ok(length))
+        stream.send_data(cx, data, length)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -1697,8 +1857,9 @@ impl AsyncWrite for Stream {
         stream.outgoing = BytesMut::new();
         match &mut stream.sink {
             Sink::H3(h3) => {
+                let res = ready!(h3.poll_shutdown(cx));
                 stream.closed = true;
-                h3.poll_shutdown(cx)
+                Poll::Ready(res)
             }
             Sink::H2(_) | Sink::Channel(_, _) => {
                 stream.finish();
@@ -1724,6 +1885,7 @@ fn download_source(
     };
     let packets = session.queue.lock().unwrap().take()?;
     session.queue_taken.store(true, Release);
+    session.budget.credit.mark_claimed();
     let queue = Queue::new(packets, settings.config.max_buffered);
     let forget = Forget {
         settings: settings.clone(),
@@ -2063,9 +2225,11 @@ where
         let Some(request) = request else { break };
         let (request, mut reply) = request?;
         let (parts, mut body) = request.into_parts();
-        match action(settings, &parts) {
+        let (act, use_download_config) = action(settings, &parts);
+        let active_config = settings.response_config(use_download_config);
+        match act {
             Action::Refuse(code) => {
-                if let Err(error) = send_h2_refuse(&settings.config, &parts, &mut reply, code) {
+                if let Err(error) = send_h2_refuse(active_config, &parts, &mut reply, code) {
                     crate::log::emit(
                         crate::log::session_level(&error),
                         "transport/internet/splithttp",
@@ -2075,7 +2239,7 @@ where
             }
             Action::Preflight => {
                 if let Err(error) =
-                    send_h2_refuse(&settings.config, &parts, &mut reply, StatusCode::OK)
+                    send_h2_refuse(active_config, &parts, &mut reply, StatusCode::OK)
                 {
                     crate::log::emit(
                         crate::log::session_level(&error),
@@ -2135,8 +2299,16 @@ where
                 let (settings, handle) = (settings.clone(), handle.clone());
                 requests.spawn(async move {
                     let tunnel = |stream| handle(stream, forwarded);
-                    if let Err(error) =
-                        h2_download_request(settings, parts, reader, reply, session, tunnel).await
+                    if let Err(error) = h2_download_request(
+                        settings,
+                        use_download_config,
+                        parts,
+                        reader,
+                        reply,
+                        session,
+                        tunnel,
+                    )
+                    .await
                     {
                         crate::log::emit(
                             crate::log::session_level(&error),
@@ -2216,13 +2388,14 @@ async fn h2_stream_up_request(
 
 async fn h2_download_request<R: Future<Output = Result<()>>>(
     settings: Arc<Settings>,
+    use_download_config: bool,
     parts: Parts,
     body: Option<Reader>,
     mut reply: SendResponse<Bytes>,
     session: Option<(String, Arc<Session>)>,
     tunnel: impl FnOnce(Stream) -> R,
 ) -> Result<()> {
-    let config = &settings.config;
+    let config = settings.response_config(use_download_config);
     let Ok(_slot) = settings.store.slots.clone().try_acquire_owned() else {
         return send_h2_refuse(config, &parts, &mut reply, StatusCode::SERVICE_UNAVAILABLE);
     };
@@ -2304,13 +2477,22 @@ where
     let service = hyper::service::service_fn(|request: http::Request<Incoming>| {
         let (parts, body) = request.into_parts();
         let forwarded = crate::ws::forwarded_client_ip(&parts.headers, trusted);
-        let action = action(settings, &parts);
+        let (action, use_download_config) = action(settings, &parts);
         let (settings, handle) = (settings.clone(), handle.clone());
         async move {
             let tunnel = move |stream| handle(stream, forwarded);
             let declared = body.size_hint().exact();
             let body = Reader::H1(body);
-            piped_request(settings, parts, declared, body, action, tunnel).await
+            piped_request(
+                settings,
+                use_download_config,
+                parts,
+                declared,
+                body,
+                action,
+                tunnel,
+            )
+            .await
         }
     });
     hyper::server::conn::http1::Builder::new()
@@ -2325,6 +2507,7 @@ where
 /// Answers an HTTP/1.1 request whose response body hyper drives via [`Reply`].
 async fn piped_request<F, R>(
     settings: Arc<Settings>,
+    use_download_config: bool,
     parts: Parts,
     declared: Option<u64>,
     body: Reader,
@@ -2335,7 +2518,7 @@ where
     F: FnOnce(Stream) -> R,
     R: Future<Output = Result<()>> + Send + 'static,
 {
-    let config = &settings.config;
+    let config = settings.response_config(use_download_config);
     let status = |status| base_headers(config, &parts, status);
     let refuse = |code| {
         let builder = if code == StatusCode::NOT_FOUND {
@@ -2467,9 +2650,9 @@ where
 {
     let (request, stream) = resolver.resolve_request().await?;
     let (parts, ()) = request.into_parts();
-    let action = action(&settings, &parts);
+    let (action, use_download_config) = action(&settings, &parts);
     let (mut send, receive) = stream.split();
-    let config = &settings.config;
+    let config = settings.response_config(use_download_config);
     let status = |code| base_headers(config, &parts, code);
     match action {
         Action::Refuse(code) => {
@@ -2789,13 +2972,14 @@ mod window_tests {
             created_at: tokio::time::Instant::now(),
             budget: Arc::new(SessionBudget::new(budget.clone())),
         };
+        session.budget.credit.mark_claimed();
         let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
         let mut reserved = BudgetedBytes::reservation(&session);
         assert!(reserve_budget(&mut reserved, 100, 10_000, deadline).await);
         assert!(reserve_budget(&mut reserved, 150, 10_000, deadline).await);
         assert_eq!(reserved.len, 250);
         assert_eq!(session.budget.session.used(), 250);
-        // Large global budget borrows a single 256 KiB quantum for the session.
+        // Large global budget borrows a single quantum for the claimed session.
         assert_eq!(budget.used(), LOCAL_CREDIT_QUANTUM);
         assert_eq!(budget.used() - session.budget.credit.local_available(), 250);
         reserved.release_excess(120);
@@ -2978,8 +3162,8 @@ mod window_tests {
             .into_parts()
             .0;
         let up_session = match action(&upload_settings, &up_req) {
-            Action::Packet(sess, 0) => sess,
-            _ => panic!("expected Action::Packet for upload"),
+            (Action::Packet(sess, 0), false) => sess,
+            _ => panic!("expected Action::Packet on primary config for upload"),
         };
 
         // 2. Download GET on companion download_settings correlates to the exact same Session.
@@ -2992,7 +3176,7 @@ mod window_tests {
             .into_parts()
             .0;
         let dl_session = match action(&download_settings, &dl_req) {
-            Action::Download(Some((id, sess))) => {
+            (Action::Download(Some((id, sess))), false) => {
                 assert_eq!(id, "sess-42");
                 sess
             }
@@ -3000,9 +3184,10 @@ mod window_tests {
         };
         assert!(Arc::ptr_eq(&up_session, &dl_session));
 
-        // 3. Same-listener GET matching downloadSettings path also correlates to the same Session.
+        // 3. Same-listener GET matching downloadSettings path also correlates to the same Session
+        //    and selects the downloadSettings config for response headers.
         let same_listener_dl = match action(&upload_settings, &dl_req) {
-            Action::Download(Some((id, sess))) => {
+            (Action::Download(Some((id, sess))), true) => {
                 assert_eq!(id, "sess-42");
                 sess
             }
@@ -3268,32 +3453,35 @@ mod window_tests {
 
     #[tokio::test]
     async fn session_credit_quantum_borrowing_and_small_remaining_fallback() {
-        // 1. Large global budget: 16 x 16 KiB reservations are served from a
-        //    single 256 KiB quantum; releasing excess above 2 quanta returns a
-        //    quantum, and draining returns all remaining local credit.
-        let global = Arc::new(ProcessBudget::with_limit(4 * LOCAL_CREDIT_QUANTUM));
+        // 1. Large global budget: claimed session serves 16 small reservations
+        //    from a single quantum while global usage is below half of limit;
+        //    releasing excess trims retained local credit to at most 1 quantum,
+        //    and draining returns all remaining local credit.
+        let global = Arc::new(ProcessBudget::with_limit(8 * LOCAL_CREDIT_QUANTUM));
         let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let settings = Arc::new(Settings::with_budget(config, global.clone()));
         let sess = settings.session("quantum-session").unwrap();
+        sess.budget.credit.mark_claimed();
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
 
         let mut batch1 = Vec::new();
+        let step = LOCAL_CREDIT_QUANTUM / 16;
         for _ in 0..16 {
             let mut r = BudgetedBytes::reservation(&sess);
-            assert!(reserve_budget(&mut r, 16 * 1024, 4 * LOCAL_CREDIT_QUANTUM, deadline).await);
+            assert!(reserve_budget(&mut r, step, 8 * LOCAL_CREDIT_QUANTUM, deadline).await);
             batch1.push(r);
         }
         assert_eq!(sess.budget.session.used(), LOCAL_CREDIT_QUANTUM);
         assert_eq!(global.used(), LOCAL_CREDIT_QUANTUM);
         assert_eq!(sess.budget.credit.local_available(), 0);
 
-        // Borrow two more quanta (total 3 quanta active).
+        // Borrow two more quanta (total 3 quanta active, still < half limit of 4 quanta).
         let mut batch2 = BudgetedBytes::reservation(&sess);
         assert!(
             reserve_budget(
                 &mut batch2,
                 2 * LOCAL_CREDIT_QUANTUM,
-                4 * LOCAL_CREDIT_QUANTUM,
+                8 * LOCAL_CREDIT_QUANTUM,
                 deadline
             )
             .await
@@ -3313,26 +3501,410 @@ mod window_tests {
         assert_eq!(sess.budget.credit.local_available(), 0);
         assert_eq!(global.used(), 0);
 
-        // 2. Remaining global budget < 256 KiB: session B falls back to exact
-        //    amount instead of falsely failing on a full quantum borrow.
-        let tight = Arc::new(ProcessBudget::with_limit(LOCAL_CREDIT_QUANTUM + 32 * 1024));
+        // 2. Remaining global capacity below half-limit quantum threshold:
+        //    session B falls back to exact amount instead of falsely failing.
+        let tight = Arc::new(ProcessBudget::with_limit(
+            2 * LOCAL_CREDIT_QUANTUM + 8 * 1024,
+        ));
         let cfg_tight = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
         let st_tight = Arc::new(Settings::with_budget(cfg_tight, tight.clone()));
         let sess_a = st_tight.session("a").unwrap();
         let sess_b = st_tight.session("b").unwrap();
+        sess_a.budget.credit.mark_claimed();
+        sess_b.budget.credit.mark_claimed();
 
         let mut hold_a = BudgetedBytes::reservation(&sess_a);
-        assert!(reserve_budget(&mut hold_a, 1024, LOCAL_CREDIT_QUANTUM, deadline).await);
+        assert!(reserve_budget(&mut hold_a, 1024, 2 * LOCAL_CREDIT_QUANTUM, deadline).await);
         assert_eq!(tight.used(), LOCAL_CREDIT_QUANTUM);
 
-        // Only 32 KiB remains in `tight` (< 256 KiB); session B must still succeed!
+        // Remaining budget is `LOCAL_CREDIT_QUANTUM + 8 KiB`; another full
+        // quantum borrow would cross `half_limit`, so session B reserves exact.
         let mut hold_b = BudgetedBytes::reservation(&sess_b);
-        assert!(reserve_budget(&mut hold_b, 32 * 1024, LOCAL_CREDIT_QUANTUM, deadline).await);
-        assert_eq!(tight.used(), LOCAL_CREDIT_QUANTUM + 32 * 1024);
+        assert!(
+            reserve_budget(
+                &mut hold_b,
+                LOCAL_CREDIT_QUANTUM + 8 * 1024,
+                2 * LOCAL_CREDIT_QUANTUM,
+                deadline
+            )
+            .await
+        );
+        assert_eq!(tight.used(), 2 * LOCAL_CREDIT_QUANTUM + 8 * 1024);
 
         drop(hold_b);
         drop(hold_a);
         assert_eq!(tight.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn unclaimed_packet_up_posts_do_not_exhaust_global_budget() {
+        let global = Arc::new(ProcessBudget::with_limit(MAX_BUFFERED_BYTES));
+        let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let settings = Arc::new(Settings::with_budget(config, global.clone()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        // 512 distinct unclaimed sessions each buffering a 1-byte POST must
+        // reserve exact bytes (512 B total), not 512 * LOCAL_CREDIT_QUANTUM.
+        let mut held = Vec::with_capacity(512);
+        for i in 0..512 {
+            let sess = settings.session(&format!("unclaimed-{i}")).unwrap();
+            let mut r = BudgetedBytes::reservation(&sess);
+            assert!(reserve_budget(&mut r, 1, MAX_SESSION_BUFFERED_BYTES, deadline).await);
+            assert_eq!(sess.budget.credit.local_available(), 0);
+            held.push((sess, r));
+        }
+        assert_eq!(global.used(), 512);
+
+        // A legitimate session can still immediately reserve megabytes.
+        let legit = settings.session("legit-session").unwrap();
+        legit.budget.credit.mark_claimed();
+        let mut big = BudgetedBytes::reservation(&legit);
+        assert!(reserve_budget(&mut big, 16 * 1024 * 1024, MAX_BUFFERED_BYTES, deadline).await);
+        assert_eq!(big.len, 16 * 1024 * 1024);
+
+        drop(big);
+        drop(held);
+        assert_eq!(global.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn many_active_claimed_sessions_do_not_starve_global_budget() {
+        let limit = 64 * LOCAL_CREDIT_QUANTUM;
+        let half_limit = limit / 2;
+        let global = Arc::new(ProcessBudget::with_limit(limit));
+        let config = Config::parse(serde_json::json!({"mode": "packet-up"})).unwrap();
+        let settings = Arc::new(Settings::with_budget(config, global.clone()));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+
+        // 256 active claimed sessions each holding a 1-byte packet must stop
+        // quantum borrowing at `half_limit` so half the budget remains usable.
+        let mut held = Vec::with_capacity(256);
+        for i in 0..256 {
+            let sess = settings.session(&format!("active-{i}")).unwrap();
+            sess.budget.credit.mark_claimed();
+            let mut r = BudgetedBytes::reservation(&sess);
+            assert!(reserve_budget(&mut r, 1, limit, deadline).await);
+            held.push((sess, r));
+        }
+        assert!(
+            global.used() <= half_limit + 256,
+            "claimed sessions hoarded {} bytes (half_limit={half_limit})",
+            global.used()
+        );
+
+        // Another session can still immediately reserve nearly half the budget.
+        let burst = settings.session("burst-session").unwrap();
+        burst.budget.credit.mark_claimed();
+        let mut big = BudgetedBytes::reservation(&burst);
+        assert!(reserve_budget(&mut big, 30 * LOCAL_CREDIT_QUANTUM, limit, deadline).await);
+
+        // While global usage is at/above half_limit, releasing a packet on a
+        // claimed session with remaining bytes must not retain any local credit.
+        let mut extra = BudgetedBytes::reservation(&held[0].0);
+        assert!(reserve_budget(&mut extra, 1024, limit, deadline).await);
+        drop(extra);
+        assert_eq!(held[0].0.budget.credit.local_available(), 0);
+
+        drop(big);
+        drop(held);
+        assert_eq!(global.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn same_listener_download_settings_matching_and_response_headers() {
+        let pad = "X".repeat(120);
+
+        // 1. Overlapping paths ("/" vs "/download/") with download-specific
+        //    noSSEHeader, Cookie placement, and response padding header.
+        let overlap_cfg = Config::parse(serde_json::json!({
+            "path": "/",
+            "mode": "packet-up",
+            "downloadSettings": {
+                "xhttpSettings": {
+                    "path": "/download",
+                    "noSSEHeader": true,
+                    "sessionIDPlacement": "cookie",
+                    "xPaddingObfsMode": true,
+                    "xPaddingPlacement": "header",
+                    "xPaddingHeader": "X-Dl-Pad"
+                }
+            }
+        }))
+        .unwrap();
+        let overlap_settings = Arc::new(Settings::new(overlap_cfg));
+
+        let up_req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/sess-ov/0?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let up_sess = match action(&overlap_settings, &up_req) {
+            (Action::Packet(sess, 0), false) => sess,
+            _ => panic!("expected primary upload packet"),
+        };
+
+        let dl_req = http::Request::builder()
+            .method(Method::GET)
+            .uri("/download/")
+            .header("X-Dl-Pad", &pad)
+            .header(http::header::COOKIE, "x_session=sess-ov")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let (dl_sess, dl_used) = match action(&overlap_settings, &dl_req) {
+            (Action::Download(Some((id, sess))), use_dl) => {
+                assert_eq!(id, "sess-ov");
+                (sess, use_dl)
+            }
+            _ => panic!("expected Action::Download on overlapping /download/ path"),
+        };
+        assert!(
+            dl_used,
+            "must select downloadSettings config over primary /"
+        );
+        assert!(Arc::ptr_eq(&up_sess, &dl_sess));
+
+        let active = overlap_settings.response_config(dl_used);
+        let dl_resp = download_headers(active, base_headers(active, &dl_req, StatusCode::OK))
+            .body(())
+            .unwrap();
+        assert!(
+            dl_resp.headers().get(CONTENT_TYPE).is_none(),
+            "downloadSettings noSSEHeader: true must omit text/event-stream"
+        );
+        assert_eq!(
+            dl_resp.headers().get(ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            Some(&HeaderValue::from_static("true")),
+            "downloadSettings Cookie placement must emit Allow-Credentials"
+        );
+        assert!(
+            dl_resp.headers().get("x-dl-pad").is_some(),
+            "downloadSettings response padding header must be emitted"
+        );
+
+        let opt_req = http::Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/download/")
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let (opt_act, opt_used) = action(&overlap_settings, &opt_req);
+        assert!(matches!(opt_act, Action::Preflight));
+        assert!(
+            opt_used,
+            "OPTIONS on /download/ must select downloadSettings"
+        );
+        let opt_cfg = overlap_settings.response_config(opt_used);
+        let opt_resp = base_headers(opt_cfg, &opt_req, StatusCode::OK)
+            .body(())
+            .unwrap();
+        assert_eq!(
+            opt_resp.headers().get(ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            Some(&HeaderValue::from_static("true"))
+        );
+        assert!(opt_resp.headers().get("x-dl-pad").is_some());
+
+        // 2. Same path ("/x/") with different hosts (up.example vs dl.example).
+        let host_cfg = Config::parse(serde_json::json!({
+            "path": "/x",
+            "host": "up.example",
+            "mode": "packet-up",
+            "downloadSettings": {
+                "xhttpSettings": {
+                    "path": "/x",
+                    "host": "dl.example",
+                    "noSSEHeader": true
+                }
+            }
+        }))
+        .unwrap();
+        let host_settings = Arc::new(Settings::new(host_cfg));
+
+        let up_h_req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/x/sess-h/0?x_padding={pad}"))
+            .header(HOST, "up.example")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let up_h_sess = match action(&host_settings, &up_h_req) {
+            (Action::Packet(sess, 0), false) => sess,
+            _ => panic!("expected upload packet for up.example"),
+        };
+
+        let dl_h_req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/x/sess-h?x_padding={pad}"))
+            .header(HOST, "dl.example")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        let dl_h_sess = match action(&host_settings, &dl_h_req) {
+            (Action::Download(Some((id, sess))), true) => {
+                assert_eq!(id, "sess-h");
+                sess
+            }
+            _ => panic!("expected Action::Download for dl.example on same path"),
+        };
+        assert!(Arc::ptr_eq(&up_h_sess, &dl_h_sess));
+
+        let opt_h_req = http::Request::builder()
+            .method(Method::OPTIONS)
+            .uri("/x/sess-h")
+            .header(HOST, "dl.example")
+            .header(ACCESS_CONTROL_REQUEST_METHOD, "GET")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&host_settings, &opt_h_req),
+            (Action::Preflight, true)
+        ));
+
+        // 3. Wildcard primary host + explicit downloadSettings host on same path.
+        let wild_cfg = Config::parse(serde_json::json!({
+            "path": "/x",
+            "mode": "packet-up",
+            "downloadSettings": {
+                "xhttpSettings": {
+                    "path": "/x",
+                    "host": "dl.example",
+                    "noSSEHeader": true
+                }
+            }
+        }))
+        .unwrap();
+        let wild_settings = Arc::new(Settings::new(wild_cfg));
+        let wild_dl_req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/x/sess-w?x_padding={pad}"))
+            .header(HOST, "dl.example")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&wild_settings, &wild_dl_req),
+            (Action::Download(Some(_)), true)
+        ));
+        let wild_other_req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/x/sess-w?x_padding={pad}"))
+            .header(HOST, "other.example")
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&wild_settings, &wild_other_req),
+            (Action::Download(Some(_)), false)
+        ));
+    }
+
+    #[tokio::test]
+    async fn stream_one_rejects_session_download_without_creating_session() {
+        let cfg = Config::parse(serde_json::json!({
+            "path": "/x",
+            "mode": "stream-one"
+        }))
+        .unwrap();
+        let settings = Arc::new(Settings::new(cfg));
+        let pad = "X".repeat(120);
+
+        let dl_req = http::Request::builder()
+            .method(Method::GET)
+            .uri(format!("/x/sess-1?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&settings, &dl_req),
+            (Action::Refuse(StatusCode::BAD_REQUEST), false)
+        ));
+        assert_eq!(settings.store.session_count.load(Acquire), 0);
+
+        // Regular stream-one request (empty id) is still accepted.
+        let ok_req = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/x/?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&settings, &ok_req),
+            (Action::Download(None), false)
+        ));
+        assert_eq!(settings.store.session_count.load(Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn invalid_seq_and_disabled_modes_do_not_leak_zombie_sessions() {
+        let pad = "X".repeat(120);
+
+        let pkt_cfg = Config::parse(serde_json::json!({
+            "path": "/x",
+            "mode": "packet-up"
+        }))
+        .unwrap();
+        let pkt_settings = Arc::new(Settings::new(pkt_cfg));
+
+        // Invalid u64 seq must be rejected without allocating a session.
+        let bad_seq = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/x/zombie-seq/not-a-number?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&pkt_settings, &bad_seq),
+            (Action::Refuse(StatusCode::INTERNAL_SERVER_ERROR), false)
+        ));
+        assert_eq!(pkt_settings.store.session_count.load(Acquire), 0);
+
+        // Disallowed stream-up POST (no seq) must not allocate a session.
+        let bad_stream_up = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/x/zombie-streamup?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&pkt_settings, &bad_stream_up),
+            (Action::Refuse(StatusCode::BAD_REQUEST), false)
+        ));
+        assert_eq!(pkt_settings.store.session_count.load(Acquire), 0);
+
+        // Disallowed packet-up POST on stream-up server must not allocate a session.
+        let su_cfg = Config::parse(serde_json::json!({
+            "path": "/x",
+            "mode": "stream-up"
+        }))
+        .unwrap();
+        let su_settings = Arc::new(Settings::new(su_cfg));
+        let bad_pkt = http::Request::builder()
+            .method(Method::POST)
+            .uri(format!("/x/zombie-pkt/0?x_padding={pad}"))
+            .body(())
+            .unwrap()
+            .into_parts()
+            .0;
+        assert!(matches!(
+            action(&su_settings, &bad_pkt),
+            (Action::Refuse(StatusCode::BAD_REQUEST), false)
+        ));
+        assert_eq!(su_settings.store.session_count.load(Acquire), 0);
     }
 
     #[test]
@@ -3422,5 +3994,347 @@ mod window_tests {
         assert_eq!(written, b"vless-hdr:payload-body".len());
         let chunk = rx.recv().await.unwrap();
         assert_eq!(chunk.as_ref(), b"vless-hdr:payload-body");
+    }
+
+    async fn h3_server_loopback_connections(
+        client_stream_window: u32,
+        server_stream_window: u32,
+    ) -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+    ) {
+        use quinn::crypto::rustls::QuicServerConfig;
+        use quinn::rustls as tls;
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = tls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = tls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cert_der);
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(digest.as_ref());
+
+        let mut tls_server = tls::ServerConfig::builder_with_provider(crate::quic::provider())
+            .with_protocol_versions(&[&tls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        tls_server.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(tls_server).unwrap(),
+        ));
+        let mut server_transport = quinn::TransportConfig::default();
+        server_transport.stream_receive_window(quinn::VarInt::from_u32(server_stream_window));
+        server_transport.receive_window(quinn::VarInt::from_u32(
+            server_stream_window.max(65_536) * 4,
+        ));
+        server_cfg.transport_config(Arc::new(server_transport));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let client_crypto = crate::quic::client_crypto(vec![pin], || Ok(vec![]), b"h3").unwrap();
+        let mut client_cfg = quinn::ClientConfig::new(client_crypto);
+        let mut client_transport = quinn::TransportConfig::default();
+        client_transport.stream_receive_window(quinn::VarInt::from_u32(client_stream_window));
+        client_transport.receive_window(quinn::VarInt::from_u32(
+            client_stream_window.max(65_536) * 4,
+        ));
+        client_cfg.transport_config(Arc::new(client_transport));
+
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let (client_conn, server_conn) = tokio::join!(
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+        );
+        (client_ep, server_ep, client_conn, server_conn)
+    }
+
+    #[tokio::test]
+    async fn h3_server_stream_write_all_without_flush_does_not_deadlock_under_small_window() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_server_loopback_connections(4096, 65_536).await;
+
+        let payload = vec![0x5Au8; 32 * 1024];
+        let expected_len = payload.len();
+
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+            let resolver = h3_server.accept().await.unwrap().unwrap();
+            let (_req, stream) = resolver.resolve_request().await.unwrap();
+            let (mut send, recv) = stream.split();
+            send.send_response(Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+
+            let mut xstream = Stream::new(
+                Source::Body(Reader::H3(recv)),
+                Sink::H3(Box::new(H3Sink::new(send))),
+            );
+            // Non-flushing server write exceeding the client's 4 KiB QUIC stream
+            // receive window, followed immediately by `read_exact`.
+            xstream.write_all(&payload).await.unwrap();
+            let mut ack = [0u8; 3];
+            xstream.read_exact(&mut ack).await.unwrap();
+            assert_eq!(&ack, b"ack");
+            xstream.shutdown().await.unwrap();
+            let _ = timeout(Duration::from_millis(200), h3_server.accept()).await;
+        });
+
+        let (mut driver, mut sender) = h3::client::builder()
+            .send_grease(false)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(client_conn))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        let req = http::Request::post("https://localhost/").body(()).unwrap();
+        let stream = sender.send_request(req).await.unwrap();
+        let (mut c_send, mut c_recv) = stream.split();
+
+        timeout(Duration::from_secs(5), async {
+            let resp = c_recv.recv_response().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let mut received = 0usize;
+            while received < expected_len {
+                let chunk = c_recv.recv_data().await.unwrap().expect("unexpected EOF");
+                received += chunk.remaining();
+            }
+            c_send.send_data(Bytes::from_static(b"ack")).await.unwrap();
+            c_send.finish().await.unwrap();
+        })
+        .await
+        .expect("server H3 Stream write_all + read_exact without flush deadlocked");
+
+        server_task.await.unwrap();
+        driver_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h3_server_stream_drop_while_sending_resets_stream_without_killing_connection() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_server_loopback_connections(4096, 65_536).await;
+
+        let (resp1_rx_tx, resp1_rx_rx) = oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+
+            // Stream 1: fill the client's 4 KiB window until `poll_write` hits
+            // `Pending` (`H3SendState::Sending`), then drop `Stream` mid-DATA-frame.
+            let resolver1 = h3_server.accept().await.unwrap().unwrap();
+            let (_req1, stream1) = resolver1.resolve_request().await.unwrap();
+            let (mut send1, recv1) = stream1.split();
+            send1
+                .send_response(Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            // Wait until the client has observed the 200 OK headers so our
+            // mid-frame RESET_STREAM arrives during DATA reception rather than
+            // racing recv_response().
+            resp1_rx_rx.await.unwrap();
+            let mut x1 = Stream::new(
+                Source::Body(Reader::H3(recv1)),
+                Sink::H3(Box::new(H3Sink::new(send1))),
+            );
+            let big = vec![0xEEu8; 32 * 1024];
+            let mut pending_hit = false;
+            for _ in 0..8 {
+                let poll = poll_fn(|cx| Poll::Ready(Pin::new(&mut x1).poll_write(cx, &big))).await;
+                if poll.is_pending() {
+                    pending_hit = true;
+                    break;
+                }
+            }
+            assert!(pending_hit, "expected server H3 Stream poll_write to block");
+            assert!(matches!(
+                x1.sink,
+                Sink::H3(ref h3) if matches!(h3.state, H3SendState::Sending(_))
+            ));
+            drop(x1);
+            let _ = dropped_tx.send(());
+
+            // Stream 2 on the exact same HTTP/3 connection must still work cleanly.
+            let resolver2 = h3_server.accept().await.unwrap().unwrap();
+            let (_req2, stream2) = resolver2.resolve_request().await.unwrap();
+            let (mut send2, recv2) = stream2.split();
+            send2
+                .send_response(Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            let mut x2 = Stream::new(
+                Source::Body(Reader::H3(recv2)),
+                Sink::H3(Box::new(H3Sink::new(send2))),
+            );
+            x2.write_all(b"ok").await.unwrap();
+            x2.shutdown().await.unwrap();
+            let _ = timeout(Duration::from_millis(200), h3_server.accept()).await;
+        });
+
+        let (mut driver, mut sender) = h3::client::builder()
+            .send_grease(false)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(client_conn.clone()))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        // Open Stream 1 and wait for the server to hit Pending and drop it.
+        let req1 = http::Request::post("https://localhost/s1")
+            .body(())
+            .unwrap();
+        let (_s1_send, mut s1_recv) = sender.send_request(req1).await.unwrap().split();
+        let resp1 = s1_recv.recv_response().await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let _ = resp1_rx_tx.send(());
+        dropped_rx.await.unwrap();
+
+        let mut saw_reset = false;
+        loop {
+            match s1_recv.recv_data().await {
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => {
+                    saw_reset = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_reset,
+            "expected dropped mid-frame server H3 Stream to reset QUIC stream"
+        );
+
+        // Stream 2 on the same connection must succeed (no H3_FRAME_ERROR).
+        let req2 = http::Request::post("https://localhost/s2")
+            .body(())
+            .unwrap();
+        let (_s2_send, mut s2_recv) = sender.send_request(req2).await.unwrap().split();
+        timeout(Duration::from_secs(5), async {
+            let resp2 = s2_recv.recv_response().await.unwrap();
+            assert_eq!(resp2.status(), StatusCode::OK);
+            let mut got = Vec::new();
+            while let Some(mut chunk) = s2_recv.recv_data().await.unwrap() {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                got.extend_from_slice(&bytes);
+            }
+            assert_eq!(got, b"ok");
+        })
+        .await
+        .expect("sibling HTTP/3 stream failed after server mid-frame drop");
+
+        assert!(client_conn.close_reason().is_none());
+        server_task.await.unwrap();
+        driver_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h3_server_stream_poll_shutdown_keeps_closed_false_while_pending() {
+        use tokio::io::AsyncWriteExt;
+
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_server_loopback_connections(4096, 65_536).await;
+
+        let (start_drain_tx, start_drain_rx) = oneshot::channel::<()>();
+
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+            let resolver = h3_server.accept().await.unwrap().unwrap();
+            let (_req, stream) = resolver.resolve_request().await.unwrap();
+            let (mut send, recv) = stream.split();
+            send.send_response(Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+
+            let mut xstream = Stream::new(
+                Source::Body(Reader::H3(recv)),
+                Sink::H3(Box::new(H3Sink::new(send))),
+            );
+            let big = vec![0x77u8; 32 * 1024];
+            let mut pending_hit = false;
+            for _ in 0..8 {
+                let poll =
+                    poll_fn(|cx| Poll::Ready(Pin::new(&mut xstream).poll_write(cx, &big))).await;
+                if poll.is_pending() {
+                    pending_hit = true;
+                    break;
+                }
+            }
+            assert!(pending_hit);
+
+            // First poll of `poll_shutdown` must return `Pending` and keep
+            // `stream.closed == false` until `h3.poll_shutdown` is `Ready`.
+            let shutdown_poll =
+                poll_fn(|cx| Poll::Ready(Pin::new(&mut xstream).poll_shutdown(cx))).await;
+            assert!(shutdown_poll.is_pending());
+            assert!(
+                !xstream.closed,
+                "Stream::poll_shutdown must not set closed=true while Pending"
+            );
+
+            let _ = start_drain_tx.send(());
+            xstream.shutdown().await.unwrap();
+            assert!(xstream.closed);
+            let _ = timeout(Duration::from_millis(200), h3_server.accept()).await;
+        });
+
+        let (mut driver, mut sender) = h3::client::builder()
+            .send_grease(false)
+            .build::<_, _, Bytes>(h3_quinn::Connection::new(client_conn))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        let req = http::Request::post("https://localhost/").body(()).unwrap();
+        let (_c_send, mut c_recv) = sender.send_request(req).await.unwrap().split();
+        let resp = c_recv.recv_response().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        start_drain_rx.await.unwrap();
+        let mut received = 0usize;
+        while let Some(chunk) = c_recv.recv_data().await.unwrap() {
+            received += chunk.remaining();
+        }
+        assert_eq!(received, 32 * 1024);
+
+        server_task.await.unwrap();
+        driver_task.abort();
     }
 }

@@ -879,20 +879,35 @@ impl Drop for H2Stream {
 
 enum H3SendState {
     Idle(H3SendStream),
-    Sending,
+    /// An in-flight `send_data` future for `usize` payload bytes whose
+    /// completion has not yet been reported by `poll_write`.
+    Sending(usize),
     Finishing,
     Closed,
 }
 
 async fn drive_h3_send(
-    mut send: H3SendStream,
+    send: H3SendStream,
     data: Option<Bytes>,
-) -> (H3SendStream, Result<(), h3::error::StreamError>) {
+) -> Result<H3SendStream, h3::error::StreamError> {
+    struct ResetOnDrop(Option<H3SendStream>);
+    impl Drop for ResetOnDrop {
+        fn drop(&mut self) {
+            // Reset the QUIC stream before `quinn::SendStream::drop` can emit
+            // a clean `FIN` mid-HTTP/3-DATA-frame (which would abort the entire
+            // HTTP/3 connection with `H3_FRAME_ERROR`).
+            if let Some(mut send) = self.0.take() {
+                send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            }
+        }
+    }
+    let mut guard = ResetOnDrop(Some(send));
     let res = match data {
-        Some(buf) => send.send_data(buf).await,
-        None => send.finish().await,
+        Some(buf) => guard.0.as_mut().unwrap().send_data(buf).await,
+        None => guard.0.as_mut().unwrap().finish().await,
     };
-    (send, res)
+    res?;
+    Ok(guard.0.take().unwrap())
 }
 
 /// Direct HTTP/3 `AsyncRead + AsyncWrite` wrapper for client XHTTP
@@ -906,7 +921,7 @@ pub(crate) struct H3Stream {
     pending: Bytes,
     outgoing: BytesMut,
     send_state: H3SendState,
-    send_fut: ReusableBoxFuture<'static, (H3SendStream, Result<(), h3::error::StreamError>)>,
+    send_fut: ReusableBoxFuture<'static, Result<H3SendStream, h3::error::StreamError>>,
     ended: Option<io::Result<()>>,
     #[expect(dead_code, reason = "held while the tunnel lives")]
     leases: (Option<Lease>, Option<Lease>),
@@ -952,24 +967,34 @@ impl H3Stream {
         }
     }
 
-    fn poll_send_ready(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &self.send_state {
-            H3SendState::Sending => match self.send_fut.poll(cx) {
-                Poll::Ready((send, Ok(()))) => {
+    fn poll_in_flight_write(
+        &mut self,
+        cx: &mut Context<'_>,
+        max_len: usize,
+    ) -> Option<Poll<io::Result<usize>>> {
+        match self.send_state {
+            H3SendState::Idle(_) => None,
+            H3SendState::Sending(pending_len) => Some(match self.send_fut.poll(cx) {
+                Poll::Ready(Ok(send)) => {
                     self.send_state = H3SendState::Idle(send);
-                    Poll::Ready(Ok(()))
+                    if pending_len <= max_len {
+                        Poll::Ready(Ok(pending_len))
+                    } else {
+                        Poll::Ready(Err(io::Error::other(
+                            "HTTP/3 write buffer shrank while send was pending",
+                        )))
+                    }
                 }
-                Poll::Ready((_, Err(err))) => {
+                Poll::Ready(Err(err)) => {
                     self.send_state = H3SendState::Closed;
                     self.outgoing = BytesMut::new();
                     Poll::Ready(Err(io::Error::other(err)))
                 }
                 Poll::Pending => Poll::Pending,
-            },
+            }),
             H3SendState::Finishing | H3SendState::Closed => {
-                Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
+                Some(Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())))
             }
-            H3SendState::Idle(_) => Poll::Ready(Ok(())),
         }
     }
 
@@ -985,18 +1010,18 @@ impl H3Stream {
         };
         self.send_fut.set(drive_h3_send(send, Some(data)));
         match self.send_fut.poll(cx) {
-            Poll::Ready((send, Ok(()))) => {
+            Poll::Ready(Ok(send)) => {
                 self.send_state = H3SendState::Idle(send);
                 Poll::Ready(Ok(length))
             }
-            Poll::Ready((_, Err(err))) => {
+            Poll::Ready(Err(err)) => {
                 self.send_state = H3SendState::Closed;
                 self.outgoing = BytesMut::new();
                 Poll::Ready(Err(io::Error::other(err)))
             }
             Poll::Pending => {
-                self.send_state = H3SendState::Sending;
-                Poll::Ready(Ok(length))
+                self.send_state = H3SendState::Sending(length);
+                Poll::Pending
             }
         }
     }
@@ -1076,10 +1101,12 @@ impl AsyncWrite for H3Stream {
         cx: &mut Context<'_>,
         buffer: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        ready!(this.poll_send_ready(cx))?;
         if buffer.is_empty() {
             return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if let Some(res) = this.poll_in_flight_write(cx, buffer.len()) {
+            return res;
         }
         let length = buffer.len().min(CHUNK);
         ensure_outgoing_slab(&mut this.outgoing, length);
@@ -1093,13 +1120,15 @@ impl AsyncWrite for H3Stream {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let this = &mut *self;
-        ready!(this.poll_send_ready(cx))?;
         let total = bufs
             .iter()
             .fold(0usize, |acc, b| acc.saturating_add(b.len()));
         if total == 0 {
             return Poll::Ready(Ok(0));
+        }
+        let this = &mut *self;
+        if let Some(res) = this.poll_in_flight_write(cx, total) {
+            return res;
         }
         let length = total.min(CHUNK);
         ensure_outgoing_slab(&mut this.outgoing, length);
@@ -1125,25 +1154,22 @@ impl AsyncWrite for H3Stream {
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = &mut *self;
         match &this.send_state {
-            H3SendState::Sending => {
-                let (send, res) = ready!(this.send_fut.poll(cx));
-                match res {
-                    Ok(()) => {
-                        this.send_state = H3SendState::Idle(send);
-                        Poll::Ready(Ok(()))
-                    }
-                    Err(err) => {
-                        this.send_state = H3SendState::Closed;
-                        this.outgoing = BytesMut::new();
-                        Poll::Ready(Err(io::Error::other(err)))
-                    }
+            H3SendState::Sending(_) => match ready!(this.send_fut.poll(cx)) {
+                Ok(send) => {
+                    this.send_state = H3SendState::Idle(send);
+                    Poll::Ready(Ok(()))
                 }
-            }
+                Err(err) => {
+                    this.send_state = H3SendState::Closed;
+                    this.outgoing = BytesMut::new();
+                    Poll::Ready(Err(io::Error::other(err)))
+                }
+            },
             H3SendState::Finishing => {
-                let (_send, res) = ready!(this.send_fut.poll(cx));
+                let res = ready!(this.send_fut.poll(cx));
                 this.send_state = H3SendState::Closed;
                 match res {
-                    Ok(()) => Poll::Ready(Ok(())),
+                    Ok(_) => Poll::Ready(Ok(())),
                     Err(err) => Poll::Ready(Err(io::Error::other(err))),
                 }
             }
@@ -1158,16 +1184,13 @@ impl AsyncWrite for H3Stream {
         }
         loop {
             match &this.send_state {
-                H3SendState::Sending => {
-                    let (send, res) = ready!(this.send_fut.poll(cx));
-                    match res {
-                        Ok(()) => this.send_state = H3SendState::Idle(send),
-                        Err(err) => {
-                            this.send_state = H3SendState::Closed;
-                            return Poll::Ready(Err(io::Error::other(err)));
-                        }
+                H3SendState::Sending(_) => match ready!(this.send_fut.poll(cx)) {
+                    Ok(send) => this.send_state = H3SendState::Idle(send),
+                    Err(err) => {
+                        this.send_state = H3SendState::Closed;
+                        return Poll::Ready(Err(io::Error::other(err)));
                     }
-                }
+                },
                 H3SendState::Idle(_) => {
                     let send = match std::mem::replace(&mut this.send_state, H3SendState::Closed) {
                         H3SendState::Idle(send) => send,
@@ -1177,10 +1200,10 @@ impl AsyncWrite for H3Stream {
                     this.send_state = H3SendState::Finishing;
                 }
                 H3SendState::Finishing => {
-                    let (_send, res) = ready!(this.send_fut.poll(cx));
+                    let res = ready!(this.send_fut.poll(cx));
                     this.send_state = H3SendState::Closed;
                     return match res {
-                        Ok(()) => Poll::Ready(Ok(())),
+                        Ok(_) => Poll::Ready(Ok(())),
                         Err(err) => Poll::Ready(Err(io::Error::other(err))),
                     };
                 }
@@ -2423,5 +2446,259 @@ mod tests {
         assert_stream::<H3Stream>();
         assert_stream::<PacketUpStream>();
         assert_stream::<ClientStream>();
+    }
+
+    async fn h3_loopback_connections(
+        client_stream_window: u32,
+        server_stream_window: u32,
+    ) -> (
+        quinn::Endpoint,
+        quinn::Endpoint,
+        quinn::Connection,
+        quinn::Connection,
+    ) {
+        use quinn::crypto::rustls::QuicServerConfig;
+        use quinn::rustls as tls;
+
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+        let cert_der = tls::pki_types::CertificateDer::from(cert.der().to_vec());
+        let key_der = tls::pki_types::PrivateKeyDer::try_from(signing_key.serialize_der()).unwrap();
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &cert_der);
+        let mut pin = [0u8; 32];
+        pin.copy_from_slice(digest.as_ref());
+
+        let mut tls_server = tls::ServerConfig::builder_with_provider(crate::quic::provider())
+            .with_protocol_versions(&[&tls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+        tls_server.alpn_protocols = vec![b"h3".to_vec()];
+        let mut server_cfg = quinn::ServerConfig::with_crypto(Arc::new(
+            QuicServerConfig::try_from(tls_server).unwrap(),
+        ));
+        let mut server_transport = quinn::TransportConfig::default();
+        server_transport.stream_receive_window(quinn::VarInt::from_u32(server_stream_window));
+        server_transport.receive_window(quinn::VarInt::from_u32(
+            server_stream_window.max(65_536) * 4,
+        ));
+        server_cfg.transport_config(Arc::new(server_transport));
+
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_addr = server_ep.local_addr().unwrap();
+
+        let client_crypto = crate::quic::client_crypto(vec![pin], || Ok(vec![]), b"h3").unwrap();
+        let mut client_cfg = quinn::ClientConfig::new(client_crypto);
+        let mut client_transport = quinn::TransportConfig::default();
+        client_transport.stream_receive_window(quinn::VarInt::from_u32(client_stream_window));
+        client_transport.receive_window(quinn::VarInt::from_u32(
+            client_stream_window.max(65_536) * 4,
+        ));
+        client_cfg.transport_config(Arc::new(client_transport));
+
+        let mut client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        client_ep.set_default_client_config(client_cfg);
+
+        let (client_conn, server_conn) = tokio::join!(
+            async {
+                client_ep
+                    .connect(server_addr, "localhost")
+                    .unwrap()
+                    .await
+                    .unwrap()
+            },
+            async { server_ep.accept().await.unwrap().await.unwrap() },
+        );
+        (client_ep, server_ep, client_conn, server_conn)
+    }
+
+    #[tokio::test]
+    async fn h3_stream_write_all_without_flush_does_not_deadlock_under_small_window() {
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_loopback_connections(65_536, 4096).await;
+
+        let payload = vec![0xABu8; 32 * 1024];
+        let expected_len = payload.len();
+
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+            let resolver = h3_server.accept().await.unwrap().unwrap();
+            let (_req, stream) = resolver.resolve_request().await.unwrap();
+            let (mut send, mut recv) = stream.split();
+            send.send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+
+            let mut received = 0usize;
+            while received < expected_len {
+                let chunk = recv.recv_data().await.unwrap().expect("unexpected EOF");
+                received += chunk.remaining();
+            }
+            send.send_data(Bytes::from_static(b"pong")).await.unwrap();
+            send.finish().await.unwrap();
+            let _ = tokio::time::timeout(Duration::from_millis(200), h3_server.accept()).await;
+        });
+
+        let (mut driver, sender) = h3::client::builder()
+            .send_grease(false)
+            .build(h3_quinn::Connection::new(client_conn))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        let req = Request::post("https://localhost/").body(()).unwrap();
+        let (download, upload) = xhttp_link::h3_open_direct(&sender, req, false)
+            .await
+            .unwrap();
+        let mut stream = H3Stream::new(download, upload.unwrap(), None, (None, None));
+
+        // Non-flushing caller: `write_all` exceeds the 4 KiB QUIC stream receive
+        // window, then immediately enters `read_exact` without calling `flush`.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            stream.write_all(&payload).await.unwrap();
+            let mut resp = [0u8; 4];
+            stream.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"pong");
+            stream.shutdown().await.unwrap();
+        })
+        .await
+        .expect("H3Stream write_all + read_exact without flush deadlocked");
+
+        server_task.await.unwrap();
+        driver_task.abort();
+    }
+
+    #[tokio::test]
+    async fn h3_stream_drop_while_sending_resets_stream_without_killing_connection() {
+        let (_client_ep, _server_ep, client_conn, server_conn) =
+            h3_loopback_connections(65_536, 4096).await;
+
+        let (resp1_sent_tx, resp1_sent_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let (client_done_tx, client_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server_task = tokio::spawn(async move {
+            let mut h3_server: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                h3::server::builder()
+                    .send_grease(false)
+                    .build(h3_quinn::Connection::new(server_conn))
+                    .await
+                    .unwrap();
+
+            // Stream 1: hold without reading so the 4 KiB receive window stays
+            // full until the client drops `H3Stream` mid-DATA-frame, then drain
+            // stream 1 so `h3` parses the stream termination (RESET vs FIN).
+            let resolver1 = h3_server.accept().await.unwrap().unwrap();
+            let (_req1, mut stream1) = resolver1.resolve_request().await.unwrap();
+            stream1
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            let _ = resp1_sent_tx.send(());
+
+            let _ = dropped_rx.await;
+            let mut stream1_reset = false;
+            loop {
+                match stream1.recv_data().await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => break,
+                    Err(_) => {
+                        stream1_reset = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                stream1_reset,
+                "expected dropped mid-frame H3Stream to reset QUIC stream"
+            );
+
+            // Stream 2: normal request/response on the SAME HTTP/3 connection.
+            let resolver2 = h3_server.accept().await.unwrap().unwrap();
+            let (_req2, stream2) = resolver2.resolve_request().await.unwrap();
+            let (mut send2, mut recv2) = stream2.split();
+            send2
+                .send_response(http::Response::builder().status(200).body(()).unwrap())
+                .await
+                .unwrap();
+            let mut got = Vec::new();
+            while let Some(mut chunk) = recv2.recv_data().await.unwrap() {
+                let bytes = chunk.copy_to_bytes(chunk.remaining());
+                got.extend_from_slice(&bytes);
+                if got.len() >= 5 {
+                    break;
+                }
+            }
+            assert_eq!(&got[..5], b"alive");
+            send2.send_data(Bytes::from_static(b"ok")).await.unwrap();
+            send2.finish().await.unwrap();
+            let _ = client_done_rx.await;
+        });
+
+        let (mut driver, sender) = h3::client::builder()
+            .send_grease(false)
+            .build(h3_quinn::Connection::new(client_conn.clone()))
+            .await
+            .unwrap();
+        let driver_task = tokio::spawn(async move {
+            let _ = driver.wait_idle().await;
+        });
+
+        // Open Stream 1 and push a 32 KiB write that blocks mid-DATA-frame on the 4 KiB window.
+        let req1 = Request::post("https://localhost/s1").body(()).unwrap();
+        let (dl1, up1) = xhttp_link::h3_open_direct(&sender, req1, false)
+            .await
+            .unwrap();
+        let mut s1 = H3Stream::new(dl1, up1.unwrap(), None, (None, None));
+        let big = vec![0xCDu8; 32 * 1024];
+        let mut pending_hit = false;
+        for _ in 0..8 {
+            let poll =
+                std::future::poll_fn(|cx| Poll::Ready(Pin::new(&mut s1).poll_write(cx, &big)))
+                    .await;
+            if poll.is_pending() {
+                pending_hit = true;
+                break;
+            }
+        }
+        assert!(pending_hit, "expected H3Stream poll_write to hit Pending");
+        assert!(matches!(s1.send_state, H3SendState::Sending(_)));
+
+        // Wait until the server has sent its 200 OK headers so dropping s1
+        // resets Stream 1 during DATA reception rather than racing send_response().
+        resp1_sent_rx.await.unwrap();
+        // Drop Stream 1 while `Sending`: must reset the stream rather than emitting
+        // a clean QUIC FIN mid-DATA-frame (which would cause connection-fatal H3_FRAME_ERROR).
+        drop(s1);
+        let _ = dropped_tx.send(());
+
+        // Stream 2 on the exact same HTTP/3 connection must still work cleanly.
+        let req2 = Request::post("https://localhost/s2").body(()).unwrap();
+        let (dl2, up2) = xhttp_link::h3_open_direct(&sender, req2, false)
+            .await
+            .unwrap();
+        let mut s2 = H3Stream::new(dl2, up2.unwrap(), None, (None, None));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            s2.write_all(b"alive").await.unwrap();
+            let mut resp = [0u8; 2];
+            s2.read_exact(&mut resp).await.unwrap();
+            assert_eq!(&resp, b"ok");
+            s2.shutdown().await.unwrap();
+        })
+        .await
+        .expect("sibling HTTP/3 stream failed after mid-frame drop");
+
+        assert!(client_conn.close_reason().is_none());
+        let _ = client_done_tx.send(());
+        server_task.await.unwrap();
+        driver_task.abort();
     }
 }

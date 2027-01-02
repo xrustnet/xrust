@@ -180,10 +180,16 @@ struct DeliverCache {
     bypass_blocked: Arc<AtomicBool>,
 }
 
+pub(super) struct OutputQueue {
+    data: mpsc::Receiver<Bytes>,
+    ctrl: mpsc::Receiver<Bytes>,
+}
+
 pub(super) struct Session {
     streams: Mutex<StreamTable>,
     stream_count: AtomicUsize,
     output: mpsc::Sender<Bytes>,
+    ctrl: mpsc::Sender<Bytes>,
     pub(super) closed: CancellationToken,
     active: AtomicBool,
     logical_half_close: bool,
@@ -449,10 +455,12 @@ fn handle(
     Box::pin(async move {
         let abort = stream.write.abort.clone();
         let fin = stream.read.fin.clone();
+        let directional_half_close = stream.write.state.session.logical_half_close;
         tokio::select! {
             _ = super::serve_stream_io(
                 stream,
                 Some(fin.clone()),
+                directional_half_close,
                 &context,
                 &first,
                 brutal,
@@ -468,23 +476,33 @@ fn handle(
 }
 
 impl Session {
-    pub(super) fn new() -> (Arc<Self>, mpsc::Receiver<Bytes>) {
+    pub(super) fn new() -> (Arc<Self>, OutputQueue) {
         Self::new_with_options(false)
     }
 
-    pub(super) fn new_with_options(logical_half_close: bool) -> (Arc<Self>, mpsc::Receiver<Bytes>) {
-        let (output, queue) = mpsc::channel(256);
+    pub(super) fn new_with_options(logical_half_close: bool) -> (Arc<Self>, OutputQueue) {
+        let (output, data) = mpsc::channel(256);
+        let (ctrl, ctrl_rx) = mpsc::channel(256);
         (
             Arc::new(Self {
                 streams: Mutex::default(),
                 stream_count: AtomicUsize::new(0),
                 output,
+                ctrl,
                 closed: CancellationToken::new(),
                 active: AtomicBool::new(false),
                 logical_half_close,
             }),
-            queue,
+            OutputQueue {
+                data,
+                ctrl: ctrl_rx,
+            },
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn output_capacity(&self) -> usize {
+        self.output.capacity()
     }
 
     #[inline]
@@ -657,6 +675,11 @@ impl Session {
                             stream.peer_half_closed.store(true, Ordering::Release);
                             stream.sender = None;
                             stream.overflow = None;
+                            while let Ok(rem) = ov_rx.try_recv() {
+                                if matches!(rem, OverflowItem::Fin) {
+                                    stream.fin.cancel();
+                                }
+                            }
                             stream.bypass_blocked.store(true, Ordering::Release);
                         }
                         return;
@@ -724,6 +747,17 @@ impl Session {
                     }
                     return;
                 };
+                if cmd == FIN
+                    && stream.sender.is_none()
+                    && stream.overflow.is_none()
+                    && stream.peer_half_closed.load(Ordering::Acquire)
+                {
+                    stream.fin.cancel();
+                    if cache.as_ref().is_some_and(|c| c.id == id) {
+                        *cache = None;
+                    }
+                    return;
+                }
                 let Some(sender) = &stream.sender else {
                     if cache.as_ref().is_some_and(|c| c.id == id) {
                         *cache = None;
@@ -883,8 +917,18 @@ impl Session {
                     Err(_) => (),
                 }
             }
-            if self.output.try_send(encode_control(FIN, id)).is_err() {
-                bail!("SMUX control queue full");
+            let fin = encode_control(FIN, id);
+            match self.ctrl.try_send(fin) {
+                Ok(()) => {}
+                Err(mpsc::error::TrySendError::Full(fin)) => {
+                    timeout(WRITE_TIMEOUT, self.ctrl.send(fin))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("SMUX control queue timeout"))?
+                        .map_err(|_| anyhow::anyhow!("SMUX writer closed"))?;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    bail!("SMUX writer closed");
+                }
             }
         }
     }
@@ -893,7 +937,7 @@ impl Session {
         self: &Arc<Self>,
         reader: impl AsyncRead + Unpin,
         writer: impl AsyncWrite + Unpin,
-        queue: mpsc::Receiver<Bytes>,
+        queue: OutputQueue,
         padding: bool,
         server: Option<Arc<mux::Context>>,
         vision: Option<Uuid>,
@@ -907,7 +951,7 @@ impl Session {
         self: &Arc<Self>,
         reader: impl AsyncRead + Unpin,
         mut writer: impl AsyncWrite + Unpin,
-        mut queue: mpsc::Receiver<Bytes>,
+        mut queue: OutputQueue,
         padding: bool,
         server: Option<Arc<mux::Context>>,
         mut vision: Option<Uuid>,
@@ -925,7 +969,18 @@ impl Session {
             tokio::pin!(write_timer);
             let mut unflushed_batches = 0usize;
             let mut unflushed_bytes = 0usize;
-            while let Some(first) = queue.recv().await {
+            loop {
+                let (first, mut has_ctrl) = tokio::select! {
+                    biased;
+                    item = queue.ctrl.recv() => match item {
+                        Some(frame) => (frame, true),
+                        None => break,
+                    },
+                    item = queue.data.recv() => match item {
+                        Some(frame) => (frame, false),
+                        None => break,
+                    },
+                };
                 let first = if left > 0 {
                     left -= 1;
                     Bytes::from(padded(&first)?)
@@ -947,23 +1002,29 @@ impl Session {
                 let mut total_bytes = first.len();
                 frames.push(first);
                 while frames.len() < MAX_IOV && total_bytes < MAX_BATCH {
-                    match queue.try_recv() {
+                    let more = match queue.ctrl.try_recv() {
                         Ok(more) => {
-                            let more = if left > 0 {
-                                left -= 1;
-                                Bytes::from(padded(&more)?)
-                            } else {
-                                more
-                            };
-                            total_bytes += more.len();
-                            frames.push(more);
+                            has_ctrl = true;
+                            more
                         }
-                        Err(_) => break,
-                    }
+                        Err(_) => match queue.data.try_recv() {
+                            Ok(more) => more,
+                            Err(_) => break,
+                        },
+                    };
+                    let more = if left > 0 {
+                        left -= 1;
+                        Bytes::from(padded(&more)?)
+                    } else {
+                        more
+                    };
+                    total_bytes += more.len();
+                    frames.push(more);
                 }
                 unflushed_batches += 1;
                 unflushed_bytes += total_bytes;
-                let should_flush = queue.is_empty()
+                let should_flush = has_ctrl
+                    || (queue.ctrl.is_empty() && queue.data.is_empty())
                     || unflushed_batches >= MAX_UNFLUSHED_BATCHES
                     || unflushed_bytes >= MAX_UNFLUSHED_BYTES;
                 write_batch_vectored(

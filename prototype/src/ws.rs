@@ -1048,6 +1048,8 @@ pub struct ServerWs {
     /// Control frames (heartbeat Ping, Close) waiting for a frame boundary.
     ctrl: Vec<u8>,
     ctrl_pos: usize,
+    /// Control frame bytes were written to `inner` and still need `poll_flush`.
+    ctrl_flush_pending: bool,
     /// Bytes accepted from the caller but not yet on the socket (rare path).
     spill: Vec<u8>,
     spill_pos: usize,
@@ -1121,6 +1123,7 @@ impl ServerWs {
             pong: None,
             ctrl: Vec::new(),
             ctrl_pos: 0,
+            ctrl_flush_pending: false,
             spill: Vec::new(),
             spill_pos: 0,
             frame_left: 0,
@@ -1366,7 +1369,6 @@ impl ServerWs {
         if self.frame_left > 0 {
             return Poll::Ready(Ok(()));
         }
-        let mut wrote = false;
         if let Some(pong) = self.pong.take() {
             // A Pong is small: it goes out whole or waits whole.
             let mut frame = [0u8; 127];
@@ -1375,9 +1377,10 @@ impl ServerWs {
             frame[2..2 + pong.len()].copy_from_slice(&pong);
             let frame = &frame[..2 + pong.len()];
             match Pin::new(&mut self.inner).poll_write(cx, frame) {
-                Poll::Ready(Ok(n)) if n == frame.len() => wrote = true,
+                Poll::Ready(Ok(n)) if n >= frame.len() => self.ctrl_flush_pending = true,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
+                    self.ctrl_flush_pending = true;
                     self.ensure_spill_buffer(frame.len() - n);
                     self.spill.extend_from_slice(&frame[n..]);
                     return self.poll_drain(cx);
@@ -1392,14 +1395,15 @@ impl ServerWs {
         while self.ctrl_pos < self.ctrl.len() {
             let n = ready!(write_some(&mut self.inner, cx, &self.ctrl[self.ctrl_pos..]))?;
             self.ctrl_pos += n;
-            wrote = true;
+            self.ctrl_flush_pending = true;
         }
         if !self.ctrl.is_empty() {
             self.ctrl = Vec::new();
             self.ctrl_pos = 0;
         }
-        if wrote {
+        if self.ctrl_flush_pending {
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.ctrl_flush_pending = false;
         }
         Poll::Ready(Ok(()))
     }
@@ -1422,6 +1426,7 @@ impl ServerWs {
             ready!(self.poll_drain(cx))?;
             if self.frame_left == 0 {
                 ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+                self.ctrl_flush_pending = false;
             }
         }
         self.closing = false;
@@ -1712,7 +1717,9 @@ impl ServerWs {
             let take = self.frame_left.min(bytes.len());
             let n = ready!(write_some(&mut self.inner, cx, &bytes[..take]))?;
             self.frame_left -= n;
-            if self.frame_left == 0 && (!self.ctrl.is_empty() || self.pong.is_some()) {
+            if self.frame_left == 0
+                && (!self.ctrl.is_empty() || self.pong.is_some() || self.ctrl_flush_pending)
+            {
                 // The frame is complete: queued control frames may go now.
                 if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
                     return Poll::Ready(Err(error));
@@ -1840,7 +1847,9 @@ impl ServerWs {
                 n
             };
             self.frame_left -= n;
-            if self.frame_left == 0 && (!self.ctrl.is_empty() || self.pong.is_some()) {
+            if self.frame_left == 0
+                && (!self.ctrl.is_empty() || self.pong.is_some() || self.ctrl_flush_pending)
+            {
                 // The frame is complete: queued control frames may go now.
                 if let Poll::Ready(Err(error)) = self.poll_drain(cx) {
                     return Poll::Ready(Err(error));
@@ -1953,7 +1962,9 @@ impl ServerWs {
 
     fn poll_flush_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain(cx))?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -1967,7 +1978,9 @@ impl ServerWs {
             self.queue_control(0x8, &[]);
             ready!(self.poll_drain(cx))?;
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn note_blocked<T>(&mut self, poll: Poll<T>) -> Poll<T> {
@@ -2462,6 +2475,8 @@ pub struct ClientWs<S> {
     /// Pre-masked control frames (heartbeat Ping, Close) waiting to flush.
     ctrl: Vec<u8>,
     ctrl_pos: usize,
+    /// Control frame bytes were written to `inner` and still need `poll_flush`.
+    ctrl_flush_pending: bool,
     /// Pooled 64 KiB write buffer holding one complete masked frame being drained.
     wbuf: Vec<u8>,
     wpos: usize,
@@ -2531,6 +2546,7 @@ impl<S> ClientWs<S> {
             pong: None,
             ctrl: Vec::new(),
             ctrl_pos: 0,
+            ctrl_flush_pending: false,
             wbuf: Vec::new(),
             wpos: 0,
             write_blocked: false,
@@ -2756,16 +2772,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
     /// Drains the current buffered frame and any queued control frames.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain_wbuf(cx))?;
-        let mut wrote = false;
         if let Some(pong) = self.pong.take() {
             let mask = next_client_mask()?;
             let mut frame = [0u8; 131];
             let len = write_masked_control(&mut frame, 0xA, &pong, mask);
             let frame = &frame[..len];
             match Pin::new(&mut self.inner).poll_write(cx, frame) {
-                Poll::Ready(Ok(n)) if n == frame.len() => wrote = true,
+                Poll::Ready(Ok(n)) if n >= frame.len() => self.ctrl_flush_pending = true,
                 Poll::Ready(Ok(0)) => return Poll::Ready(Err(io::ErrorKind::WriteZero.into())),
                 Poll::Ready(Ok(n)) => {
+                    self.ctrl_flush_pending = true;
                     self.ensure_write_buffer(frame.len() - n);
                     self.wbuf.extend_from_slice(&frame[n..]);
                     return self.poll_drain(cx);
@@ -2780,14 +2796,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         while self.ctrl_pos < self.ctrl.len() {
             let n = ready!(write_some(&mut self.inner, cx, &self.ctrl[self.ctrl_pos..]))?;
             self.ctrl_pos += n;
-            wrote = true;
+            self.ctrl_flush_pending = true;
         }
         if !self.ctrl.is_empty() {
             self.ctrl = Vec::new();
             self.ctrl_pos = 0;
         }
-        if wrote {
+        if self.ctrl_flush_pending {
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.ctrl_flush_pending = false;
         }
         Poll::Ready(Ok(()))
     }
@@ -2806,6 +2823,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
         if !self.write_blocked {
             ready!(self.poll_drain(cx))?;
             ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+            self.ctrl_flush_pending = false;
         }
         self.closing = false;
         self.eof = true;
@@ -3144,7 +3162,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
 
     fn poll_flush_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         ready!(self.poll_drain(cx))?;
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn poll_close_frames(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -3155,7 +3175,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ClientWs<S> {
             self.queue_control(0x8, &[])?;
             ready!(self.poll_drain(cx))?;
         }
-        Pin::new(&mut self.inner).poll_flush(cx)
+        ready!(Pin::new(&mut self.inner).poll_flush(cx))?;
+        self.ctrl_flush_pending = false;
+        Poll::Ready(Ok(()))
     }
 
     fn note_blocked<T>(&mut self, poll: Poll<T>) -> Poll<T> {
@@ -3658,7 +3680,7 @@ mod server_tests {
     }
 
     /// One client frame on the wire.
-    fn client_frame(fin: bool, opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
+    pub(super) fn client_frame(fin: bool, opcode: u8, payload: &[u8], mask: [u8; 4]) -> Vec<u8> {
         let mut out = vec![(u8::from(fin) << 7) | opcode];
         let len = payload.len();
         if len < 126 {
@@ -5230,5 +5252,249 @@ mod client_tests {
         assert_eq!(server.write(b"abc").await.unwrap(), 3);
         assert_eq!(server.held_capacity(), 0);
         assert_eq!(WRITE_POOL.with(|pool| pool.borrow().len()), 0);
+    }
+
+    struct BufferedFlushState {
+        input: Vec<u8>,
+        rpos: usize,
+        staged: Vec<u8>,
+        flushed: Vec<u8>,
+        max_write: usize,
+        allow_flush: bool,
+        flush_calls: usize,
+    }
+
+    struct BufferedFlushIo(std::sync::Arc<std::sync::Mutex<BufferedFlushState>>);
+
+    impl BufferedFlushIo {
+        fn new(
+            input: Vec<u8>,
+            max_write: usize,
+            allow_flush: bool,
+        ) -> (Self, std::sync::Arc<std::sync::Mutex<BufferedFlushState>>) {
+            let state = std::sync::Arc::new(std::sync::Mutex::new(BufferedFlushState {
+                input,
+                rpos: 0,
+                staged: Vec::new(),
+                flushed: Vec::new(),
+                max_write,
+                allow_flush,
+                flush_calls: 0,
+            }));
+            (Self(state.clone()), state)
+        }
+    }
+
+    impl AsyncRead for BufferedFlushIo {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            if state.rpos < state.input.len() {
+                let take = (state.input.len() - state.rpos).min(buf.remaining());
+                let start = state.rpos;
+                buf.put_slice(&state.input[start..start + take]);
+                state.rpos += take;
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    impl AsyncWrite for BufferedFlushIo {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let mut state = self.0.lock().unwrap();
+            let take = bytes.len().min(state.max_write);
+            state.staged.extend_from_slice(&bytes[..take]);
+            Poll::Ready(Ok(take))
+        }
+
+        fn is_write_vectored(&self) -> bool {
+            false
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            let mut state = self.0.lock().unwrap();
+            state.flush_calls += 1;
+            if !state.allow_flush {
+                return Poll::Pending;
+            }
+            let staged = std::mem::take(&mut state.staged);
+            state.flushed.extend_from_slice(&staged);
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn server_ws_retries_pending_control_flush_and_flushes_partial_pong() {
+        // 1. Pong accepted by poll_write, poll_flush returns Pending, retried on next poll.
+        let ping = super::server_tests::client_frame(true, 0x9, b"ping", [1, 2, 3, 4]);
+        let (io, state) = BufferedFlushIo::new(ping, usize::MAX, false);
+        let mut server = ServerWs::new(io, Bytes::new(), 0);
+        let mut buf = [0u8; 16];
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged, b"\x8A\x04ping");
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(server.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed, b"\x8A\x04ping");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!server.ctrl_flush_pending);
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        assert_eq!(state.lock().unwrap().flush_calls, 2);
+
+        // 2. Partial Pong write spills into `spill`, recurses, and still flushes.
+        let ping2 = super::server_tests::client_frame(true, 0x9, b"hello", [5, 6, 7, 8]);
+        let (io, state) = BufferedFlushIo::new(ping2, 2, false);
+        let mut server = ServerWs::new(io, Bytes::new(), 0);
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged, b"\x8A\x05hello");
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(server.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed, b"\x8A\x05hello");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!server.ctrl_flush_pending);
+
+        // 3. Heartbeat Ping (`ctrl`) accepted by poll_write, poll_flush returns Pending, retried.
+        let (io, state) = BufferedFlushIo::new(Vec::new(), usize::MAX, false);
+        let mut server = ServerWs::new(io, Bytes::new(), 5);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged, b"\x89\x00");
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(server.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(server.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed, b"\x89\x00");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!server.ctrl_flush_pending);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn client_ws_retries_pending_control_flush_and_flushes_partial_pong() {
+        // 1. Masked Pong accepted by poll_write, poll_flush returns Pending, retried on next poll.
+        let ping = server_frame(true, 0x9, b"ping");
+        let (io, state) = BufferedFlushIo::new(ping, usize::MAX, false);
+        let mut client = ClientWs::new(io, Vec::new(), 0);
+        let mut buf = [0u8; 16];
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged.len(), 10);
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(client.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed.len(), 10);
+            assert_eq!(st.flushed[0], 0x8A);
+            assert_eq!(st.flushed[1], 0x80 | 4);
+            let mut payload = st.flushed[6..10].to_vec();
+            unmask(&mut payload, st.flushed[2..6].try_into().unwrap(), 0);
+            assert_eq!(payload, b"ping");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!client.ctrl_flush_pending);
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        assert_eq!(state.lock().unwrap().flush_calls, 2);
+
+        // 2. Partial Pong write spills into `wbuf`, recurses, and still flushes.
+        let ping2 = server_frame(true, 0x9, b"hello");
+        let (io, state) = BufferedFlushIo::new(ping2, 3, false);
+        let mut client = ClientWs::new(io, Vec::new(), 0);
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged.len(), 11);
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(client.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed.len(), 11);
+            assert_eq!(st.flushed[0], 0x8A);
+            assert_eq!(st.flushed[1], 0x80 | 5);
+            let mut payload = st.flushed[6..11].to_vec();
+            unmask(&mut payload, st.flushed[2..6].try_into().unwrap(), 0);
+            assert_eq!(payload, b"hello");
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!client.ctrl_flush_pending);
+
+        // 3. Heartbeat Ping (`ctrl`) accepted by poll_write, poll_flush returns Pending, retried.
+        let (io, state) = BufferedFlushIo::new(Vec::new(), usize::MAX, false);
+        let mut client = ClientWs::new(io, Vec::new(), 5);
+        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert_eq!(st.staged.len(), 6);
+            assert!(st.flushed.is_empty());
+            assert_eq!(st.flush_calls, 1);
+        }
+        assert!(client.ctrl_flush_pending);
+
+        state.lock().unwrap().allow_flush = true;
+        assert!(futures_util::poll!(std::pin::pin!(client.read(&mut buf))).is_pending());
+        {
+            let st = state.lock().unwrap();
+            assert!(st.staged.is_empty());
+            assert_eq!(st.flushed.len(), 6);
+            assert_eq!(st.flushed[0], 0x89);
+            assert_eq!(st.flushed[1], 0x80);
+            assert_eq!(st.flush_calls, 2);
+        }
+        assert!(!client.ctrl_flush_pending);
     }
 }
