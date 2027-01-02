@@ -1,11 +1,14 @@
+use std::fmt;
 use std::future::Future;
+use std::hash::{Hash, Hasher};
 use std::mem::MaybeUninit;
 use std::net::IpAddr;
+use std::ops::Deref;
 use std::sync::OnceLock;
 use std::task::Poll;
 use std::time::Duration;
 
-use rustls::quic::{DirectionalKeys, Side, Suite, Version};
+use aws_lc_rs::{aead, hkdf, hmac};
 use serde::{Deserialize, Deserializer, de::Error as _};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -48,10 +51,133 @@ pub struct Sniffing {
     metadata_only: bool,
 }
 
+const SNIFF_DOMAIN_INLINE_CAP: usize = 63;
+
+#[derive(Clone)]
+enum SniffDomainRepr {
+    Inline {
+        len: u8,
+        buf: [u8; SNIFF_DOMAIN_INLINE_CAP],
+    },
+    Heap(Box<str>),
+}
+
+/// Compact sniffed hostname storing hostnames up to 63 bytes inline without
+/// heap allocation, falling back to `Box<str>` for longer domains.
+#[derive(Clone)]
+pub struct SniffDomain(SniffDomainRepr);
+
+impl SniffDomain {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match &self.0 {
+            SniffDomainRepr::Inline { len, buf } => {
+                // SAFETY: `SniffDomain` is only constructed from valid UTF-8
+                // strings (validated ASCII in `normalize`, or `&str`/`String`
+                // in `From`), and `usize::from(*len) <= SNIFF_DOMAIN_INLINE_CAP`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) }
+            }
+            SniffDomainRepr::Heap(s) => s,
+        }
+    }
+}
+
+impl Deref for SniffDomain {
+    type Target = str;
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for SniffDomain {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for SniffDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for SniffDomain {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl PartialEq for SniffDomain {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for SniffDomain {}
+
+impl Hash for SniffDomain {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl PartialEq<str> for SniffDomain {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for SniffDomain {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for SniffDomain {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl From<&str> for SniffDomain {
+    #[inline]
+    fn from(s: &str) -> Self {
+        if s.len() <= SNIFF_DOMAIN_INLINE_CAP {
+            let mut buf = [0u8; SNIFF_DOMAIN_INLINE_CAP];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self(SniffDomainRepr::Inline {
+                len: s.len() as u8,
+                buf,
+            })
+        } else {
+            Self(SniffDomainRepr::Heap(s.into()))
+        }
+    }
+}
+
+impl From<String> for SniffDomain {
+    #[inline]
+    fn from(s: String) -> Self {
+        if s.len() <= SNIFF_DOMAIN_INLINE_CAP {
+            Self::from(s.as_str())
+        } else {
+            Self(SniffDomainRepr::Heap(s.into_boxed_str()))
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Detected {
     pub protocol: &'static str,
-    pub domain: Option<String>,
+    pub domain: Option<SniffDomain>,
 }
 
 /// As Xray (infra/conf/xray.go): case-insensitive, `https`/`ssl` mean `tls`,
@@ -187,13 +313,17 @@ impl Sniffing {
         Ok((prefix, Detected::default()))
     }
 
+    #[inline]
     pub(crate) fn udp_bittorrent(&self, packet: &[u8]) -> bool {
-        self.enabled
-            && !self.metadata_only
-            && (utp(packet)
-                || dht(packet)
-                || udp_tracker(packet)
-                || packet.starts_with(b"BT-SEARCH * HTTP/1.1\r\n"))
+        if !self.enabled || self.metadata_only || packet.len() < 16 {
+            return false;
+        }
+        match packet[0] {
+            0x01 | 0x41 | b'd' | b'B' | 0x00 => udp_bittorrent_slow(packet),
+            _ => {
+                packet.len() >= 98 && packet[8..12] == [0, 0, 0, 1] && udp_tracker_announce(packet)
+            }
+        }
     }
 
     pub fn udp_quic(&self, packet: &[u8]) -> (Detected, Option<QuicProbe>) {
@@ -500,20 +630,8 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                 Some(Detected::default())
             }
         }
-        b'G' | b'P' | b'H' | b'O' | b'D' | b'C' | b'T' => {
-            const METHODS: &[&[u8]] = &[
-                b"GET ",
-                b"POST ",
-                b"PUT ",
-                b"PATCH ",
-                b"HEAD ",
-                b"OPTIONS ",
-                b"DELETE ",
-                b"CONNECT ",
-                b"TRACE ",
-                b"PRI ",
-            ];
-            if METHODS.iter().any(|method| bytes.starts_with(method)) {
+        b'G' | b'P' | b'H' | b'O' | b'D' | b'C' | b'T' => match match_http_method(first, bytes) {
+            HttpMethodMatch::Matched => {
                 // Scan headers forward from byte 0, stopping immediately at the first
                 // complete `Host:` header line or empty header terminator line (`\r\n`/`\n`).
                 let first_nl = bytes.iter().position(|&b| b == b'\n')?;
@@ -555,12 +673,10 @@ fn tcp_protocol(bytes: &[u8]) -> Option<Detected> {
                     "http"
                 };
                 Some(Detected { protocol, domain })
-            } else if METHODS.iter().any(|method| method.starts_with(bytes)) {
-                None
-            } else {
-                Some(Detected::default())
             }
-        }
+            HttpMethodMatch::Incomplete => None,
+            HttpMethodMatch::None => Some(Detected::default()),
+        },
         _ => Some(Detected::default()),
     }
 }
@@ -584,14 +700,75 @@ fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-fn normalize(domain: &str) -> Option<String> {
+enum HttpMethodMatch {
+    Matched,
+    Incomplete,
+    None,
+}
+
+#[inline]
+fn match_http_method(first: u8, bytes: &[u8]) -> HttpMethodMatch {
+    #[inline]
+    fn check_one(bytes: &[u8], method: &[u8]) -> HttpMethodMatch {
+        if bytes.starts_with(method) {
+            HttpMethodMatch::Matched
+        } else if method.starts_with(bytes) {
+            HttpMethodMatch::Incomplete
+        } else {
+            HttpMethodMatch::None
+        }
+    }
+    match first {
+        b'G' => check_one(bytes, b"GET "),
+        b'P' => {
+            const P_METHODS: &[&[u8]] = &[b"POST ", b"PUT ", b"PATCH ", b"PRI "];
+            if P_METHODS.iter().any(|m| bytes.starts_with(m)) {
+                HttpMethodMatch::Matched
+            } else if P_METHODS.iter().any(|m| m.starts_with(bytes)) {
+                HttpMethodMatch::Incomplete
+            } else {
+                HttpMethodMatch::None
+            }
+        }
+        b'H' => check_one(bytes, b"HEAD "),
+        b'O' => check_one(bytes, b"OPTIONS "),
+        b'D' => check_one(bytes, b"DELETE "),
+        b'C' => check_one(bytes, b"CONNECT "),
+        b'T' => check_one(bytes, b"TRACE "),
+        _ => HttpMethodMatch::None,
+    }
+}
+
+fn normalize(domain: &str) -> Option<SniffDomain> {
     let name = domain.trim_end_matches('.');
-    (!name.is_empty()
-        && name.len() <= 253
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')))
-    .then(|| name.to_ascii_lowercase())
+    let len = name.len();
+    if len == 0 || len > 253 {
+        return None;
+    }
+    if len <= SNIFF_DOMAIN_INLINE_CAP {
+        let mut buf = [0u8; SNIFF_DOMAIN_INLINE_CAP];
+        for (dst, &byte) in buf.iter_mut().zip(name.as_bytes()) {
+            if !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')) {
+                return None;
+            }
+            *dst = byte.to_ascii_lowercase();
+        }
+        Some(SniffDomain(SniffDomainRepr::Inline {
+            len: len as u8,
+            buf,
+        }))
+    } else {
+        let mut out = Vec::with_capacity(len);
+        for &byte in name.as_bytes() {
+            if !(byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_')) {
+                return None;
+            }
+            out.push(byte.to_ascii_lowercase());
+        }
+        // SAFETY: every byte pushed above was validated as ASCII.
+        let s = unsafe { String::from_utf8_unchecked(out) };
+        Some(SniffDomain(SniffDomainRepr::Heap(s.into_boxed_str())))
+    }
 }
 
 /// BEP 3 uses 20 raw octets for both identifiers, not 20 URL characters.
@@ -645,9 +822,23 @@ fn is_http_bittorrent_tracker(request_line: &str) -> bool {
         let Some((name, value)) = param.split_once('=') else {
             continue;
         };
-        let decoded = percent_encoding::percent_decode(name.as_bytes());
-        hash |= decoded.clone().eq(b"info_hash".iter().copied()) && tracker_id(value);
-        peer |= decoded.eq(b"peer_id".iter().copied()) && tracker_id(value);
+        if !name.as_bytes().contains(&b'%') {
+            if !hash && name == "info_hash" && tracker_id(value) {
+                hash = true;
+            } else if !peer && name == "peer_id" && tracker_id(value) {
+                peer = true;
+            }
+        } else {
+            let decoded = percent_encoding::percent_decode(name.as_bytes());
+            if !hash && decoded.clone().eq(b"info_hash".iter().copied()) && tracker_id(value) {
+                hash = true;
+            } else if !peer && decoded.eq(b"peer_id".iter().copied()) && tracker_id(value) {
+                peer = true;
+            }
+        }
+        if hash && peer {
+            return true;
+        }
     }
     hash && (peer
         || path
@@ -656,19 +847,21 @@ fn is_http_bittorrent_tracker(request_line: &str) -> bool {
             .is_some_and(|s| s.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("scrape"))))
 }
 
-/// Detects BEP-15 UDP BitTorrent tracker `connect` (action 0) and unambiguous
-/// `announce` (action 1 with Azureus-style peer_id) packets.
-fn udp_tracker(packet: &[u8]) -> bool {
+#[inline]
+fn udp_tracker_connect(packet: &[u8]) -> bool {
     const MAGIC: [u8; 8] = [0x00, 0x00, 0x04, 0x17, 0x27, 0x10, 0x19, 0x80];
-    if packet.len() >= 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0] {
-        return true;
-    }
+    packet.len() >= 16 && packet[..8] == MAGIC && packet[8..12] == [0, 0, 0, 0]
+}
+
+/// Detects BEP-15 UDP BitTorrent tracker `announce` (action 1 with Azureus-style peer_id) packets.
+#[inline(never)]
+fn udp_tracker_announce(packet: &[u8]) -> bool {
     // BEP-15 announce: 8-byte non-zero connection_id, action=1, 4-byte tx_id,
     // 20-byte info_hash, 20-byte peer_id (36..56), downloaded/left/uploaded (56..80),
     // event (80..84, 0..=3), ip (84..88), key (88..92), num_want (92..96), port (96..98).
     if packet.len() >= 98
-        && packet[..8] != [0; 8]
         && packet[8..12] == [0, 0, 0, 1]
+        && packet[..8] != [0; 8]
         && u32::from_be_bytes([packet[80], packet[81], packet[82], packet[83]]) <= 3
         && u16::from_be_bytes([packet[96], packet[97]]) != 0
     {
@@ -683,6 +876,26 @@ fn udp_tracker(packet: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[inline(never)]
+fn udp_bittorrent_slow(packet: &[u8]) -> bool {
+    let matched = match packet[0] {
+        0x01 | 0x41 => utp(packet),
+        b'd' => dht(packet),
+        b'B' => packet.starts_with(b"BT-SEARCH * HTTP/1.1\r\n"),
+        0x00 => udp_tracker_connect(packet),
+        _ => false,
+    };
+    matched || (packet.len() >= 98 && packet[8..12] == [0, 0, 0, 1] && udp_tracker_announce(packet))
+}
+
+/// Detects BEP-15 UDP BitTorrent tracker `connect` (action 0) and unambiguous
+/// `announce` (action 1 with Azureus-style peer_id) packets.
+#[cfg(test)]
+fn udp_tracker(packet: &[u8]) -> bool {
+    udp_tracker_connect(packet)
+        || (packet.len() >= 98 && packet[8..12] == [0, 0, 0, 1] && udp_tracker_announce(packet))
 }
 
 fn utp(data: &[u8]) -> bool {
@@ -1018,12 +1231,132 @@ const QUIC_MAX_CRYPTO: usize = 16 * 1024;
 const QUIC_BITSET_WORDS: usize = QUIC_MAX_CRYPTO / 64;
 const QUIC_STACK_PLAIN_LEN: usize = 1600;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuicVersion {
+    V1,
+    V2,
+}
+
+struct QuicIvLen;
+
+impl hkdf::KeyType for QuicIvLen {
+    #[inline]
+    fn len(&self) -> usize {
+        12
+    }
+}
+
 #[inline]
-fn quic_initial_suite() -> Option<Suite> {
-    static SUITE: OnceLock<Option<Suite>> = OnceLock::new();
-    *SUITE.get_or_init(|| {
-        Suite::try_from(rustls_aws_lc_rs::cipher_suite::TLS13_AES_128_GCM_SHA256).ok()
-    })
+fn quic_initial_salt_key(version: QuicVersion) -> &'static hmac::Key {
+    // RFC 9001 §5.2 (QUIC v1) and RFC 9369 §5.2 (QUIC v2) Initial salts.
+    // Precomputing the HMAC-SHA256 key once lets HKDF-Extract(salt, dcid)
+    // run with zero heap allocations.
+    const V1_SALT: [u8; 20] = [
+        0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c,
+        0xad, 0xcc, 0xbb, 0x7f, 0x0a,
+    ];
+    const V2_SALT: [u8; 20] = [
+        0x0d, 0xed, 0xe3, 0xde, 0xf7, 0x00, 0xa6, 0xdb, 0x81, 0x93, 0x81, 0xbe, 0x6e, 0x26, 0x9d,
+        0xcb, 0xf9, 0xbd, 0x2e, 0xd9,
+    ];
+    match version {
+        QuicVersion::V1 => {
+            static KEY: OnceLock<hmac::Key> = OnceLock::new();
+            KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &V1_SALT))
+        }
+        QuicVersion::V2 => {
+            static KEY: OnceLock<hmac::Key> = OnceLock::new();
+            KEY.get_or_init(|| hmac::Key::new(hmac::HMAC_SHA256, &V2_SALT))
+        }
+    }
+}
+
+/// Client-only QUIC Initial header & packet protection keys (AES-128-GCM + AES-128-ECB HP).
+/// Derives only `"client in"` (skipping server keys) with zero heap allocations.
+struct QuicInitialKeys {
+    header: aead::quic::HeaderProtectionKey,
+    packet: aead::LessSafeKey,
+    iv: [u8; 12],
+}
+
+impl QuicInitialKeys {
+    fn derive(dcid: &[u8], version: QuicVersion) -> Option<Self> {
+        // Pre-encoded RFC 8446 §7.1 HkdfLabel structures with empty context:
+        //   uint16 length || uint8 label_len || "tls13 " || label || uint8(0)
+        const CLIENT_IN_INFO: &[u8] = b"\x00\x20\x0ftls13 client in\x00";
+        const V1_KEY_INFO: &[u8] = b"\x00\x10\x0etls13 quic key\x00";
+        const V1_IV_INFO: &[u8] = b"\x00\x0c\x0dtls13 quic iv\x00";
+        const V1_HP_INFO: &[u8] = b"\x00\x10\x0dtls13 quic hp\x00";
+        const V2_KEY_INFO: &[u8] = b"\x00\x10\x10tls13 quicv2 key\x00";
+        const V2_IV_INFO: &[u8] = b"\x00\x0c\x0ftls13 quicv2 iv\x00";
+        const V2_HP_INFO: &[u8] = b"\x00\x10\x0ftls13 quicv2 hp\x00";
+
+        let initial_secret = hmac::sign(quic_initial_salt_key(version), dcid);
+        let initial_prk = hkdf::Prk::new_less_safe(hkdf::HKDF_SHA256, initial_secret.as_ref());
+        let client_prk = hkdf::Prk::from(
+            initial_prk
+                .expand(&[CLIENT_IN_INFO], hkdf::HKDF_SHA256)
+                .ok()?,
+        );
+
+        let (key_info, iv_info, hp_info) = match version {
+            QuicVersion::V1 => (V1_KEY_INFO, V1_IV_INFO, V1_HP_INFO),
+            QuicVersion::V2 => (V2_KEY_INFO, V2_IV_INFO, V2_HP_INFO),
+        };
+
+        let unbound =
+            aead::UnboundKey::from(client_prk.expand(&[key_info], &aead::AES_128_GCM).ok()?);
+        let mut iv = [0u8; 12];
+        client_prk
+            .expand(&[iv_info], QuicIvLen)
+            .ok()?
+            .fill(&mut iv)
+            .ok()?;
+        let header = aead::quic::HeaderProtectionKey::from(
+            client_prk.expand(&[hp_info], &aead::quic::AES_128).ok()?,
+        );
+
+        Some(Self {
+            header,
+            packet: aead::LessSafeKey::new(unbound),
+            iv,
+        })
+    }
+
+    #[inline]
+    fn unprotect_header(&self, sample: &[u8], first: &mut u8, pn: &mut [u8; 4]) -> Option<usize> {
+        let mask = self.header.new_mask(sample).ok()?;
+        // Long header (Initial): unmask low 4 bits of first byte (RFC 9001 §5.4.1).
+        *first ^= mask[0] & 0x0f;
+        let number_len = usize::from(*first & 0x03) + 1;
+        for i in 0..number_len {
+            pn[i] ^= mask[1 + i];
+        }
+        Some(number_len)
+    }
+
+    #[inline]
+    fn decrypt_payload(
+        &self,
+        packet_number: u64,
+        header: &[u8],
+        in_out: &mut [u8],
+    ) -> Option<usize> {
+        let mut nonce = self.iv;
+        let pn_bytes = packet_number.to_be_bytes();
+        for i in 0..8 {
+            nonce[4 + i] ^= pn_bytes[i];
+        }
+        let plain = self
+            .packet
+            .open_in_place(
+                aead::Nonce::assume_unique_for_key(nonce),
+                aead::Aad::from(header),
+                in_out,
+            )
+            .ok()?;
+        Some(plain.len())
+    }
 }
 
 /// Fast 5-byte QUIC v1 / v2 Initial long-header check to reject non-QUIC UDP
@@ -1047,10 +1380,13 @@ unsafe fn assume_init_prefix<const N: usize>(buf: &MaybeUninit<[u8; N]>, len: us
 pub struct QuicProbe {
     id: [u8; 20],
     id_len: u8,
-    cached_keys: Option<(Version, DirectionalKeys)>,
+    cached_keys: Option<(QuicVersion, Box<QuicInitialKeys>)>,
     /// Stores reassembled raw CRYPTO handshake bytes starting at offset 0.
     crypto: Vec<u8>,
+    /// Allocated lazily only when an out-of-order CRYPTO frame arrives (`offset > contiguous_len`).
     present: Option<Box<[u64; QUIC_BITSET_WORDS]>>,
+    /// Number of contiguous CRYPTO bytes received starting from offset 0.
+    contiguous_len: usize,
     max_end: usize,
 }
 
@@ -1062,6 +1398,7 @@ impl Default for QuicProbe {
             cached_keys: None,
             crypto: Vec::new(),
             present: None,
+            contiguous_len: 0,
             max_end: 0,
         }
     }
@@ -1112,8 +1449,9 @@ impl QuicProbe {
         let mut matched = false;
         let mut plain_stack = MaybeUninit::<[u8; QUIC_STACK_PLAIN_LEN]>::uninit();
         let mut plain_heap = Vec::new();
+        let mut stack_keys: Option<(QuicVersion, QuicInitialKeys)> = None;
         while let Some((rest, plain_len, used_heap)) =
-            self.decrypt_initial(packets, &mut plain_stack, &mut plain_heap)
+            self.decrypt_initial(packets, &mut plain_stack, &mut plain_heap, &mut stack_keys)
         {
             packets = rest;
             matched = true;
@@ -1138,18 +1476,30 @@ impl QuicProbe {
         if !matched {
             return None;
         }
-        let contiguous = self
-            .present
-            .as_deref()
-            .map_or(0, |bits| contiguous_present(bits, self.max_end));
-        let domain = if contiguous > 0 {
-            match scan_client_hello_sni(&self.crypto[..contiguous]) {
-                ClientHelloSni::Complete(sni) => sni.and_then(normalize),
-                ClientHelloSni::Incomplete | ClientHelloSni::Invalid => None,
+        let contiguous = self.contiguous_len;
+        let domain = if contiguous >= 4 && self.crypto[0] == 0x01 {
+            let hs_len = ((self.crypto[1] as usize) << 16)
+                | ((self.crypto[2] as usize) << 8)
+                | (self.crypto[3] as usize);
+            let total_len = hs_len + 4;
+            if (34..=SNIFF_LIMIT).contains(&hs_len) && contiguous >= total_len {
+                match scan_client_hello_sni(&self.crypto[..total_len]) {
+                    ClientHelloSni::Complete(sni) => sni.and_then(normalize),
+                    ClientHelloSni::Incomplete | ClientHelloSni::Invalid => None,
+                }
+            } else {
+                None
             }
         } else {
             None
         };
+        // Only box freshly-derived Initial keys when reassembly must continue across
+        // subsequent datagrams; single-datagram Initials keep keys purely on the stack.
+        if domain.is_none()
+            && let Some((version, keys)) = stack_keys
+        {
+            self.cached_keys = Some((version, Box::new(keys)));
+        }
         Some(Detected {
             protocol: "quic",
             domain,
@@ -1161,13 +1511,14 @@ impl QuicProbe {
         datagram: &'a [u8],
         plain_stack: &mut MaybeUninit<[u8; QUIC_STACK_PLAIN_LEN]>,
         plain_heap: &mut Vec<u8>,
+        stack_keys: &mut Option<(QuicVersion, QuicInitialKeys)>,
     ) -> Option<(&'a [u8], usize, bool)> {
         let mut input = datagram;
         let first = take(&mut input, 1)?[0];
         let version = u32::from_be_bytes(take(&mut input, 4)?.try_into().ok()?);
         let version = match (version, first & 0xf0) {
-            (1, 0xc0) => Version::V1,
-            (0x6b3343cf, 0xd0) => Version::V2,
+            (1, 0xc0) => QuicVersion::V1,
+            (0x6b3343cf, 0xd0) => QuicVersion::V2,
             _ => return None,
         };
         let dcid = prefixed(&mut input)?;
@@ -1180,33 +1531,32 @@ impl QuicProbe {
         let token_len = varint(&mut input)?;
         take(&mut input, token_len)?;
         let packet_len = varint(&mut input)?;
-        if packet_len < 4 {
+        // Validate packet & header-protection sample bounds before deriving keys:
+        // packet_len covers >=1 PN byte + 16-byte AEAD tag; sample occupies input[4..20].
+        if packet_len < 17 || input.len() < 20 || input.len() < packet_len {
             return None;
         }
         let pn_offset = datagram.len() - input.len();
-        let can_reuse = self.id_len != 0
+        let mut fresh_keys = None;
+        let keys: &QuicInitialKeys = if self.id_len != 0
             && self
                 .cached_keys
                 .as_ref()
-                .is_some_and(|(v, _)| *v == version);
-        let mut fresh_keys = None;
-        let keys: &DirectionalKeys = if can_reuse {
+                .is_some_and(|(v, _)| *v == version)
+        {
             &self.cached_keys.as_ref().unwrap().1
+        } else if self.id_len != 0 && stack_keys.as_ref().is_some_and(|(v, _)| *v == version) {
+            &stack_keys.as_ref().unwrap().1
         } else {
-            let suite = quic_initial_suite()?;
-            fresh_keys.insert(suite.keys(dcid, Side::Server, version).remote)
+            fresh_keys.insert(QuicInitialKeys::derive(dcid, version)?)
         };
         let mut number = [0u8; 4];
-        number.copy_from_slice(input.get(..4)?);
+        number.copy_from_slice(&input[..4]);
         let mut first = first;
-        keys.header
-            .decrypt_in_place(
-                input.get(4..4 + keys.header.sample_len())?,
-                &mut first,
-                &mut number,
-            )
-            .ok()?;
-        let number_len = usize::from(first & 3) + 1;
+        let number_len = keys.unprotect_header(&input[4..20], &mut first, &mut number)?;
+        if packet_len < number_len + 16 {
+            return None;
+        }
         let header_len = pn_offset + number_len;
         let mut header_stack = [0u8; 128];
         let mut header_heap;
@@ -1225,7 +1575,7 @@ impl QuicProbe {
         let packet_number = number[..number_len]
             .iter()
             .fold(0, |n, byte| (n << 8) | u64::from(*byte));
-        let payload = input.get(number_len..packet_len)?;
+        let payload = &input[number_len..packet_len];
         let (plain_len, used_heap) = if payload.len() <= QUIC_STACK_PLAIN_LEN {
             let ptr = plain_stack.as_mut_ptr().cast::<u8>();
             // SAFETY: `payload.len() <= QUIC_STACK_PLAIN_LEN`, `ptr` points to
@@ -1236,20 +1586,12 @@ impl QuicProbe {
                 std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr, payload.len());
                 std::slice::from_raw_parts_mut(ptr, payload.len())
             };
-            let len = keys
-                .packet
-                .decrypt_in_place(packet_number, header, buf, None)
-                .ok()?
-                .len();
+            let len = keys.decrypt_payload(packet_number, header, buf)?;
             (len, false)
         } else {
             plain_heap.clear();
             plain_heap.extend_from_slice(payload);
-            let len = keys
-                .packet
-                .decrypt_in_place(packet_number, header, plain_heap, None)
-                .ok()?
-                .len();
+            let len = keys.decrypt_payload(packet_number, header, plain_heap)?;
             (len, true)
         };
         if self.id_len == 0 {
@@ -1257,9 +1599,9 @@ impl QuicProbe {
             self.id_len = dcid.len() as u8;
         }
         if let Some(derived) = fresh_keys {
-            self.cached_keys = Some((version, derived));
+            *stack_keys = Some((version, derived));
         }
-        let mut rest = input.get(packet_len..)?;
+        let mut rest = &input[packet_len..];
         while rest.first() == Some(&0) {
             rest = &rest[1..];
         }
@@ -1292,19 +1634,52 @@ impl QuicProbe {
                         .checked_add(length)
                         .filter(|end| *end <= QUIC_MAX_CRYPTO)?;
                     let part = take(&mut plaintext, length)?;
+                    if length == 0 {
+                        continue;
+                    }
+                    if offset == 0 && length >= 4 && part[0] == 0x01 {
+                        let hs_len = ((part[1] as usize) << 16)
+                            | ((part[2] as usize) << 8)
+                            | (part[3] as usize);
+                        if (34..=SNIFF_LIMIT).contains(&hs_len) {
+                            let reserve_to = (hs_len + 4).min(QUIC_MAX_CRYPTO);
+                            if reserve_to > self.crypto.capacity() {
+                                self.crypto.reserve_exact(reserve_to - self.crypto.len());
+                            }
+                        }
+                    }
                     if self.crypto.len() < end {
                         self.crypto.resize(end, 0);
                     }
                     self.crypto[offset..end].copy_from_slice(part);
-                    let present = self.present.get_or_insert_with(|| {
-                        vec![0u64; QUIC_BITSET_WORDS]
+                    if let Some(present) = self.present.as_deref_mut() {
+                        set_present_bits(present, offset, end);
+                        if end > self.max_end {
+                            self.max_end = end;
+                        }
+                        if offset <= self.contiguous_len && end > self.contiguous_len {
+                            self.contiguous_len = contiguous_present(present, self.max_end);
+                        }
+                    } else if offset <= self.contiguous_len {
+                        if end > self.contiguous_len {
+                            self.contiguous_len = end;
+                        }
+                        if end > self.max_end {
+                            self.max_end = end;
+                        }
+                    } else {
+                        // First out-of-order CRYPTO frame: lazily allocate the 2 KiB bitset
+                        // and backfill the contiguous prefix already received at `0..contiguous_len`.
+                        let mut bits: Box<[u64; QUIC_BITSET_WORDS]> = vec![0u64; QUIC_BITSET_WORDS]
                             .into_boxed_slice()
                             .try_into()
-                            .expect("bitset length matches QUIC_BITSET_WORDS")
-                    });
-                    set_present_bits(present, offset, end);
-                    if end > self.max_end {
-                        self.max_end = end;
+                            .expect("bitset length matches QUIC_BITSET_WORDS");
+                        set_present_bits(&mut bits, 0, self.contiguous_len);
+                        set_present_bits(&mut bits, offset, end);
+                        self.present = Some(bits);
+                        if end > self.max_end {
+                            self.max_end = end;
+                        }
                     }
                 }
                 _ => break,
@@ -1316,7 +1691,7 @@ impl QuicProbe {
 
 /// Attempts to extract SNI directly from a single decrypted Initial packet whose
 /// CRYPTO frame starts at `offset == 0` without allocating a reassembly buffer.
-fn try_single_packet_sni(mut plaintext: &[u8]) -> Option<String> {
+fn try_single_packet_sni(mut plaintext: &[u8]) -> Option<SniffDomain> {
     while !plaintext.is_empty() {
         match varint(&mut plaintext)? {
             0 | 1 => {}
@@ -1355,6 +1730,7 @@ fn try_single_packet_sni(mut plaintext: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustls::quic::{Side, Suite, Version};
     use rustls::server::RealityClientHelloProbe;
     fn sniffing(value: serde_json::Value) -> Sniffing {
         serde_json::from_value(value).unwrap()
@@ -2488,5 +2864,102 @@ Host: localhost\nfirst_name=John";
         let det_no_ext = tcp_protocol(&no_ext).unwrap();
         assert_eq!(det_no_ext.protocol, "tls");
         assert_eq!(det_no_ext.domain, None);
+    }
+
+    #[test]
+    fn sniff_domain_inline_heap_and_traits() {
+        let short = normalize("Example.COM.").unwrap();
+        assert!(matches!(short.0, SniffDomainRepr::Inline { .. }));
+        assert_eq!(&*short, "example.com");
+        assert_eq!(short.as_ref(), "example.com");
+        assert_eq!(short, "example.com");
+        assert!(short == *"example.com");
+        assert_eq!(short, "example.com".to_string());
+        assert_eq!(format!("{short}"), "example.com");
+        assert_eq!(SniffDomain::from("example.com"), short);
+        assert_eq!(SniffDomain::from("example.com".to_string()), short);
+
+        // Exact 63-byte inline boundary vs 64-byte heap spillover.
+        let exact_63 = "A".repeat(63);
+        let dom_63 = normalize(&exact_63).unwrap();
+        assert!(matches!(dom_63.0, SniffDomainRepr::Inline { len: 63, .. }));
+        assert_eq!(dom_63.as_str(), "a".repeat(63));
+
+        let len_64 = format!("{}.com", "B".repeat(60));
+        assert_eq!(len_64.len(), 64);
+        let dom_64 = normalize(&len_64).unwrap();
+        assert!(matches!(dom_64.0, SniffDomainRepr::Heap(_)));
+        assert_eq!(dom_64.as_str(), len_64.to_ascii_lowercase());
+
+        // > 253 bytes or invalid characters rejected.
+        assert!(normalize(&"a".repeat(254)).is_none());
+        assert!(normalize("").is_none());
+        assert!(normalize("...").is_none());
+        assert!(normalize("bad host.com").is_none());
+        assert!(normalize("bad/host.com").is_none());
+    }
+
+    #[test]
+    fn udp_bittorrent_announce_matches_regardless_of_first_byte() {
+        let sniff = sniffing(serde_json::json!({"enabled": true}));
+        for first_byte in [0x00u8, 0x01, 0x41, b'd', b'B', 0x7f, 0xff] {
+            let mut announce = vec![0u8; 98];
+            announce[0] = first_byte;
+            announce[7] = 0x01; // non-zero connection_id even when first_byte == 0x00
+            announce[8..12].copy_from_slice(&1u32.to_be_bytes());
+            announce[36..44].copy_from_slice(b"-qB4520-");
+            announce[80..84].copy_from_slice(&2u32.to_be_bytes());
+            announce[96..98].copy_from_slice(&6881u16.to_be_bytes());
+            assert!(
+                sniff.udp_bittorrent(&announce),
+                "announce with first byte {first_byte:#x} must match"
+            );
+        }
+    }
+
+    #[test]
+    fn quic_probe_in_order_reassembly_skips_bitset_allocation() {
+        let config = Arc::new(
+            rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth()
+                .unwrap(),
+        );
+        let mut wire = Vec::new();
+        let _conn = config
+            .connect("inorder.example.com".try_into().unwrap())
+            .build(&mut wire)
+            .unwrap();
+        let hello = RealityClientHelloProbe::from_tls_records(&wire)
+            .unwrap()
+            .unwrap();
+        let bytes = hello.handshake();
+        let offset = bytes.len() / 2;
+        for version in [Version::V1, Version::V2] {
+            let mut probe = QuicProbe::default();
+            let head = initial(version, 0, 0, &bytes[..offset]);
+            let tail = initial(version, 1, offset, &bytes[offset..]);
+
+            let first = probe.push(&head).unwrap();
+            assert_eq!(first.protocol, "quic");
+            assert!(first.domain.is_none());
+            assert!(
+                probe.present.is_none(),
+                "in-order first packet must not allocate 2 KiB present bitset"
+            );
+            assert!(
+                probe.cached_keys.is_some(),
+                "incomplete multi-datagram probe should cache derived keys"
+            );
+            assert_eq!(probe.contiguous_len, offset);
+
+            let second = probe.push(&tail).unwrap();
+            assert_eq!(second.protocol, "quic");
+            assert_eq!(second.domain.as_deref(), Some("inorder.example.com"));
+            assert!(
+                probe.present.is_none(),
+                "in-order second packet must keep present bitset unallocated"
+            );
+        }
     }
 }
