@@ -45,9 +45,40 @@ struct RouteEntry {
     sender: Sender,
     meter: Meter,
     active: Arc<AtomicBool>,
+    /// Shared XUDP mux session `(outbound_tag, downlink_seq, last_observed_seq)`.
+    /// Tracks which mux session this route references and allows downlink
+    /// packets on the shared mux to refresh activity for all destinations
+    /// sharing it without consuming a single shared `AtomicBool`.
+    mux: Option<(Arc<str>, Arc<AtomicU64>, u64)>,
     abort: Option<tokio::task::AbortHandle>,
     published: bool,
     published_epoch: u64,
+}
+
+impl RouteEntry {
+    #[inline]
+    fn take_active(&mut self) -> bool {
+        let mut was_active = self.active.swap(false, Relaxed);
+        if let Some((_, seq, last_seq)) = &mut self.mux {
+            let cur = seq.load(Relaxed);
+            if cur != *last_seq {
+                *last_seq = cur;
+                was_active = true;
+            }
+        }
+        was_active
+    }
+
+    #[inline]
+    fn mux_tag(&self) -> Option<&str> {
+        self.mux.as_ref().map(|(tag, _, _)| tag.as_ref())
+    }
+}
+
+struct MuxSession {
+    sender: crate::mux::MuxUdpSender,
+    downlink_seq: Arc<AtomicU64>,
+    abort: tokio::task::AbortHandle,
 }
 
 struct MruRoute {
@@ -124,39 +155,73 @@ impl RouteTable {
         });
     }
 
-    /// Looks up `target` for sending, preferring non-BitTorrent routes over
-    /// BitTorrent routes (matching original lookup order) and promoting the hit
+    /// Looks up `target` for sending, prioritizing `torrent_sockets` when
+    /// `prefer_torrent` is true and `sockets` otherwise, and promoting the hit
     /// into the 1-entry MRU cache.
     #[inline]
-    fn get_for_send(&mut self, target: &Target) -> Option<(&mut RouteEntry, bool)> {
+    fn get_for_send_kind(
+        &mut self,
+        target: &Target,
+        prefer_torrent: bool,
+    ) -> Option<(&mut RouteEntry, bool)> {
         if let Some(mru) = self.mru.as_ref()
             && mru.target == *target
-            && (!mru.is_torrent || self.sockets.is_empty() || !self.sockets.contains_key(target))
+            && (mru.is_torrent == prefer_torrent
+                || if prefer_torrent {
+                    self.torrent_sockets.is_empty() || !self.torrent_sockets.contains_key(target)
+                } else {
+                    self.sockets.is_empty() || !self.sockets.contains_key(target)
+                })
         {
             let mru = self.mru.as_mut().unwrap();
             return Some((&mut mru.entry, mru.is_torrent));
         }
-        if let Some(entry) = self.sockets.remove(target) {
-            self.evict_mru();
-            self.mru = Some(MruRoute {
-                target: target.clone(),
-                entry,
-                is_torrent: false,
-            });
-            let mru = self.mru.as_mut().unwrap();
-            return Some((&mut mru.entry, false));
-        }
-        if let Some(entry) = self.torrent_sockets.remove(target) {
-            self.evict_mru();
-            self.mru = Some(MruRoute {
-                target: target.clone(),
-                entry,
-                is_torrent: true,
-            });
-            let mru = self.mru.as_mut().unwrap();
-            return Some((&mut mru.entry, true));
+        let order = if prefer_torrent {
+            [true, false]
+        } else {
+            [false, true]
+        };
+        for is_torrent in order {
+            let map = if is_torrent {
+                &mut self.torrent_sockets
+            } else {
+                &mut self.sockets
+            };
+            if let Some(entry) = map.remove(target) {
+                self.evict_mru();
+                self.mru = Some(MruRoute {
+                    target: target.clone(),
+                    entry,
+                    is_torrent,
+                });
+                let mru = self.mru.as_mut().unwrap();
+                return Some((&mut mru.entry, is_torrent));
+            }
         }
         None
+    }
+
+    /// Looks up `target` for sending, preferring non-BitTorrent routes over
+    /// BitTorrent routes and promoting the hit into the 1-entry MRU cache.
+    #[cfg(test)]
+    #[inline]
+    fn get_for_send(&mut self, target: &Target) -> Option<(&mut RouteEntry, bool)> {
+        self.get_for_send_kind(target, false)
+    }
+
+    fn has_mux_tag(&self, tag: &str) -> bool {
+        if self
+            .mru
+            .as_ref()
+            .is_some_and(|m| m.entry.mux_tag() == Some(tag))
+        {
+            return true;
+        }
+        self.sockets.values().any(|e| e.mux_tag() == Some(tag))
+            || self
+                .torrent_sockets
+                .values()
+                .any(|e| e.mux_tag() == Some(tag))
     }
 
     fn get_mut_in_table(&mut self, target: &Target, is_torrent: bool) -> Option<&mut RouteEntry> {
@@ -229,8 +294,8 @@ impl RouteTable {
     }
 
     fn sweep_idle(&mut self, direct: Option<&Direct>) {
-        if let Some(mru) = self.mru.as_ref()
-            && !mru.entry.active.swap(false, Relaxed)
+        if let Some(mru) = self.mru.as_mut()
+            && !mru.entry.take_active()
         {
             let mru = self.mru.take().unwrap();
             if let Some(abort) = mru.entry.abort {
@@ -242,7 +307,7 @@ impl RouteTable {
         }
         let sweep = |routes: &mut crate::quic::FastIntMap<Target, RouteEntry>| {
             routes.retain(|target, entry| {
-                if entry.active.swap(false, Relaxed) {
+                if entry.take_active() {
                     true
                 } else {
                     if let Some(abort) = &entry.abort {
@@ -970,6 +1035,20 @@ async fn send_batch_to(
     (offset, total_bytes, None)
 }
 
+fn sweep_mux_sessions(
+    routes: &RouteTable,
+    mux_sessions: &mut crate::quic::FastIntMap<Arc<str>, MuxSession>,
+) {
+    mux_sessions.retain(|tag, session| {
+        if routes.has_mux_tag(tag) && !session.sender.is_closed() {
+            true
+        } else {
+            session.abort.abort();
+            false
+        }
+    });
+}
+
 async fn relay_packets_inner(
     packets: &mut mpsc::Receiver<Packet>,
     sender: Replies,
@@ -977,10 +1056,7 @@ async fn relay_packets_inner(
     direct: Option<&Direct>,
 ) -> Result<()> {
     let mut routes = RouteTable::default();
-    let mut mux_sessions = crate::quic::FastIntMap::<
-        Arc<str>,
-        (crate::mux::MuxUdpSender, tokio::task::AbortHandle),
-    >::default();
+    let mut mux_sessions = crate::quic::FastIntMap::<Arc<str>, MuxSession>::default();
     let mut pending = crate::quic::FastIntMap::<Target, PendingQuic>::default();
     let mut receivers = JoinSet::new();
     let mut cleanup = tokio::time::interval(Duration::from_secs(60));
@@ -1042,8 +1118,9 @@ async fn relay_packets_inner(
                 .map(|(target, entry)| (target.clone(), entry.deadline));
             tokio::select! {
                 _ = receivers.join_next(), if !receivers.is_empty() => continue,
-                _ = cleanup.tick(), if !routes.is_empty() => {
+                _ = cleanup.tick(), if !routes.is_empty() || !mux_sessions.is_empty() => {
                     routes.sweep_idle(direct);
+                    sweep_mux_sessions(&routes, &mut mux_sessions);
                     continue;
                 }
                 _ = async {
@@ -1163,15 +1240,20 @@ async fn relay_packets_inner(
         }
         if failed {
             routes.remove_in_table(&target, is_torrent);
+            sweep_mux_sessions(&routes, &mut mux_sessions);
             if let Some(direct) = direct {
                 direct.forget(Some(&target));
             }
-        } else if let Some(direct) = direct
-            && let Some(entry) = routes.get_mut_in_table(&target, is_torrent)
-        {
-            // Only now: the frames held back while the route opened must
-            // not be overtaken.
-            direct.publish(&target, entry);
+        } else if let Some(direct) = direct {
+            if routes.contains(&target, !is_torrent) {
+                // Both non-BT and BT routes coexist for this target; do not
+                // publish a single ambiguous direct shortcut.
+                direct.forget(Some(&target));
+            } else if let Some(entry) = routes.get_mut_in_table(&target, is_torrent) {
+                // Only now: the frames held back while the route opened must
+                // not be overtaken.
+                direct.publish(&target, entry);
+            }
         }
     }
 }
@@ -1198,10 +1280,13 @@ async fn drain_burst(
     let mut stream_dirty = false;
     while *burst_pos < burst.len() {
         let pos = *burst_pos;
-        if let Some((entry, is_torrent)) = routes.get_for_send(&burst[pos].target) {
+        let is_bt = sniff_udp && ctx.sniffing.udp_bittorrent(&burst[pos].data);
+        let has_both =
+            routes.contains(&burst[pos].target, false) && routes.contains(&burst[pos].target, true);
+        if let Some((entry, is_torrent)) = routes.get_for_send_kind(&burst[pos].target, is_bt) {
             // Do not let an established non-BT route permanently exempt
             // subsequent BitTorrent/DHT/uTP packets sent to the same target.
-            if !is_torrent && sniff_udp && ctx.sniffing.udp_bittorrent(&burst[pos].data) {
+            if !is_torrent && is_bt {
                 let pkt = burst.remove(pos);
                 *taken += 1;
                 unrouted = Some(pkt);
@@ -1217,7 +1302,8 @@ async fn drain_burst(
                     if cand.target != *first_target {
                         break;
                     }
-                    if !is_torrent && sniff_udp && ctx.sniffing.udp_bittorrent(&cand.data) {
+                    let cand_bt = sniff_udp && ctx.sniffing.udp_bittorrent(&cand.data);
+                    if (!is_torrent && cand_bt) || (is_torrent && !cand_bt && has_both) {
                         break;
                     }
                     run_len += 1;
@@ -1243,6 +1329,7 @@ async fn drain_burst(
                         *taken += consumed;
                     } else {
                         if let Some(direct) = direct
+                            && !has_both
                             && (!entry.published || entry.published_epoch != direct.epoch())
                         {
                             let t = burst[pos].target.clone();
@@ -1263,6 +1350,7 @@ async fn drain_burst(
                 continue;
             }
             if let Some(direct) = direct
+                && !has_both
                 && (!entry.published || entry.published_epoch != direct.epoch())
             {
                 let t = burst[pos].target.clone();
@@ -1304,10 +1392,11 @@ async fn send_routed(
 ) -> Result<bool, Packet> {
     let sniff_udp =
         matches!(ctx.backend, Backend::Native(_)) && ctx.sniffing.content_sniffing_enabled();
-    if let Some((entry, is_torrent)) = routes.get_for_send(&packet.target) {
+    let is_bt = sniff_udp && ctx.sniffing.udp_bittorrent(&packet.data);
+    if let Some((entry, is_torrent)) = routes.get_for_send_kind(&packet.target, is_bt) {
         // Do not let an established non-BT route permanently exempt subsequent
         // BitTorrent/DHT/uTP packets sent to the same target.
-        if !is_torrent && sniff_udp && ctx.sniffing.udp_bittorrent(&packet.data) {
+        if !is_torrent && is_bt {
             return Err(packet);
         }
         let (sent, dirty) = send_on(entry, &packet.data, scratch).await;
@@ -1354,7 +1443,8 @@ async fn classify(
     scratch: &mut Vec<u8>,
 ) -> Result<(Target, Vec<Bytes>, Detected)> {
     let Packet { target, data } = packet;
-    if !routes.contains(&target, true) && sniff_udp && ctx.sniffing.udp_bittorrent(&data) {
+    let is_bt = sniff_udp && ctx.sniffing.udp_bittorrent(&data);
+    if !routes.contains(&target, true) && is_bt {
         return Ok((
             target,
             vec![data],
@@ -1366,7 +1456,7 @@ async fn classify(
     }
     // A target that already has a socket keeps it: a second outbound socket
     // would break a µTP stream whose first packets were not classified.
-    if let Some((entry, is_torrent)) = routes.get_for_send(&target) {
+    if let Some((entry, is_torrent)) = routes.get_for_send_kind(&target, is_bt) {
         entry.active.store(true, Relaxed);
         let mut failed = false;
         match entry.sender.send_buffered(&data, scratch).await {
@@ -1438,10 +1528,7 @@ async fn open(
     target: &Target,
     detected: &Detected,
     tasks: &mut JoinSet<()>,
-    mux_sessions: &mut crate::quic::FastIntMap<
-        Arc<str>,
-        (crate::mux::MuxUdpSender, tokio::task::AbortHandle),
-    >,
+    mux_sessions: &mut crate::quic::FastIntMap<Arc<str>, MuxSession>,
     replies: Replies,
 ) -> Result<RouteEntry> {
     let flow = ctx.flow;
@@ -1462,10 +1549,21 @@ async fn open(
                 user_level(),
             );
             let dial_started = tokio::time::Instant::now();
+            let mut mux_meta: Option<(Arc<str>, Arc<AtomicU64>, u64)> = None;
             let opened: Result<(Sender, Option<tokio::task::AbortHandle>)> = async {
                 Ok(match route.egress.as_ref() {
                     Egress::Direct(direct) => {
-                        let addr = *route.addresses.first().context("no UDP destination")?;
+                        let addr = match direct.dial_options().bind {
+                            Some(source) => route
+                                .addresses
+                                .iter()
+                                .copied()
+                                .find(|addr| addr.is_ipv4() == source.is_ipv4())
+                                .context(
+                                    "no UDP destination matching sendThrough address family",
+                                )?,
+                            None => *route.addresses.first().context("no UDP destination")?,
+                        };
                         let socket = Arc::new(direct.udp_socket(addr).await?);
                         let abort = tasks.spawn(receive_udp(
                             socket.clone(),
@@ -1480,12 +1578,26 @@ async fn open(
                     }
                     Egress::Socks(proxy) => {
                         let (control, bound) = proxy.socks_udp_associate().await?;
-                        let addr = *bound
-                            .addresses()
-                            .await?
-                            .first()
-                            .context("no SOCKS UDP relay")?;
-                        let socket = proxy.udp_socket(addr).await?;
+                        let addrs = bound.addresses().await?;
+                        ensure!(!addrs.is_empty(), "no SOCKS UDP relay");
+                        let mut socket = None;
+                        let mut last_err = None;
+                        for addr in addrs {
+                            match proxy.udp_socket(addr).await {
+                                Ok(s) => {
+                                    socket = Some(s);
+                                    break;
+                                }
+                                Err(err) => last_err = Some(err),
+                            }
+                        }
+                        let socket = match socket {
+                            Some(s) => s,
+                            None => {
+                                return Err(last_err
+                                    .unwrap_or_else(|| anyhow::anyhow!("no SOCKS UDP relay")));
+                            }
+                        };
                         let abort = tasks.spawn(receive_udp(
                             socket.clone(),
                             Some(control),
@@ -1544,11 +1656,11 @@ async fn open(
                             // multiple destinations share one GlobalID without detaching
                             // each other and replies keep their true source address from
                             // the received mux frame.
-                            let mux_sender = if let Some((existing, _)) =
+                            let (mux_sender, downlink_seq) = if let Some(existing) =
                                 mux_sessions.get(&route.tag)
-                                && !existing.is_closed()
+                                && !existing.sender.is_closed()
                             {
-                                existing.clone()
+                                (existing.sender.clone(), Arc::clone(&existing.downlink_seq))
                             } else {
                                 let mux = proxy.mux().unwrap();
                                 let global_id =
@@ -1560,23 +1672,31 @@ async fn open(
                                     })
                                     .await?;
                                 let meter = meter.clone();
-                                let active = active.clone();
+                                let downlink_seq = Arc::new(AtomicU64::new(0));
+                                let rx_seq = Arc::clone(&downlink_seq);
                                 let abort = tasks.spawn(async move {
                                     while let Some(packet) = mux_receiver.recv().await {
                                         meter.add(packet.data.len(), false);
-                                        active.store(true, Relaxed);
+                                        rx_seq.fetch_add(1, Relaxed);
                                         if replies.send(packet).await.is_err() {
                                             break;
                                         }
                                     }
                                 });
-                                if let Some((_, old_abort)) = mux_sessions
-                                    .insert(Arc::clone(&route.tag), (mux_sender.clone(), abort))
-                                {
-                                    old_abort.abort();
+                                if let Some(old) = mux_sessions.insert(
+                                    Arc::clone(&route.tag),
+                                    MuxSession {
+                                        sender: mux_sender.clone(),
+                                        downlink_seq: Arc::clone(&downlink_seq),
+                                        abort,
+                                    },
+                                ) {
+                                    old.abort.abort();
                                 }
-                                mux_sender
+                                (mux_sender, downlink_seq)
                             };
+                            let initial_seq = downlink_seq.load(Relaxed);
+                            mux_meta = Some((Arc::clone(&route.tag), downlink_seq, initial_seq));
                             (Sender::Mux(mux_sender, route.target), None)
                         } else {
                             let hint_sink = router.hint_sink(&proxy.tag);
@@ -1759,6 +1879,7 @@ async fn open(
                 sender,
                 meter,
                 active,
+                mux: mux_meta,
                 abort,
                 published: false,
                 published_epoch: 0,
@@ -1792,6 +1913,7 @@ async fn open(
                 sender: Sender::Stream(Box::new(writer), None, false),
                 meter,
                 active,
+                mux: None,
                 abort: Some(abort),
                 published: false,
                 published_epoch: 0,
@@ -1813,23 +1935,15 @@ fn transient_recv_error(err: &std::io::Error) -> bool {
     )
 }
 
-/// Validates a SOCKS5 UDP header (`[0, 0, 0, atyp, addr, port]`) and returns
-/// its byte length so the caller can slice the payload without re-parsing.
-fn socks_udp_header_len(datagram: &[u8]) -> Option<usize> {
+/// Parses a SOCKS5 UDP datagram (`[0, 0, 0, atyp, addr, port, payload...]`),
+/// returning the responder's `(Target, payload)` slice.
+fn parse_socks_udp_datagram(datagram: &[u8]) -> Option<(Target, &[u8])> {
     let rest = datagram.strip_prefix(&[0, 0, 0])?;
-    let &atyp = rest.first()?;
-    let offset = match atyp {
-        1 => 1 + 4 + 2,
-        4 => 1 + 16 + 2,
-        3 => {
-            let len = usize::from(*rest.get(1)?);
-            let name = std::str::from_utf8(rest.get(2..2 + len)?).ok()?;
-            crate::routing::validate_domain(name).ok()?;
-            2 + len + 2
-        }
-        _ => return None,
-    };
-    (offset <= rest.len()).then_some(3 + offset)
+    let (mut src, payload) = crate::ss2022::parse_socks_target(rest).ok()?;
+    if let crate::routing::Host::Ip(ip) = src.host {
+        src.host = crate::routing::Host::Ip(ip.to_canonical());
+    }
+    Some((src, payload))
 }
 
 async fn receive_udp(
@@ -1875,13 +1989,12 @@ async fn receive_udp(
                 let n = batch.try_recv(&socket)?;
                 for i in 0..n {
                     let raw = batch.payload(i);
-                    let Some(header_len) = socks_udp_header_len(raw) else {
+                    let Some((src, payload)) = parse_socks_udp_datagram(raw) else {
                         continue;
                     };
-                    let payload = &raw[header_len..];
                     total_bytes += payload.len();
                     batch_out.push(Packet {
-                        target: target.clone(),
+                        target: src,
                         data: slab_bytes_from_slice(payload),
                     });
                 }
@@ -2033,14 +2146,7 @@ async fn receive_stream(
         active.store(true, Relaxed);
         meter.add(packet.data.len(), false);
         meter.shape(packet.data.len(), false).await;
-        if replies
-            .send(Packet {
-                target: target.clone(),
-                data: packet.data,
-            })
-            .await
-            .is_err()
-        {
+        if replies.send(packet).await.is_err() {
             break;
         }
     }
@@ -2064,6 +2170,7 @@ fn parse_vless_target(input: &[u8]) -> Result<(Target, usize)> {
 struct FrameReader<R> {
     reader: R,
     buf: BytesMut,
+    eof: bool,
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
@@ -2071,6 +2178,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Self {
             reader,
             buf: BytesMut::with_capacity(FRAME_BUF_CAP),
+            eof: false,
         }
     }
 
@@ -2154,6 +2262,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         xudp: bool,
         default: &mut Option<Target>,
     ) -> Result<Option<Packet>> {
+        if self.eof {
+            return Ok(None);
+        }
         loop {
             if self.buf.is_empty() {
                 self.ensure_read_capacity(2);
@@ -2229,11 +2340,15 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
             } else {
                 None
             };
-            if status == 3 || options & 2 != 0 {
-                return Ok(None);
+            let end = status == 3 || options & 2 != 0;
+            if end {
+                self.eof = true;
             }
             if let (Some(target), Some(data)) = (target, data) {
                 return Ok(Some(Packet { target, data }));
+            }
+            if end {
+                return Ok(None);
             }
         }
     }
@@ -2308,6 +2423,7 @@ mod sender_tests {
             sender: Sender::Datagram(socket, receiver.local_addr().unwrap()),
             meter,
             active: Arc::new(AtomicBool::new(false)),
+            mux: None,
             abort: Some(pending_task.abort_handle()),
             published: false,
             published_epoch: 0,
@@ -2500,6 +2616,7 @@ mod sender_tests {
             sender: Sender::Datagram(Arc::new(socket), sink.local_addr().unwrap()),
             meter,
             active: Arc::new(AtomicBool::new(false)),
+            mux: None,
             abort: Some(abort),
             published: false,
             published_epoch: 0,
@@ -3153,6 +3270,7 @@ mod sender_tests {
                     "127.0.0.1".parse().unwrap(),
                 ),
                 active: Arc::new(AtomicBool::new(active)),
+                mux: None,
                 abort: Some(task.abort_handle()),
                 published: false,
                 published_epoch: 0,
@@ -3294,5 +3412,260 @@ mod sender_tests {
         assert_eq!(crate::state::read_counter(&up, false), expected_bytes);
         assert_eq!(crate::state::read_counter(&down, false), expected_bytes);
         echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn route_table_prefers_torrent_route_for_bittorrent_when_both_routes_exist() {
+        let non_bt_dst = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let bt_dst = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let non_bt_addr = non_bt_dst.local_addr().unwrap();
+        let bt_addr = bt_dst.local_addr().unwrap();
+        let target = Target::socket("203.0.113.10:6881".parse().unwrap());
+        let traffic = Arc::new(Traffic::default());
+
+        let make_entry = |sock: UdpSocket, dest: SocketAddr, tag: &'static str| RouteEntry {
+            sender: Sender::Datagram(Arc::new(sock), dest),
+            meter: Meter::new(
+                Arc::clone(&traffic),
+                "in",
+                Some(tag),
+                "bt@test",
+                "127.0.0.1".parse().unwrap(),
+            ),
+            active: Arc::new(AtomicBool::new(true)),
+            mux: None,
+            abort: None,
+            published: false,
+            published_epoch: 0,
+        };
+
+        let mut routes = RouteTable::default();
+        routes.insert(
+            target.clone(),
+            make_entry(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                non_bt_addr,
+                "direct",
+            ),
+            false,
+        );
+        routes.insert(
+            target.clone(),
+            make_entry(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                bt_addr,
+                "torrent",
+            ),
+            true,
+        );
+
+        // Non-BT lookup selects the non-BT route.
+        let (entry, is_torrent) = routes.get_for_send_kind(&target, false).unwrap();
+        assert!(!is_torrent);
+        assert!(matches!(entry.sender, Sender::Datagram(_, addr) if addr == non_bt_addr));
+
+        // Subsequent BT lookup MUST select the BT route even while non-BT is in MRU!
+        let (entry, is_torrent) = routes.get_for_send_kind(&target, true).unwrap();
+        assert!(is_torrent);
+        assert!(matches!(entry.sender, Sender::Datagram(_, addr) if addr == bt_addr));
+
+        // End-to-end via `send_routed` with UDP BitTorrent sniffing enabled.
+        let outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router = crate::routing::Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            None,
+            None,
+        )
+        .unwrap();
+        let backend = Backend::Native(router);
+        let sniffing: Sniffing = serde_json::from_value(serde_json::json!({
+            "enabled": true
+        }))
+        .unwrap();
+        let ctx = ContextInfo {
+            backend: &backend,
+            traffic: Arc::clone(&traffic),
+            flow: Flow {
+                inbound: "in",
+                email: "bt@test",
+                id: Uuid::nil(),
+                route: 0,
+                peer: "127.0.0.1:0".parse().unwrap(),
+                listener: "127.0.0.1:0".parse().unwrap(),
+            },
+            sniffing: &sniffing,
+        };
+        let mut scratch = Vec::new();
+        // Prime MRU with non-BT route first.
+        assert!(
+            send_routed(
+                Packet {
+                    target: target.clone(),
+                    data: Bytes::from_static(b"plain-udp"),
+                },
+                &ctx,
+                &mut routes,
+                None,
+                &mut scratch,
+            )
+            .await
+            .is_ok()
+        );
+        // Now send a BitTorrent DHT packet to the exact same `target`.
+        let dht = b"d1:ad2:id20:abcdefghij0123456789e1:q4:ping1:t2:aa1:y1:qe";
+        assert!(
+            send_routed(
+                Packet {
+                    target: target.clone(),
+                    data: Bytes::from_static(dht),
+                },
+                &ctx,
+                &mut routes,
+                None,
+                &mut scratch,
+            )
+            .await
+            .is_ok()
+        );
+
+        let mut buf = [0u8; 256];
+        let (n1, _) = timeout(Duration::from_secs(1), non_bt_dst.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n1], b"plain-udp");
+        let (n2, _) = timeout(Duration::from_secs(1), bt_dst.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n2], dht);
+    }
+
+    #[tokio::test]
+    async fn frame_reader_delivers_final_xudp_packet_when_data_and_end_are_both_set() {
+        let mut wire = Vec::new();
+        let target = Target::socket("1.2.3.4:53".parse().unwrap());
+        // Frame: status = 1 (Start), options = 3 (OptionData | OptionEnd), network = 2 (UDP), addr, payload "last".
+        let mut meta = vec![0, 0, 1, 3, 2];
+        put_target(&mut meta, &target);
+        wire.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&meta);
+        wire.extend_from_slice(&(4u16).to_be_bytes());
+        wire.extend_from_slice(b"last");
+
+        let mut reader = FrameReader::new(wire.as_slice());
+        let mut default = None;
+        let first = reader.read_packet(true, &mut default).await.unwrap();
+        let pkt = first.expect("OptionData|OptionEnd packet must be delivered before EOF");
+        assert_eq!(pkt.target, target);
+        assert_eq!(&pkt.data[..], b"last");
+        assert!(
+            reader
+                .read_packet(true, &mut default)
+                .await
+                .unwrap()
+                .is_none(),
+            "subsequent call after OptionEnd must return EOF (None)"
+        );
+    }
+
+    #[tokio::test]
+    async fn receive_stream_and_socks_udp_preserve_responder_target() {
+        // 1. SOCKS5 UDP header parsing preserves responder address and canonicalizes v4-mapped v6.
+        let mut socks_pkt = vec![0, 0, 0];
+        let responder = Target::socket("198.51.100.42:9999".parse().unwrap());
+        put_socks_target(&mut socks_pkt, &responder).unwrap();
+        socks_pkt.extend_from_slice(b"reply-body");
+        let (parsed_target, payload) = parse_socks_udp_datagram(&socks_pkt).unwrap();
+        assert_eq!(parsed_target, responder);
+        assert_eq!(payload, b"reply-body");
+
+        // 2. VLESS+Vision XUDP receive_stream preserves per-packet responder Target.
+        let initial_target = Target::socket("198.51.100.1:53".parse().unwrap());
+        let alt_responder = Target::socket("198.51.100.2:5353".parse().unwrap());
+        let mut wire = Vec::new();
+        let mut meta = vec![0, 0, 2, 1, 2];
+        put_target(&mut meta, &alt_responder);
+        wire.extend_from_slice(&(meta.len() as u16).to_be_bytes());
+        wire.extend_from_slice(&meta);
+        wire.extend_from_slice(&(5u16).to_be_bytes());
+        wire.extend_from_slice(b"hello");
+
+        let (tx, mut rx) = mpsc::channel(4);
+        let traffic = Arc::new(Traffic::default());
+        let meter = Meter::new(
+            traffic,
+            "in",
+            Some("vless"),
+            "u@test",
+            "127.0.0.1".parse().unwrap(),
+        );
+        let active = Arc::new(AtomicBool::new(false));
+        receive_stream(
+            wire.as_slice(),
+            false,
+            true,
+            initial_target,
+            meter,
+            active,
+            Replies::from(tx),
+            None,
+        )
+        .await;
+        let got = rx.recv().await.expect("received XUDP reply");
+        assert_eq!(got.target, alt_responder);
+        assert_eq!(&got.data[..], b"hello");
+    }
+
+    #[tokio::test]
+    async fn mux_downlink_activity_refreshes_all_destinations_and_sweeps_idle_mux() {
+        let tag: Arc<str> = Arc::from("vless-mux");
+        let downlink_seq = Arc::new(AtomicU64::new(0));
+        let traffic = Arc::new(Traffic::default());
+
+        let make_mux_entry = |sock: UdpSocket, addr: SocketAddr| RouteEntry {
+            sender: Sender::Datagram(Arc::new(sock), addr),
+            meter: Meter::new(
+                Arc::clone(&traffic),
+                "in",
+                Some("vless-mux"),
+                "mux@test",
+                "127.0.0.1".parse().unwrap(),
+            ),
+            active: Arc::new(AtomicBool::new(false)),
+            mux: Some((
+                Arc::clone(&tag),
+                Arc::clone(&downlink_seq),
+                downlink_seq.load(Relaxed),
+            )),
+            abort: None,
+            published: false,
+            published_epoch: 0,
+        };
+
+        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a1 = s1.local_addr().unwrap();
+        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let a2 = s2.local_addr().unwrap();
+        let t1 = Target::socket(a1);
+        let t2 = Target::socket(a2);
+
+        let mut routes = RouteTable::default();
+        routes.insert(t1.clone(), make_mux_entry(s1, a1), false);
+        routes.insert(t2.clone(), make_mux_entry(s2, a2), false);
+
+        // Downlink traffic on the shared mux keeps BOTH destinations alive.
+        downlink_seq.fetch_add(1, Relaxed);
+        routes.sweep_idle(None);
+        assert_eq!(routes.len(), 2);
+        assert!(routes.has_mux_tag(&tag));
+
+        // Once traffic goes idle, both destinations are swept and `has_mux_tag` is false.
+        routes.sweep_idle(None);
+        assert!(routes.is_empty());
+        assert!(!routes.has_mux_tag(&tag));
     }
 }

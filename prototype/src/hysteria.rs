@@ -1039,6 +1039,9 @@ impl RawDatagram {
         }
         let (session, packet) = (input.get_u32(), input.get_u16());
         let (fragment, count) = (input.get_u8(), input.get_u8());
+        if count == 0 || fragment >= count {
+            return None;
+        }
         let (length, consumed) = quic::decode_varint_slice(&input)?;
         input.advance(consumed);
         let length = usize::try_from(length).ok()?;
@@ -1275,8 +1278,8 @@ const MAX_DEFRAG_BYTES: usize = 65_536;
 /// datagrams never enter the budget: they are forwarded immediately.
 const MAX_DEFRAG_TOTAL_BYTES: usize = 8 << 20;
 const MAX_DEFRAG_PARTIALS: usize = 256;
-const DEFRAG_TTL: Duration = Duration::from_secs(5);
-const DEFRAG_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
+pub(crate) const DEFRAG_TTL: Duration = Duration::from_secs(5);
+pub(crate) const DEFRAG_SWEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[repr(align(64))]
 #[derive(Default)]
@@ -1618,7 +1621,10 @@ impl Defragmenter {
         count: u8,
         data: Bytes,
     ) -> Option<Bytes> {
-        if count <= 1 {
+        if count == 0 || fragment >= count {
+            return None;
+        }
+        if count == 1 {
             // Fast path: skip `Instant::now()` whenever no partial packet is in flight.
             if self.started.is_some() {
                 self.expire(tokio::time::Instant::now());
@@ -1639,10 +1645,10 @@ impl Defragmenter {
         data: Bytes,
         now: tokio::time::Instant,
     ) -> Option<usize> {
-        self.expire(now);
-        if fragment >= count {
+        if count == 0 || fragment >= count {
             return None;
         }
+        self.expire(now);
         let stale = self
             .started
             .is_none_or(|started| now.saturating_duration_since(started) >= DEFRAG_TTL);
@@ -1699,7 +1705,10 @@ impl Defragmenter {
         data: Bytes,
         now: tokio::time::Instant,
     ) -> Option<Bytes> {
-        if count <= 1 {
+        if count == 0 || fragment >= count {
+            return None;
+        }
+        if count == 1 {
             if self.started.is_some() {
                 self.expire(now);
             }
@@ -1719,7 +1728,10 @@ impl Defragmenter {
         data: Bytes,
         now: tokio::time::Instant,
     ) -> Option<CompletedFragments> {
-        if count <= 1 {
+        if count == 0 || fragment >= count {
+            return None;
+        }
+        if count == 1 {
             if self.started.is_some() {
                 self.expire(now);
             }
@@ -1793,6 +1805,9 @@ pub(crate) fn try_read_datagram(
 
 #[inline]
 fn dispatch_uplink(uplink: &mut Uplink, datagram: RawDatagram, now: tokio::time::Instant) {
+    if datagram.count == 0 || datagram.fragment >= datagram.count {
+        return;
+    }
     let Uplink {
         packets,
         direct,
@@ -1803,7 +1818,7 @@ fn dispatch_uplink(uplink: &mut Uplink, datagram: RawDatagram, now: tokio::time:
     let addr_hit = last
         .as_ref()
         .is_some_and(|(raw, _)| raw.as_ref() == datagram.address_bytes());
-    if datagram.count <= 1 {
+    if datagram.count == 1 {
         fragments.expire_if_active(now);
         let target = if addr_hit {
             &last.as_ref().unwrap().1
@@ -3297,5 +3312,134 @@ mod tests {
             }
         });
         assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
+    fn raw_datagram_parse_rejects_invalid_fragment_and_count() {
+        let make_wire = |fragment: u8, count: u8| {
+            Datagram {
+                session: 1,
+                packet: 2,
+                fragment,
+                count,
+                address: "example.com:443".into(),
+                data: Bytes::from_static(b"hello"),
+            }
+            .encode()
+        };
+
+        for (fragment, count) in [(0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (255, 255)] {
+            let wire = make_wire(fragment, count);
+            assert!(
+                RawDatagram::parse(wire.clone()).is_none(),
+                "RawDatagram::parse must reject fragment={fragment} count={count}"
+            );
+            assert!(
+                Datagram::parse(wire).is_none(),
+                "Datagram::parse must reject fragment={fragment} count={count}"
+            );
+        }
+
+        for (fragment, count) in [(0, 1), (0, 2), (1, 2), (254, 255)] {
+            let parsed = RawDatagram::parse(make_wire(fragment, count))
+                .unwrap_or_else(|| panic!("expected valid fragment={fragment} count={count}"));
+            assert_eq!(parsed.fragment, fragment);
+            assert_eq!(parsed.count, count);
+            assert_eq!(parsed.payload_bytes(), b"hello");
+        }
+    }
+
+    #[test]
+    fn defragmenter_rejects_zero_count_and_out_of_range_fragment() {
+        let budget = Arc::new(DefragBudget::default());
+        let mut defrag = Defragmenter::new(budget.clone());
+        let now = tokio::time::Instant::now();
+
+        for (fragment, count) in [(0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (5, 2)] {
+            assert!(
+                defrag
+                    .push_part(7, fragment, count, Bytes::from_static(b"x"))
+                    .is_none()
+            );
+            assert!(
+                defrag
+                    .push_part_at(7, fragment, count, Bytes::from_static(b"x"), now)
+                    .is_none()
+            );
+            assert!(
+                defrag
+                    .push_part_detached_at(7, fragment, count, Bytes::from_static(b"x"), now)
+                    .is_none()
+            );
+            let dg = Datagram {
+                session: 1,
+                packet: 7,
+                fragment,
+                count,
+                address: "192.0.2.1:53".into(),
+                data: Bytes::from_static(b"x"),
+            };
+            assert!(defrag.push(&dg).is_none());
+        }
+        assert!(!defrag.has_partial());
+        assert_eq!(budget.usage(), (0, 0));
+
+        // Malformed frames must not corrupt an in-flight valid partial.
+        assert!(
+            defrag
+                .push_part_at(9, 0, 2, Bytes::from_static(b"left"), now)
+                .is_none()
+        );
+        assert!(defrag.has_partial());
+        assert!(
+            defrag
+                .push_part_at(9, 0, 0, Bytes::from_static(b"bad"), now)
+                .is_none()
+        );
+        assert!(
+            defrag
+                .push_part_at(9, 1, 1, Bytes::from_static(b"bad"), now)
+                .is_none()
+        );
+        assert!(
+            defrag
+                .push_part_at(9, 2, 2, Bytes::from_static(b"bad"), now)
+                .is_none()
+        );
+        assert_eq!(
+            defrag.push_part_at(9, 1, 2, Bytes::from_static(b"right"), now),
+            Some(Bytes::from_static(b"leftright"))
+        );
+        assert!(!defrag.has_partial());
+        assert_eq!(budget.usage(), (0, 0));
+    }
+
+    #[test]
+    fn dispatch_uplink_rejects_malformed_fragment_header() {
+        let (packets, mut rx) = mpsc::channel(4);
+        let mut uplink = Uplink {
+            packets,
+            direct: Arc::new(udp::Direct::default()),
+            fragments: Defragmenter::default(),
+            activity: Arc::new(Activity::new()),
+            last: None,
+        };
+        let now = tokio::time::Instant::now();
+        let addr = b"192.0.2.1:53";
+        for (fragment, count) in [(0, 0), (1, 0), (1, 1), (2, 2)] {
+            let mut body = BytesMut::from(&addr[..]);
+            body.extend_from_slice(b"bad");
+            let malformed = RawDatagram {
+                session: 1,
+                packet: 1,
+                fragment,
+                count,
+                addr_len: addr.len(),
+                body: body.freeze(),
+            };
+            dispatch_uplink(&mut uplink, malformed, now);
+        }
+        assert!(rx.try_recv().is_err());
+        assert!(!uplink.fragments.has_partial());
     }
 }

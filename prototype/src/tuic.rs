@@ -77,6 +77,8 @@ pub const PACKET_FIXED_HEADER_LEN: usize = 10;
 
 const MAX_UDP_SESSIONS: usize = 1024;
 const MAX_INFLIGHT_UNI: usize = 128;
+const MAX_PRE_AUTH_UNI_STREAMS: usize = 64;
+const MAX_PRE_AUTH_UNI_BYTES: usize = 256 * 1024;
 const MAX_UNI_FRAME_BYTES: usize = MAX_DEFRAG_BYTES + 512;
 const MAX_DEFRAG_PARTIALS: usize = 256;
 const MAX_DEFRAG_BYTES: usize = 65_536;
@@ -2171,21 +2173,108 @@ async fn handle_inbound_connection(
     let peer = canonical_address(connection.remote_address());
 
     // Wait for Authenticate command on a unidirectional stream within auth_timeout.
-    let user = timeout(inbound.auth_timeout, async {
-        let mut recv = connection.accept_uni().await?;
-        let cmd = Command::read_from(&mut recv).await?;
-        if let Some(accepted) = zero_rtt_accepted {
-            let _ = accepted.await;
-        }
-        match cmd {
-            Command::Authenticate { uuid, token } => inbound
-                .authenticate_user(&connection, uuid, &token)
-                .context("TUIC authentication failed"),
-            other => bail!("expected TUIC Authenticate command, got {other:?}"),
+    // Under 0-RTT or UDP reordering, Packet/Dissociate/Heartbeat uni-streams may
+    // arrive before Authenticate; buffer a bounded number of them under one shared
+    // deadline and replay them once authentication succeeds.
+    let mut pre_auth_cmds: Vec<Command> = Vec::new();
+    let mut pre_auth_pending: JoinSet<Result<Command>> = JoinSet::new();
+    let stream_timeout = inbound.auth_timeout.max(Duration::from_secs(5));
+    let mut zero_rtt_accepted = zero_rtt_accepted;
+
+    let auth_result = timeout(inbound.auth_timeout, async {
+        let mut pre_auth_seen: usize = 0;
+        let mut pre_auth_bytes: usize = 0;
+        loop {
+            let can_accept = pre_auth_seen + pre_auth_pending.len() <= MAX_PRE_AUTH_UNI_STREAMS;
+            enum AuthEvent {
+                Stream(quinn::RecvStream),
+                Completed(Result<Command>),
+            }
+            let event = tokio::select! {
+                biased;
+                Some(joined) = pre_auth_pending.join_next(), if !pre_auth_pending.is_empty() => {
+                    match joined {
+                        Ok(res) => AuthEvent::Completed(res),
+                        Err(err) => bail!("TUIC pre-auth uni-stream task failed: {err}"),
+                    }
+                }
+                stream = connection.accept_uni(), if can_accept => {
+                    AuthEvent::Stream(stream?)
+                }
+            };
+
+            let cmd = match event {
+                AuthEvent::Stream(mut recv) => match try_read_uni_command(&mut recv) {
+                    UniProbe::Ready(cmd) => cmd,
+                    UniProbe::Closed => {
+                        bail!("unexpected EOF on TUIC unidirectional stream before authentication");
+                    }
+                    UniProbe::NeedMore(prefix) => {
+                        pre_auth_pending.spawn(async move {
+                            timeout(stream_timeout, read_uni_command(&mut recv, prefix))
+                                .await
+                                .context("TUIC pre-auth unidirectional stream timed out")?
+                        });
+                        continue;
+                    }
+                },
+                AuthEvent::Completed(res) => res?,
+            };
+
+            match cmd {
+                Command::Authenticate { uuid, token } => {
+                    if let Some(accepted) = zero_rtt_accepted.take() {
+                        let _ = accepted.await;
+                    }
+                    return inbound
+                        .authenticate_user(&connection, uuid, &token)
+                        .context("TUIC authentication failed");
+                }
+                Command::Packet { ref payload, .. } => {
+                    pre_auth_seen += 1;
+                    ensure!(
+                        pre_auth_seen <= MAX_PRE_AUTH_UNI_STREAMS,
+                        "too many pre-authentication TUIC unidirectional streams"
+                    );
+                    pre_auth_bytes = pre_auth_bytes.saturating_add(payload.len());
+                    ensure!(
+                        pre_auth_bytes <= MAX_PRE_AUTH_UNI_BYTES,
+                        "pre-authentication TUIC buffer limit exceeded"
+                    );
+                    pre_auth_cmds.push(cmd);
+                }
+                Command::Dissociate { .. } => {
+                    pre_auth_seen += 1;
+                    ensure!(
+                        pre_auth_seen <= MAX_PRE_AUTH_UNI_STREAMS,
+                        "too many pre-authentication TUIC unidirectional streams"
+                    );
+                    pre_auth_cmds.push(cmd);
+                }
+                Command::Heartbeat => {
+                    pre_auth_seen += 1;
+                    ensure!(
+                        pre_auth_seen <= MAX_PRE_AUTH_UNI_STREAMS,
+                        "too many pre-authentication TUIC unidirectional streams"
+                    );
+                }
+                other => bail!("unexpected TUIC command before authentication: {other:?}"),
+            }
         }
     })
-    .await
-    .context("TUIC authentication timed out")??;
+    .await;
+
+    let user = match auth_result {
+        Ok(Ok(user)) => user,
+        Ok(Err(err)) => {
+            connection.close(0u32.into(), b"");
+            return Err(err);
+        }
+        Err(_) => {
+            connection.close(0u32.into(), b"");
+            bail!("TUIC authentication timed out");
+        }
+    };
 
     let session = Arc::new(InboundSession {
         user,
@@ -2246,16 +2335,62 @@ async fn handle_inbound_connection(
             const UNI_BURST: usize = 32;
             let mut uni_tasks = JoinSet::new();
             let mut last: Option<CachedUdpSession> = None;
-            loop {
-                while uni_tasks.len() >= MAX_INFLIGHT_UNI {
-                    let _ = uni_tasks.join_next().await;
+            if !pre_auth_cmds.is_empty() {
+                let now = tokio::time::Instant::now();
+                for cmd in pre_auth_cmds {
+                    handle_inbound_uni_command(
+                        cmd,
+                        &connection,
+                        &session,
+                        &udp_sessions,
+                        &defrag,
+                        &closed_rx,
+                        Some(&mut last),
+                        now,
+                    );
                 }
-                let first_recv = if uni_tasks.is_empty() {
+            }
+            loop {
+                while uni_tasks.len() + pre_auth_pending.len() >= MAX_INFLIGHT_UNI {
+                    tokio::select! {
+                        Some(_) = uni_tasks.join_next(), if !uni_tasks.is_empty() => {}
+                        Some(res) = pre_auth_pending.join_next(), if !pre_auth_pending.is_empty() => {
+                            if let Ok(Ok(cmd)) = res {
+                                handle_inbound_uni_command(
+                                    cmd,
+                                    &connection,
+                                    &session,
+                                    &udp_sessions,
+                                    &defrag,
+                                    &closed_rx,
+                                    Some(&mut last),
+                                    tokio::time::Instant::now(),
+                                );
+                            }
+                        }
+                    }
+                }
+                let first_recv = if uni_tasks.is_empty() && pre_auth_pending.is_empty() {
                     connection.accept_uni().await?
                 } else {
                     tokio::select! {
                         stream = connection.accept_uni() => stream?,
-                        Some(_) = uni_tasks.join_next() => continue,
+                        Some(res) = pre_auth_pending.join_next(), if !pre_auth_pending.is_empty() => {
+                            if let Ok(Ok(cmd)) = res {
+                                handle_inbound_uni_command(
+                                    cmd,
+                                    &connection,
+                                    &session,
+                                    &udp_sessions,
+                                    &defrag,
+                                    &closed_rx,
+                                    Some(&mut last),
+                                    tokio::time::Instant::now(),
+                                );
+                            }
+                            continue;
+                        }
+                        Some(_) = uni_tasks.join_next(), if !uni_tasks.is_empty() => continue,
                     }
                 };
                 let now = tokio::time::Instant::now();
@@ -2307,7 +2442,9 @@ async fn handle_inbound_connection(
                         }
                     }
                     burst += 1;
-                    if burst >= UNI_BURST || uni_tasks.len() >= MAX_INFLIGHT_UNI {
+                    if burst >= UNI_BURST
+                        || uni_tasks.len() + pre_auth_pending.len() >= MAX_INFLIGHT_UNI
+                    {
                         break;
                     }
                     match std::pin::pin!(connection.accept_uni()).now_or_never() {
@@ -2635,9 +2772,9 @@ struct CachedUdpSession {
     last_addr: Option<(Box<[u8]>, Target)>,
 }
 
-/// Attempts to deliver `data` through a cached UDP session: calls
-/// `direct.try_send(&target, &data)` first and only clones `Target` + upgrades
-/// `WeakSender` on the slow path. Returns `Err(data)` if the cached session is dead.
+/// Attempts to deliver `data` through a cached UDP session: verifies the session
+/// channel is still open before using `direct.try_send(&target, &data)` or queuing
+/// onto `tx`. Returns `Err(data)` if the cached session is dead/closed.
 #[inline]
 fn try_send_cached_udp(
     cached: &CachedUdpSession,
@@ -2645,25 +2782,35 @@ fn try_send_cached_udp(
     data: Bytes,
     now: tokio::time::Instant,
 ) -> std::result::Result<(), Bytes> {
+    let Some(tx) = cached.tx.upgrade() else {
+        return Err(data);
+    };
+    if tx.is_closed() {
+        return Err(data);
+    }
     if cached.direct.try_send(target, &data) {
         cached.activity.touch_at(now);
         return Ok(());
     }
-    let Some(tx) = cached.tx.upgrade() else {
-        return Err(data);
-    };
-    cached.activity.touch_at(now);
     cached.direct.queue();
-    if tx
-        .try_send(UdpPacket {
-            target: target.clone(),
-            data,
-        })
-        .is_err()
-    {
-        cached.direct.unqueue();
+    match tx.try_send(UdpPacket {
+        target: target.clone(),
+        data,
+    }) {
+        Ok(()) => {
+            cached.activity.touch_at(now);
+            Ok(())
+        }
+        Err(mpsc::error::TrySendError::Closed(pkt)) => {
+            cached.direct.unqueue();
+            Err(pkt.data)
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            cached.direct.unqueue();
+            cached.activity.touch_at(now);
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 #[inline]
@@ -2674,14 +2821,52 @@ fn send_to_inbound_udp_session(
     now: tokio::time::Instant,
     target: Target,
     data: Bytes,
-) {
-    activity.touch_at(now);
+) -> std::result::Result<(), (Target, Bytes)> {
+    if tx.is_closed() {
+        return Err((target, data));
+    }
     if direct.try_send(&target, &data) {
-        return;
+        activity.touch_at(now);
+        return Ok(());
     }
     direct.queue();
-    if tx.try_send(UdpPacket { target, data }).is_err() {
-        direct.unqueue();
+    match tx.try_send(UdpPacket { target, data }) {
+        Ok(()) => {
+            activity.touch_at(now);
+            Ok(())
+        }
+        Err(mpsc::error::TrySendError::Closed(pkt)) => {
+            direct.unqueue();
+            Err((pkt.target, pkt.data))
+        }
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            direct.unqueue();
+            activity.touch_at(now);
+            Ok(())
+        }
+    }
+}
+
+/// Allocates a packet ID and sends a native UDP datagram (potentially fragmented),
+/// retrying once with a refreshed datagram limit and a fresh `pkt_id` on `TooLarge`
+/// so the peer's `UdpDefragmenter` never rejects the retry on `mismatched frag_total`.
+#[inline]
+fn send_native_with_retry<E>(
+    next_pkt_id: &AtomicU16,
+    initial_limit: usize,
+    mut refresh_limit: impl FnMut() -> usize,
+    mut send_with_limit: impl FnMut(u16, usize) -> std::result::Result<(), E>,
+    is_too_large: impl Fn(&E) -> bool,
+) -> std::result::Result<(), E> {
+    let pkt_id = next_pkt_id.fetch_add(1, Relaxed);
+    match send_with_limit(pkt_id, initial_limit) {
+        Ok(()) => Ok(()),
+        Err(err) if is_too_large(&err) => {
+            let refreshed = refresh_limit();
+            let retry_pkt_id = next_pkt_id.fetch_add(1, Relaxed);
+            send_with_limit(retry_pkt_id, refreshed)
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -2749,25 +2934,22 @@ impl Replies {
 
     pub(crate) async fn send(&self, pkt: UdpPacket) -> Result<(), ()> {
         self.activity.touch();
-        let pkt_id = self.next_pkt_id.fetch_add(1, Relaxed);
         match self.relay_mode {
             UdpRelayMode::Native => {
                 let limit = self.native_limit();
-                match self.send_native_with_limit(pkt_id, &pkt.target, &pkt.data, limit) {
-                    Ok(()) => Ok(()),
+                match send_native_with_retry(
+                    &self.next_pkt_id,
+                    limit,
+                    || self.refresh_native_limit(),
+                    |pkt_id, lim| self.send_native_with_limit(pkt_id, &pkt.target, &pkt.data, lim),
+                    |err| matches!(err, quinn::SendDatagramError::TooLarge),
+                ) {
                     Err(quinn::SendDatagramError::ConnectionLost(_)) => Err(()),
-                    Err(quinn::SendDatagramError::TooLarge) => {
-                        let refreshed = self.refresh_native_limit();
-                        match self.send_native_with_limit(pkt_id, &pkt.target, &pkt.data, refreshed)
-                        {
-                            Err(quinn::SendDatagramError::ConnectionLost(_)) => Err(()),
-                            _ => Ok(()),
-                        }
-                    }
-                    Err(_) => Ok(()),
+                    _ => Ok(()),
                 }
             }
             UdpRelayMode::Quic => {
+                let pkt_id = self.next_pkt_id.fetch_add(1, Relaxed);
                 let limit = self.max_size;
                 let first_header_len = PACKET_FIXED_HEADER_LEN + target_tuic_addr_len(&pkt.target);
                 if first_header_len + pkt.data.len() <= limit {
@@ -3025,23 +3207,18 @@ fn handle_inbound_uni_command(
                 let Ok(target) = dst.into_target() else {
                     return;
                 };
+                let mut data = data;
                 if let Some(last_slot) = last.as_deref_mut()
                     && let Some(cached) = last_slot.as_ref()
                     && cached.assoc_id == assoc_id
                 {
-                    if cached.direct.try_send(&target, &data) {
-                        cached.activity.touch_at(now);
-                        return;
-                    }
-                    if let Some(tx) = cached.tx.upgrade() {
-                        cached.activity.touch_at(now);
-                        cached.direct.queue();
-                        if tx.try_send(UdpPacket { target, data }).is_err() {
-                            cached.direct.unqueue();
+                    match try_send_cached_udp(cached, &target, data, now) {
+                        Ok(()) => return,
+                        Err(returned) => {
+                            data = returned;
+                            *last_slot = None;
                         }
-                        return;
                     }
-                    *last_slot = None;
                 }
                 let cached = dispatch_inbound_udp_target(
                     connection,
@@ -3078,72 +3255,93 @@ fn dispatch_inbound_udp_target(
     udp_sessions: &Arc<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>>,
     closed_rx: &watch::Receiver<bool>,
     assoc_id: u16,
-    target: Target,
-    data: Bytes,
+    mut target: Target,
+    mut data: Bytes,
     now: tokio::time::Instant,
 ) -> Option<CachedUdpSession> {
-    let handle = {
-        let mut map = udp_sessions.lock().unwrap();
-        if let Some(existing) = map.get(&assoc_id) {
-            existing.clone()
-        } else {
-            if map.len() >= MAX_UDP_SESSIONS {
-                return None;
-            }
-            let (tx, rx) = mpsc::channel(64);
-            let direct = Arc::new(udp::Direct::default());
-            let activity = Arc::new(Activity::new());
-            let handle = UdpSessionHandle {
-                tx: tx.clone(),
-                direct: direct.clone(),
-                activity: activity.clone(),
-            };
-            map.insert(assoc_id, handle.clone());
-            let conn = connection.clone();
-            let sess = session.clone();
-            let map_weak: Weak<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>> =
-                Arc::downgrade(udp_sessions);
-            let closed = closed_rx.clone();
-            let task_activity = activity.clone();
-            tokio::spawn(async move {
-                let _ = run_inbound_udp_assoc(
-                    conn,
-                    sess,
-                    assoc_id,
-                    rx,
-                    direct,
-                    task_activity.clone(),
-                    closed,
-                )
-                .await;
-                if let Some(map_ref) = map_weak.upgrade() {
-                    let mut map = map_ref.lock().unwrap();
-                    if map
-                        .get(&assoc_id)
-                        .is_some_and(|entry| Arc::ptr_eq(&entry.activity, &task_activity))
-                    {
-                        map.remove(&assoc_id);
-                    }
+    for attempt in 0..2 {
+        let (handle, reused) = {
+            let mut map = udp_sessions.lock().unwrap();
+            if let Some(existing) = map.get(&assoc_id)
+                && !existing.tx.is_closed()
+            {
+                (existing.clone(), true)
+            } else {
+                map.remove(&assoc_id);
+                if map.len() >= MAX_UDP_SESSIONS {
+                    return None;
                 }
-            });
-            handle
+                let (tx, rx) = mpsc::channel(64);
+                let direct = Arc::new(udp::Direct::default());
+                let activity = Arc::new(Activity::new());
+                let handle = UdpSessionHandle {
+                    tx: tx.clone(),
+                    direct: direct.clone(),
+                    activity: activity.clone(),
+                };
+                map.insert(assoc_id, handle.clone());
+                let conn = connection.clone();
+                let sess = session.clone();
+                let map_weak: Weak<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>> =
+                    Arc::downgrade(udp_sessions);
+                let closed = closed_rx.clone();
+                let task_activity = activity.clone();
+                tokio::spawn(async move {
+                    let _ = run_inbound_udp_assoc(
+                        conn,
+                        sess,
+                        assoc_id,
+                        rx,
+                        direct,
+                        task_activity.clone(),
+                        closed,
+                    )
+                    .await;
+                    if let Some(map_ref) = map_weak.upgrade() {
+                        let mut map = map_ref.lock().unwrap();
+                        if map
+                            .get(&assoc_id)
+                            .is_some_and(|entry| Arc::ptr_eq(&entry.activity, &task_activity))
+                        {
+                            map.remove(&assoc_id);
+                        }
+                    }
+                });
+                (handle, false)
+            }
+        };
+        match send_to_inbound_udp_session(
+            &handle.direct,
+            &handle.tx,
+            &handle.activity,
+            now,
+            target,
+            data,
+        ) {
+            Ok(()) => {
+                return Some(CachedUdpSession {
+                    assoc_id,
+                    tx: handle.tx.downgrade(),
+                    direct: handle.direct,
+                    activity: handle.activity,
+                    last_addr: None,
+                });
+            }
+            Err((returned_target, returned_data)) if reused && attempt == 0 => {
+                let mut map = udp_sessions.lock().unwrap();
+                if map
+                    .get(&assoc_id)
+                    .is_some_and(|entry| Arc::ptr_eq(&entry.activity, &handle.activity))
+                {
+                    map.remove(&assoc_id);
+                }
+                target = returned_target;
+                data = returned_data;
+            }
+            Err(_) => return None,
         }
-    };
-    send_to_inbound_udp_session(
-        &handle.direct,
-        &handle.tx,
-        &handle.activity,
-        now,
-        target,
-        data,
-    );
-    Some(CachedUdpSession {
-        assoc_id,
-        tx: handle.tx.downgrade(),
-        direct: handle.direct,
-        activity: handle.activity,
-        last_addr: None,
-    })
+    }
+    None
 }
 
 async fn run_inbound_udp_assoc(
@@ -3238,6 +3436,38 @@ struct OutboundConnection {
     /// Lock-free fast-path flag set once `auth_ready` is complete (or immediately
     /// when auth completed synchronously) so `wait_quic_auth` avoids `watch`'s RwLock.
     auth_done: AtomicBool,
+    /// Signals background tasks (e.g. heartbeat) immediately when this connection
+    /// is dropped or closes.
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl Drop for OutboundConnection {
+    fn drop(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        self.quic.close(0u32.into(), b"dropped");
+    }
+}
+
+/// Allocates an unused `u16` `assoc_id` under `sessions` lock, probing around
+/// wraparound to prevent colliding with long-lived UDP associations.
+fn allocate_assoc_id(
+    next_assoc: &AtomicU16,
+    sessions: &mut quic::FastIntMap<u16, mpsc::Sender<UdpReply>>,
+    tx: mpsc::Sender<UdpReply>,
+) -> Result<u16> {
+    if sessions.len() > usize::from(u16::MAX) {
+        bail!("TUIC UDP association table full");
+    }
+    let start = next_assoc.load(Relaxed);
+    for offset in 0..=u16::MAX {
+        let candidate = start.wrapping_add(offset);
+        if let Entry::Vacant(vac) = sessions.entry(candidate) {
+            vac.insert(tx);
+            next_assoc.store(candidate.wrapping_add(1), Relaxed);
+            return Ok(candidate);
+        }
+    }
+    bail!("TUIC UDP association table full")
 }
 
 impl TuicOutbound {
@@ -3382,9 +3612,11 @@ impl TuicOutbound {
     /// Opens a proxied UDP association, returning a sender handle and a reply receiver.
     pub async fn udp(&self, router: &Router) -> Result<(TuicUdpSession, mpsc::Receiver<UdpReply>)> {
         let conn = self.connection(router).await?;
-        let assoc_id = conn.next_assoc.fetch_add(1, Relaxed);
         let (tx, rx) = mpsc::channel(64);
-        conn.sessions.lock().unwrap().insert(assoc_id, tx);
+        let assoc_id = {
+            let mut sessions = conn.sessions.lock().unwrap();
+            allocate_assoc_id(&conn.next_assoc, &mut sessions, tx)?
+        };
         let initial_limit = match conn.udp_relay_mode {
             UdpRelayMode::Native => conn.quic.max_datagram_size().unwrap_or(1200),
             UdpRelayMode::Quic => 1500,
@@ -3561,31 +3793,59 @@ async fn dial_outbound(
 
     let sessions: Arc<Mutex<quic::FastIntMap<u16, mpsc::Sender<UdpReply>>>> =
         Arc::new(Mutex::new(quic::FastIntMap::default()));
+    let defrag = Arc::new(Mutex::new(UdpDefragmenter::new()));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let auth_done = AtomicBool::new(auth_ready.is_none());
+    let conn = Arc::new(OutboundConnection {
+        quic: quic.clone(),
+        endpoint,
+        generation,
+        udp_relay_mode: config.udp_relay_mode,
+        sessions: sessions.clone(),
+        defrag: defrag.clone(),
+        next_assoc: AtomicU16::new(1),
+        auth_ready,
+        auth_done,
+        shutdown_tx: shutdown_tx.clone(),
+    });
 
-    // Spawn heartbeat loop if configured.
+    // Spawn heartbeat loop if configured. Holds only Weak<OutboundConnection>
+    // (no strong OutboundConnection or quinn::Connection clone) so dropping
+    // OutboundConnection closes the QUIC connection and exits immediately.
     if config.heartbeat_secs > 0 {
-        let hb_conn = quic.clone();
+        let hb_weak = Arc::downgrade(&conn);
+        let mut hb_shutdown = shutdown_rx;
         let interval = Duration::from_secs(config.heartbeat_secs);
         tokio::spawn(async move {
             let hb = Command::Heartbeat.encode().expect("heartbeat encode");
             let mut ticker = tokio::time::interval(interval);
             ticker.tick().await;
             loop {
-                ticker.tick().await;
-                if hb_conn.close_reason().is_some() {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = hb_shutdown.wait_for(|&closed| closed) => break,
+                    _ = ticker.tick() => {
+                        let Some(conn) = hb_weak.upgrade() else {
+                            break;
+                        };
+                        if conn.quic.close_reason().is_some() {
+                            break;
+                        }
+                        let _ = conn.quic.send_datagram(hb.clone());
+                    }
                 }
-                let _ = hb_conn.send_datagram(hb.clone());
             }
         });
+    } else {
+        drop(shutdown_rx);
     }
 
     // Spawn UDP receive loop for both datagrams and uni-streams.
-    let defrag = Arc::new(Mutex::new(UdpDefragmenter::new()));
     {
         let rx_conn = quic.clone();
         let sessions_ref = sessions.clone();
         let defrag_ref = defrag.clone();
+        let rx_shutdown_tx = shutdown_tx;
         tokio::spawn(async move {
             const DGRAM_BURST: usize = 32;
             let mut last: Option<(u16, mpsc::WeakSender<UdpReply>)> = None;
@@ -3678,6 +3938,7 @@ async fn dial_outbound(
                 drop(active_tx);
             }
             sessions_ref.lock().unwrap().clear();
+            let _ = rx_shutdown_tx.send(true);
         });
     }
     {
@@ -3737,18 +3998,7 @@ async fn dial_outbound(
         });
     }
 
-    let auth_done = AtomicBool::new(auth_ready.is_none());
-    Ok(Arc::new(OutboundConnection {
-        quic,
-        endpoint,
-        generation,
-        udp_relay_mode: config.udp_relay_mode,
-        sessions,
-        defrag,
-        next_assoc: AtomicU16::new(1),
-        auth_ready,
-        auth_done,
-    }))
+    Ok(conn)
 }
 
 /// A proxied TCP stream over TUIC v5.
@@ -3860,21 +4110,28 @@ impl TuicUdpSession {
         if matches!(self.connection.udp_relay_mode, UdpRelayMode::Quic) {
             self.wait_quic_auth().await?;
         }
-        let pkt_id = self.next_pkt_id.fetch_add(1, Relaxed);
         match self.connection.udp_relay_mode {
             UdpRelayMode::Native => {
                 let limit = self.native_limit();
-                match self.send_native_with_limit(pkt_id, target, &payload, limit)? {
+                let res = send_native_with_retry(
+                    &self.next_pkt_id,
+                    limit,
+                    || self.refresh_native_limit(),
+                    |pkt_id, lim| match self.send_native_with_limit(pkt_id, target, &payload, lim) {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(err)) => Err(Ok(err)),
+                        Err(err) => Err(Err(err)),
+                    },
+                    |err| matches!(err, Ok(quinn::SendDatagramError::TooLarge)),
+                );
+                match res {
                     Ok(()) => Ok(()),
-                    Err(quinn::SendDatagramError::TooLarge) => {
-                        let refreshed = self.refresh_native_limit();
-                        self.send_native_with_limit(pkt_id, target, &payload, refreshed)??;
-                        Ok(())
-                    }
-                    Err(err) => Err(err.into()),
+                    Err(Ok(err)) => Err(err.into()),
+                    Err(Err(err)) => Err(err),
                 }
             }
             UdpRelayMode::Quic => {
+                let pkt_id = self.next_pkt_id.fetch_add(1, Relaxed);
                 let limit = 1500;
                 let first_header_len = PACKET_FIXED_HEADER_LEN + target_tuic_addr_len(target);
                 if first_header_len + payload.len() <= limit {
@@ -4620,5 +4877,703 @@ mod tests {
                 .into_target()
                 .is_err()
         );
+    }
+
+    struct TestTuicServer {
+        listen_addr: SocketAddr,
+        tcp_echo_addr: SocketAddr,
+        udp_echo_addr: SocketAddr,
+        uuid: Uuid,
+        password: String,
+        pin: [u8; 32],
+        inbound: Arc<TuicInbound>,
+        traffic: Arc<Traffic>,
+        shutdown_tx: watch::Sender<bool>,
+        tcp_echo: tokio::task::JoinHandle<()>,
+        udp_echo: tokio::task::JoinHandle<()>,
+        tasks: Vec<tokio::task::JoinHandle<Result<()>>>,
+    }
+
+    impl TestTuicServer {
+        async fn start(zero_rtt: bool, relay_mode: UdpRelayMode, auth_timeout_secs: u64) -> Self {
+            let generated =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let cert_pem = generated.cert.pem();
+            let key_pem = generated.signing_key.serialize_pem();
+            let cert_digest =
+                aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, generated.cert.der());
+            let mut pin = [0u8; 32];
+            pin.copy_from_slice(cert_digest.as_ref());
+
+            let uuid = Uuid::new_v4();
+            let password = "tuic-test-password".to_owned();
+
+            let inbound = Arc::new(
+                TuicInbound::new(TuicInboundConfig {
+                    tag: "tuic-in-test".to_owned(),
+                    addresses: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
+                    users: vec![TuicUser {
+                        uuid,
+                        password: password.clone(),
+                        email: "user@test".to_owned(),
+                    }],
+                    certificates: vec![Certificate {
+                        certificate: Some(cert_pem.lines().map(str::to_owned).collect()),
+                        certificate_file: None,
+                        key: Some(key_pem.lines().map(str::to_owned).collect()),
+                        key_file: None,
+                        ocsp_stapling: 0,
+                        one_time_loading: true,
+                    }],
+                    reject_unknown_sni: false,
+                    alpn: vec!["h3".to_owned(), "tuic".to_owned()],
+                    congestion_control: CongestionControl::Bbr,
+                    udp_relay_mode: relay_mode,
+                    zero_rtt_handshake: zero_rtt,
+                    auth_timeout_secs,
+                    max_idle_time_secs: 15,
+                    udp_idle_secs: 15,
+                    max_external_packet_size: 1500,
+                    sockopt: crate::config::SocketOptions::default(),
+                    sniffing: Sniffing::default(),
+                })
+                .unwrap(),
+            );
+
+            let endpoint = inbound
+                .bind_endpoint(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .unwrap();
+            let listen_addr = endpoint.local_addr().unwrap();
+
+            let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let tcp_echo_addr = tcp_listener.local_addr().unwrap();
+            let tcp_echo = tokio::spawn(async move {
+                while let Ok((mut sock, _)) = tcp_listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        loop {
+                            match sock.read(&mut buf).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    if sock.write_all(&buf[..n]).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    });
+                }
+            });
+
+            let udp_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let udp_echo_addr = udp_sock.local_addr().unwrap();
+            let udp_echo = tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok((n, peer)) = udp_sock.recv_from(&mut buf).await {
+                    let _ = udp_sock.send_to(&buf[..n], peer).await;
+                }
+            });
+
+            let outbounds: Vec<crate::egress::Outbound> = serde_json::from_value(
+                serde_json::json!([{"tag": "direct", "protocol": "freedom"}]),
+            )
+            .unwrap();
+            let router = Router::new(
+                crate::routing::RoutingConfig::default(),
+                outbounds,
+                Some(vec![tcp_echo_addr, udp_echo_addr]),
+                None,
+            )
+            .unwrap();
+            let backend = Arc::new(Backend::Native(router));
+            let traffic = Arc::new(Traffic::default());
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let tasks =
+                inbound.start_bound(&[endpoint], backend.clone(), traffic.clone(), shutdown_rx);
+
+            Self {
+                listen_addr,
+                tcp_echo_addr,
+                udp_echo_addr,
+                uuid,
+                password,
+                pin,
+                inbound,
+                traffic,
+                shutdown_tx,
+                tcp_echo,
+                udp_echo,
+                tasks,
+            }
+        }
+
+        fn outbound_config(
+            &self,
+            zero_rtt: bool,
+            relay_mode: UdpRelayMode,
+            heartbeat_secs: u64,
+        ) -> TuicOutboundConfig {
+            TuicOutboundConfig {
+                server: "127.0.0.1".to_owned(),
+                port: self.listen_addr.port(),
+                uuid: self.uuid,
+                password: self.password.clone(),
+                sni: "localhost".to_owned(),
+                alpn: vec!["h3".to_owned(), "tuic".to_owned()],
+                congestion_control: CongestionControl::Bbr,
+                udp_relay_mode: relay_mode,
+                zero_rtt_handshake: zero_rtt,
+                heartbeat_secs,
+                max_idle_time_secs: 15,
+                allow_insecure: false,
+                pinned_sha256: vec![self.pin],
+                mark: 0,
+                device: String::new(),
+                strategy: crate::address::Strategy::default(),
+            }
+        }
+
+        async fn connect_raw(
+            &self,
+            zero_rtt: bool,
+        ) -> (quinn::Connection, quic::RebindableEndpoint) {
+            let cfg = self.outbound_config(zero_rtt, UdpRelayMode::Native, 0);
+            let client_cfg = build_client_config(&cfg).unwrap();
+            quic::connect_with_endpoint(
+                self.listen_addr,
+                "localhost",
+                client_cfg,
+                &UdpMask::default(),
+                0,
+                "",
+            )
+            .await
+            .unwrap()
+        }
+
+        async fn stop(self) {
+            let _ = self.shutdown_tx.send(true);
+            self.tcp_echo.abort();
+            self.udp_echo.abort();
+            for task in self.tasks {
+                let _ = task.await;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn h5_inbound_buffers_pre_auth_packet_uni_stream_and_rejects_abuse() {
+        let server = TestTuicServer::start(true, UdpRelayMode::Native, 3).await;
+
+        // 1. Send a Packet uni-stream and a Heartbeat uni-stream BEFORE Authenticate.
+        let (conn, _ep) = server.connect_raw(true).await;
+        let payload = Bytes::from_static(b"early-packet-before-auth");
+        let early_pkt = Command::Packet {
+            assoc_id: 7,
+            pkt_id: 1,
+            frag_total: 1,
+            frag_id: 0,
+            size: payload.len() as u16,
+            addr: Address::Socket(server.udp_echo_addr),
+            payload: payload.clone(),
+        }
+        .encode()
+        .unwrap();
+        let mut s1 = conn.open_uni().await.unwrap();
+        s1.write_chunk(early_pkt).await.unwrap();
+        s1.finish().unwrap();
+
+        let hb = Command::Heartbeat.encode().unwrap();
+        let mut s2 = conn.open_uni().await.unwrap();
+        s2.write_chunk(hb).await.unwrap();
+        s2.finish().unwrap();
+
+        // Give the server time to accept and buffer the pre-auth streams.
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(conn.close_reason().is_none());
+
+        // Now send Authenticate on a subsequent uni-stream.
+        let token = export_auth_token(&conn, server.uuid, &server.password).unwrap();
+        let auth = Command::Authenticate {
+            uuid: server.uuid,
+            token,
+        }
+        .encode()
+        .unwrap();
+        let mut s_auth = conn.open_uni().await.unwrap();
+        s_auth.write_chunk(auth).await.unwrap();
+        s_auth.finish().unwrap();
+
+        // The buffered early UDP packet must be dispatched and echoed back.
+        let raw_reply = timeout(Duration::from_secs(5), conn.read_datagram())
+            .await
+            .expect("timed out waiting for early packet echo")
+            .unwrap();
+        let (cmd, _) = Command::decode_bytes(raw_reply).unwrap();
+        match cmd {
+            Command::Packet {
+                assoc_id,
+                addr,
+                payload: got,
+                ..
+            } => {
+                assert_eq!(assoc_id, 7);
+                assert_eq!(addr, Address::Socket(server.udp_echo_addr));
+                assert_eq!(got, payload);
+            }
+            other => panic!("expected echoed Packet, got {other:?}"),
+        }
+        conn.close(0u32.into(), b"done");
+
+        // 2. Unexpected command (Connect on uni-stream) before auth must abort immediately.
+        let (bad_conn, _ep2) = server.connect_raw(false).await;
+        let connect = Command::Connect {
+            addr: Address::Socket(server.tcp_echo_addr),
+        }
+        .encode()
+        .unwrap();
+        let mut s_bad = bad_conn.open_uni().await.unwrap();
+        s_bad.write_chunk(connect).await.unwrap();
+        s_bad.finish().unwrap();
+        timeout(Duration::from_secs(1), bad_conn.closed())
+            .await
+            .expect("server must close connection on unexpected pre-auth command");
+
+        // 3. Exceeding MAX_PRE_AUTH_UNI_STREAMS without Authenticate must abort immediately.
+        let (flood_conn, _ep3) = server.connect_raw(false).await;
+        let hb = Command::Heartbeat.encode().unwrap();
+        for _ in 0..=MAX_PRE_AUTH_UNI_STREAMS {
+            let Ok(mut s) = flood_conn.open_uni().await else {
+                break;
+            };
+            let _ = s.write_chunk(hb.clone()).await;
+            let _ = s.finish();
+        }
+        timeout(Duration::from_secs(1), flood_conn.closed())
+            .await
+            .expect("server must close connection when pre-auth stream cap is exceeded");
+
+        server.stop().await;
+
+        // 4. Repeated early streams must NOT extend the single auth_timeout deadline.
+        let short_server = TestTuicServer::start(false, UdpRelayMode::Native, 1).await;
+        let (slow_conn, _ep4) = short_server.connect_raw(false).await;
+        let hb = Command::Heartbeat.encode().unwrap();
+        let started = Instant::now();
+        let closed_fut = slow_conn.closed();
+        tokio::pin!(closed_fut);
+        let mut ticker = tokio::time::interval(Duration::from_millis(200));
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = &mut closed_fut => break,
+                _ = ticker.tick() => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(3),
+                        "auth_timeout was extended by repeated pre-auth streams"
+                    );
+                    if let Ok(mut s) = slow_conn.open_uni().await {
+                        let _ = s.write_chunk(hb.clone()).await;
+                        let _ = s.finish();
+                    }
+                }
+            }
+        }
+        short_server.stop().await;
+    }
+
+    #[test]
+    fn m9_too_large_retry_allocates_fresh_pkt_id_for_defragmenter() {
+        let target = Target::socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353));
+        let expected_addr = Address::from_target(&target);
+        let payload: Vec<u8> = (0..400).map(|i| (i % 251) as u8).collect();
+        let assoc_id = 9u16;
+        let next_pkt_id = AtomicU16::new(100);
+
+        let mut defrag = UdpDefragmenter::new();
+        let mut attempt_pkt_ids: Vec<(u16, u8)> = Vec::new();
+        let mut reassembled: Option<(Address, Bytes)> = None;
+        let mut first_attempt_failed = false;
+
+        let res = send_native_with_retry(
+            &next_pkt_id,
+            220,    // yields frag_total = 2
+            || 150, // refreshed smaller PMTU -> yields frag_total = 3
+            |pkt_id, limit| {
+                let mut frag_idx = 0usize;
+                encode_fragmented_packets_for_target(
+                    assoc_id,
+                    pkt_id,
+                    &target,
+                    &payload,
+                    limit,
+                    |encoded| {
+                        let current = frag_idx;
+                        frag_idx += 1;
+                        let (cmd, _) = Command::decode_bytes(encoded).unwrap();
+                        let Command::Packet {
+                            assoc_id,
+                            pkt_id,
+                            frag_total,
+                            frag_id,
+                            addr,
+                            payload,
+                            ..
+                        } = cmd
+                        else {
+                            panic!("expected Packet");
+                        };
+                        // On attempt 1, deliver fragment 0 to receiver defragmenter, then
+                        // simulate PMTU drop causing TooLarge on fragment 1.
+                        if !first_attempt_failed && current == 1 {
+                            first_attempt_failed = true;
+                            return Err(quinn::SendDatagramError::TooLarge);
+                        }
+                        attempt_pkt_ids.push((pkt_id, frag_total));
+                        if let Some(done) = defrag
+                            .push(assoc_id, pkt_id, frag_total, frag_id, addr, payload)
+                            .unwrap()
+                        {
+                            reassembled = Some(done);
+                        }
+                        Ok(())
+                    },
+                )
+                .unwrap()
+            },
+            |err| matches!(err, quinn::SendDatagramError::TooLarge),
+        );
+
+        assert!(res.is_ok(), "retry with fresh pkt_id must succeed");
+        assert!(first_attempt_failed);
+        assert_eq!(next_pkt_id.load(Relaxed), 102);
+
+        // Fragment 0 of attempt 1 used pkt_id=100 (frag_total=2);
+        // all 3 fragments of attempt 2 must use fresh pkt_id=101 (frag_total=3).
+        assert_eq!(attempt_pkt_ids[0], (100, 2));
+        assert_eq!(attempt_pkt_ids.len(), 4);
+        assert!(
+            attempt_pkt_ids[1..]
+                .iter()
+                .all(|&(id, total)| id == 101 && total == 3),
+            "retry fragments must use fresh pkt_id 101 with frag_total 3: {attempt_pkt_ids:?}"
+        );
+
+        let (got_addr, got_payload) = reassembled.expect("retry packet must reassemble cleanly");
+        assert_eq!(got_addr, expected_addr);
+        assert_eq!(&got_payload[..], &payload[..]);
+
+        // Contrast: reusing pkt_id=100 (which still has frag_total=2 in defrag) with
+        // frag_total=3 MUST fail with mismatched frag_total.
+        let err = defrag
+            .push(assoc_id, 100, 3, 0, expected_addr, Bytes::from_static(b"x"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("mismatched frag_total"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn m10_allocate_assoc_id_avoids_wraparound_collision_and_errors_when_full() {
+        let mut sessions: quic::FastIntMap<u16, mpsc::Sender<UdpReply>> =
+            quic::FastIntMap::default();
+        let (tx1, mut rx1) = mpsc::channel(4);
+        let (tx2, mut rx2) = mpsc::channel(4);
+        sessions.insert(1, tx1);
+        sessions.insert(2, tx2);
+
+        let next_assoc = AtomicU16::new(u16::MAX);
+        let (tx_a, _rx_a) = mpsc::channel(4);
+        let (tx_b, _rx_b) = mpsc::channel(4);
+        let (tx_c, _rx_c) = mpsc::channel(4);
+
+        assert_eq!(
+            allocate_assoc_id(&next_assoc, &mut sessions, tx_a).unwrap(),
+            u16::MAX
+        );
+        assert_eq!(
+            allocate_assoc_id(&next_assoc, &mut sessions, tx_b).unwrap(),
+            0
+        );
+        // Must skip occupied 1 and 2 on wraparound and allocate 3.
+        assert_eq!(
+            allocate_assoc_id(&next_assoc, &mut sessions, tx_c).unwrap(),
+            3
+        );
+        assert_eq!(next_assoc.load(Relaxed), 4);
+
+        // Existing long-lived associations 1 and 2 must remain intact.
+        sessions
+            .get(&1)
+            .unwrap()
+            .try_send((Address::None, Bytes::from_static(b"one")))
+            .unwrap();
+        sessions
+            .get(&2)
+            .unwrap()
+            .try_send((Address::None, Bytes::from_static(b"two")))
+            .unwrap();
+        assert_eq!(rx1.try_recv().unwrap().1, Bytes::from_static(b"one"));
+        assert_eq!(rx2.try_recv().unwrap().1, Bytes::from_static(b"two"));
+
+        // Filling all 65,536 slots must return an error without overwriting any slot.
+        let (dummy_tx, _dummy_rx) = mpsc::channel(1);
+        for id in 0..=u16::MAX {
+            sessions.entry(id).or_insert_with(|| dummy_tx.clone());
+        }
+        assert_eq!(sessions.len(), 65_536);
+        let (tx_full, _rx_full) = mpsc::channel(1);
+        assert!(allocate_assoc_id(&next_assoc, &mut sessions, tx_full).is_err());
+    }
+
+    #[tokio::test]
+    async fn m11_outbound_connection_drop_closes_quic_and_terminates_tasks() {
+        let server = TestTuicServer::start(false, UdpRelayMode::Native, 5).await;
+        // Long heartbeat interval (60s) proves drop wakes heartbeat immediately.
+        let outbound =
+            TuicOutbound::new(server.outbound_config(false, UdpRelayMode::Native, 60)).unwrap();
+        let outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let router = Router::new(
+            crate::routing::RoutingConfig::default(),
+            outbounds,
+            Some(vec![server.listen_addr]),
+            None,
+        )
+        .unwrap();
+
+        // Establish pooled OutboundConnection via a TCP roundtrip.
+        let mut stream = outbound
+            .tcp(&router, &Target::socket(server.tcp_echo_addr))
+            .await
+            .unwrap();
+        stream.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        timeout(Duration::from_secs(5), stream.read_exact(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        drop(stream);
+
+        let (weak_conn, quic_observer, sessions_weak, defrag_weak, shutdown_tx_observer) = {
+            let guard = outbound.0.connection.read().unwrap();
+            let conn = guard.as_ref().expect("pooled connection");
+            // Only the pool holds a strong Arc<OutboundConnection>; spawned tasks must not.
+            assert_eq!(Arc::strong_count(conn), 1);
+            assert_eq!(conn.shutdown_tx.receiver_count(), 1);
+            (
+                Arc::downgrade(conn),
+                conn.quic.clone(),
+                Arc::downgrade(&conn.sessions),
+                Arc::downgrade(&conn.defrag),
+                conn.shutdown_tx.clone(),
+            )
+        };
+        // OutboundConnection + datagram recv task + uni-stream recv task = 3 strong refs.
+        assert_eq!(sessions_weak.strong_count(), 3);
+
+        // Dropping TuicOutbound without calling reset_connections() must trigger
+        // OutboundConnection::drop, close QUIC, and terminate heartbeat + recv tasks.
+        drop(outbound);
+
+        assert!(
+            weak_conn.upgrade().is_none(),
+            "OutboundConnection must be dropped immediately when TuicOutbound drops"
+        );
+        assert!(
+            quic_observer.close_reason().is_some(),
+            "Drop for OutboundConnection must close the underlying QUIC connection"
+        );
+
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if sessions_weak.strong_count() == 0
+                    && defrag_weak.strong_count() == 0
+                    && shutdown_tx_observer.receiver_count() == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("heartbeat and recv tasks must terminate promptly on OutboundConnection drop");
+
+        server.stop().await;
+    }
+
+    #[tokio::test]
+    async fn m13_closed_cached_udp_session_falls_back_and_recreates() {
+        let now = tokio::time::Instant::now();
+        let target = Target::socket(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 5353));
+
+        // 1. Unit check on try_send_cached_udp: open -> closed rx (live tx) -> dropped tx.
+        let (tx, mut rx) = mpsc::channel(4);
+        let cached = CachedUdpSession {
+            assoc_id: 1,
+            tx: tx.downgrade(),
+            direct: Arc::new(udp::Direct::default()),
+            activity: Arc::new(Activity::new()),
+            last_addr: None,
+        };
+        try_send_cached_udp(&cached, &target, Bytes::from_static(b"alive"), now).unwrap();
+        assert_eq!(rx.try_recv().unwrap().data, Bytes::from_static(b"alive"));
+
+        // Drop rx while tx is STILL alive (tx.upgrade() == Some, tx.is_closed() == true).
+        drop(rx);
+        let returned =
+            try_send_cached_udp(&cached, &target, Bytes::from_static(b"must-retry"), now)
+                .expect_err("closed receiver must return Err(data) instead of dropping");
+        assert_eq!(returned, Bytes::from_static(b"must-retry"));
+
+        // Drop tx as well (tx.upgrade() == None).
+        drop(tx);
+        let returned2 =
+            try_send_cached_udp(&cached, &target, Bytes::from_static(b"must-retry-2"), now)
+                .expect_err("dropped sender must return Err(data)");
+        assert_eq!(returned2, Bytes::from_static(b"must-retry-2"));
+
+        // 2. End-to-end inbound test: Native datagram populates dgram_loop's cached session
+        // and udp::Direct; Dissociate via uni-stream closes the session while dgram_loop
+        // still caches it; a subsequent datagram on the same assoc_id must recreate cleanly.
+        let server = TestTuicServer::start(false, UdpRelayMode::Native, 5).await;
+        let (conn, _ep) = server.connect_raw(false).await;
+        let token = export_auth_token(&conn, server.uuid, &server.password).unwrap();
+        let auth = Command::Authenticate {
+            uuid: server.uuid,
+            token,
+        }
+        .encode()
+        .unwrap();
+        let mut s_auth = conn.open_uni().await.unwrap();
+        s_auth.write_chunk(auth).await.unwrap();
+        s_auth.finish().unwrap();
+
+        let send_dgram = |assoc_id: u16, pkt_id: u16, data: &'static [u8]| {
+            let encoded = Command::Packet {
+                assoc_id,
+                pkt_id,
+                frag_total: 1,
+                frag_id: 0,
+                size: data.len() as u16,
+                addr: Address::Socket(server.udp_echo_addr),
+                payload: Bytes::from_static(data),
+            }
+            .encode()
+            .unwrap();
+            conn.send_datagram(encoded).unwrap();
+        };
+
+        // First packet populates dgram_loop's `last` cache (and publishes udp::Direct).
+        send_dgram(42, 1, b"before-dissociate");
+        let raw1 = timeout(Duration::from_secs(5), conn.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        let (cmd1, _) = Command::decode_bytes(raw1).unwrap();
+        match cmd1 {
+            Command::Packet { payload, .. } => {
+                assert_eq!(payload, Bytes::from_static(b"before-dissociate"))
+            }
+            other => panic!("expected Packet, got {other:?}"),
+        }
+
+        // Send Dissociate on uni-stream: closes assoc 42 in udp_sessions, while
+        // dgram_loop's local `last` still holds the stale CachedUdpSession for assoc 42.
+        let dissoc = Command::Dissociate { assoc_id: 42 }.encode().unwrap();
+        let mut s_dis = conn.open_uni().await.unwrap();
+        s_dis.write_chunk(dissoc).await.unwrap();
+        s_dis.finish().unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // Send a new datagram on the SAME assoc_id: must detect closed cached session,
+        // fall back to dispatch_inbound_udp_target, recreate assoc 42, and deliver reply!
+        send_dgram(42, 2, b"after-dissociate-reuse");
+        let raw2 = timeout(Duration::from_secs(5), conn.read_datagram())
+            .await
+            .expect("packet after dissociate was silently dropped instead of recreated")
+            .unwrap();
+        let (cmd2, _) = Command::decode_bytes(raw2).unwrap();
+        match cmd2 {
+            Command::Packet {
+                assoc_id, payload, ..
+            } => {
+                assert_eq!(assoc_id, 42);
+                assert_eq!(payload, Bytes::from_static(b"after-dissociate-reuse"));
+            }
+            other => panic!("expected Packet, got {other:?}"),
+        }
+
+        // 3. Direct unit check on dispatch_inbound_udp_target: a stale closed entry
+        // still sitting in udp_sessions map must be evicted and replaced with a live session.
+        let probe_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_sock.local_addr().unwrap();
+        let probe_outbounds: Vec<crate::egress::Outbound> =
+            serde_json::from_value(serde_json::json!([{"tag": "direct", "protocol": "freedom"}]))
+                .unwrap();
+        let probe_router = Router::new(
+            crate::routing::RoutingConfig::default(),
+            probe_outbounds,
+            Some(vec![probe_addr]),
+            None,
+        )
+        .unwrap();
+        let user = server
+            .inbound
+            .users
+            .read()
+            .unwrap()
+            .get(&server.uuid)
+            .unwrap()
+            .clone();
+        let inbound_session = Arc::new(InboundSession {
+            user,
+            peer: conn.remote_address(),
+            listener: server.listen_addr,
+            inbound: server.inbound.clone(),
+            backend: Arc::new(Backend::Native(probe_router)),
+            traffic: server.traffic.clone(),
+        });
+        let udp_sessions: Arc<Mutex<quic::FastIntMap<u16, UdpSessionHandle>>> =
+            Arc::new(Mutex::new(quic::FastIntMap::default()));
+        let (stale_tx, stale_rx) = mpsc::channel(4);
+        drop(stale_rx);
+        let stale_activity = Arc::new(Activity::new());
+        udp_sessions.lock().unwrap().insert(
+            99,
+            UdpSessionHandle {
+                tx: stale_tx,
+                direct: Arc::new(udp::Direct::default()),
+                activity: stale_activity.clone(),
+            },
+        );
+        let (closed_tx, closed_rx) = watch::channel(false);
+        let recreated = dispatch_inbound_udp_target(
+            &conn,
+            &inbound_session,
+            &udp_sessions,
+            &closed_rx,
+            99,
+            Target::socket(probe_addr),
+            Bytes::from_static(b"recreated-from-stale-map"),
+            tokio::time::Instant::now(),
+        )
+        .expect("must recreate session when map holds a closed entry");
+        assert!(
+            !Arc::ptr_eq(&recreated.activity, &stale_activity),
+            "recreated session must replace stale handle"
+        );
+        let mut probe_buf = [0u8; 64];
+        let (n, _) = timeout(Duration::from_secs(5), probe_sock.recv_from(&mut probe_buf))
+            .await
+            .expect("recreated session did not forward packet")
+            .unwrap();
+        assert_eq!(&probe_buf[..n], b"recreated-from-stale-map");
+        let _ = closed_tx.send(true);
+        conn.close(0u32.into(), b"done");
+        server.stop().await;
     }
 }

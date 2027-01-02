@@ -36,16 +36,14 @@ pub(crate) fn close_should_drain(
     send_queue: usize,
     deadline_live: bool,
 ) -> bool {
-    deadline_live
-        && matches!(
-            state,
-            TcpState::Established
-                | TcpState::CloseWait
-                | TcpState::FinWait1
-                | TcpState::Closing
-                | TcpState::LastAck
-        )
-        && (pending_write || send_queue > 0)
+    if !deadline_live {
+        return false;
+    }
+    match state {
+        TcpState::FinWait1 | TcpState::Closing | TcpState::LastAck => true,
+        TcpState::Established | TcpState::CloseWait => pending_write || send_queue > 0,
+        _ => false,
+    }
 }
 
 /// Converts a `std::time::Instant` relative to `epoch` into a `smoltcp::time::Instant`.
@@ -1076,12 +1074,15 @@ impl TcpSocketPool {
 // Minimal IPv4/IPv6 + TCP-SYN / UDP packet inspection & UDP construction
 // ---------------------------------------------------------------------------
 
+const MAX_IPV6_EXT_HEADERS: usize = 8;
+
 pub struct ParsedIp<'a> {
     pub src: IpAddr,
     pub dst: IpAddr,
     pub proto: u8,
     pub is_fragment: bool,
     pub payload: &'a [u8],
+    ipv4_header: Option<&'a [u8]>,
 }
 
 impl<'a> ParsedIp<'a> {
@@ -1127,22 +1128,42 @@ impl<'a> ParsedIp<'a> {
         ))
     }
 
-    /// True if this already-parsed non-fragmented TCP packet is a bare SYN (`SYN=1, ACK=0`)
-    /// with a valid header and TCP checksum.
+    /// True if this already-parsed non-fragmented TCP packet is a bare SYN
+    /// (`SYN=1, ACK=0, RST=0, FIN=0`) with valid IPv4/TCP headers, non-zero ports,
+    /// unicast destination, and valid checksums.
     #[inline]
     pub fn is_valid_tcp_syn(&self) -> bool {
         if self.proto != 6 || self.is_fragment || self.payload.len() < 20 {
             return false;
         }
-        // Check SYN (0x02) set, ACK (0x10) clear BEFORE verifying the TCP checksum
+        // Check SYN=1, ACK=0, RST=0, FIN=0 BEFORE verifying checksums
         // so non-SYN packets (~99.9% of TCP traffic) skip software checksum verification.
-        if (self.payload[13] & 0x12) != 0x02 {
+        if (self.payload[13] & 0x17) != 0x02 {
             return false;
+        }
+        if self.is_multicast_or_broadcast() {
+            return false;
+        }
+        let src_port = u16::from_be_bytes([self.payload[0], self.payload[1]]);
+        let dst_port = u16::from_be_bytes([self.payload[2], self.payload[3]]);
+        if src_port == 0 || dst_port == 0 {
+            return false;
+        }
+        if let Some(hdr) = self.ipv4_header {
+            if finish_checksum(checksum_sum(hdr)) != 0 {
+                return false;
+            }
         }
         let Ok(tcp) = smoltcp::wire::TcpPacket::new_checked(self.payload) else {
             return false;
         };
-        tcp.verify_checksum(&to_smol_ip(self.src), &to_smol_ip(self.dst))
+        smoltcp::wire::TcpRepr::parse(
+            &tcp,
+            &to_smol_ip(self.src),
+            &to_smol_ip(self.dst),
+            &ChecksumCapabilities::default(),
+        )
+        .is_ok()
     }
 }
 
@@ -1167,6 +1188,7 @@ pub fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIp<'_>> {
                 proto: pkt[9],
                 is_fragment,
                 payload: &pkt[ihl..total_len],
+                ipv4_header: Some(&pkt[..ihl]),
             })
         }
         6 => {
@@ -1174,18 +1196,47 @@ pub fn parse_ip_packet(pkt: &[u8]) -> Option<ParsedIp<'_>> {
                 return None;
             }
             let payload_len = usize::from(u16::from_be_bytes([pkt[4], pkt[5]]));
-            if 40 + payload_len > pkt.len() {
+            let end = 40usize.checked_add(payload_len)?;
+            if end > pkt.len() {
                 return None;
             }
             let src_bytes: [u8; 16] = pkt[8..24].try_into().ok()?;
             let dst_bytes: [u8; 16] = pkt[24..40].try_into().ok()?;
-            let proto = pkt[6];
+            let mut proto = pkt[6];
+            let mut offset = 40usize;
+            let mut is_fragment = false;
+            for _ in 0..MAX_IPV6_EXT_HEADERS {
+                match proto {
+                    0 | 43 | 60 => {
+                        if offset.checked_add(2)? > end {
+                            return None;
+                        }
+                        let next_hdr = pkt[offset];
+                        let hdr_len = (usize::from(pkt[offset + 1]) + 1) * 8;
+                        let next_offset = offset.checked_add(hdr_len)?;
+                        if next_offset > end {
+                            return None;
+                        }
+                        proto = next_hdr;
+                        offset = next_offset;
+                    }
+                    44 => {
+                        if offset.checked_add(8)? > end {
+                            return None;
+                        }
+                        is_fragment = true;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
             Some(ParsedIp {
                 src: IpAddr::V6(Ipv6Addr::from(src_bytes)),
                 dst: IpAddr::V6(Ipv6Addr::from(dst_bytes)),
                 proto,
-                is_fragment: proto == 44,
-                payload: &pkt[40..40 + payload_len],
+                is_fragment,
+                payload: &pkt[offset..end],
+                ipv4_header: None,
             })
         }
         _ => None,
@@ -1958,5 +2009,119 @@ mod tests {
         assert_eq!(c.as_ref(), big.as_slice());
         assert_eq!(a.as_ref(), b"hello");
         assert_eq!(b.as_ref(), b"world");
+    }
+
+    fn build_ipv6_with_exts(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        first_next_hdr: u8,
+        ext_and_l4: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = vec![0u8; 40 + ext_and_l4.len()];
+        pkt[0] = 0x60;
+        pkt[4..6].copy_from_slice(&(ext_and_l4.len() as u16).to_be_bytes());
+        pkt[6] = first_next_hdr;
+        pkt[7] = 64;
+        pkt[8..24].copy_from_slice(&src.octets());
+        pkt[24..40].copy_from_slice(&dst.octets());
+        pkt[40..].copy_from_slice(ext_and_l4);
+        pkt
+    }
+
+    #[test]
+    fn ipv6_extension_headers_wrap_tcp_syn_and_udp() {
+        let src6: Ipv6Addr = "fd00::2".parse().unwrap();
+        let dst6: Ipv6Addr = "fd00::1".parse().unwrap();
+
+        // Hop-by-Hop (0, 8B) -> Routing (43, 8B) -> Destination Options (60, 16B) -> TCP (6)
+        let mut ext_tcp = Vec::new();
+        ext_tcp.extend_from_slice(&[43, 0, 0, 0, 0, 0, 0, 0]);
+        ext_tcp.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
+        ext_tcp.extend_from_slice(&[6, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let tcp_offset = ext_tcp.len();
+        ext_tcp.resize(tcp_offset + 20, 0);
+        ext_tcp[tcp_offset..tcp_offset + 2].copy_from_slice(&51234u16.to_be_bytes());
+        ext_tcp[tcp_offset + 2..tcp_offset + 4].copy_from_slice(&443u16.to_be_bytes());
+        ext_tcp[tcp_offset + 12] = 5 << 4;
+        ext_tcp[tcp_offset + 13] = 0x02; // SYN
+        ext_tcp[tcp_offset + 14..tcp_offset + 16].copy_from_slice(&4096u16.to_be_bytes());
+        smoltcp::wire::TcpPacket::new_unchecked(&mut ext_tcp[tcp_offset..]).fill_checksum(
+            &IpAddress::Ipv6(Ipv6Address::from(src6)),
+            &IpAddress::Ipv6(Ipv6Address::from(dst6)),
+        );
+        let pkt_syn = build_ipv6_with_exts(src6, dst6, 0, &ext_tcp);
+        let parsed = parse_ip_packet(&pkt_syn).expect("parse IPv6 + 3 ext headers + TCP SYN");
+        assert_eq!(parsed.proto, 6);
+        assert!(!parsed.is_fragment);
+        assert!(parsed.is_valid_tcp_syn());
+        assert_eq!(
+            parsed.tcp_tuple(),
+            Some((
+                SocketAddr::new(IpAddr::V6(src6), 51234),
+                SocketAddr::new(IpAddr::V6(dst6), 443),
+            ))
+        );
+
+        // Hop-by-Hop (0) -> Routing (43) -> Destination Options (60) -> UDP (17)
+        let udp_src = SocketAddr::new(IpAddr::V6(src6), 12345);
+        let udp_dst = SocketAddr::new(IpAddr::V6(dst6), 53);
+        let base_udp = build_udp_packet(udp_src, udp_dst, b"ext-udp").unwrap();
+        let udp_l4 = &base_udp[40..];
+        let mut ext_udp = Vec::new();
+        ext_udp.extend_from_slice(&[43, 0, 0, 0, 0, 0, 0, 0]);
+        ext_udp.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
+        ext_udp.extend_from_slice(&[17, 0, 0, 0, 0, 0, 0, 0]);
+        ext_udp.extend_from_slice(udp_l4);
+        let pkt_udp = build_ipv6_with_exts(src6, dst6, 0, &ext_udp);
+        let parsed_udp = parse_ip_packet(&pkt_udp).expect("parse IPv6 + 3 ext headers + UDP");
+        assert_eq!(parsed_udp.proto, 17);
+        assert!(!parsed_udp.is_fragment);
+        assert_eq!(parsed_udp.udp(), Some((udp_src, udp_dst, &b"ext-udp"[..])));
+    }
+
+    #[test]
+    fn ipv6_extension_headers_fragment_malformed_and_depth_cap() {
+        let src6: Ipv6Addr = "fd00::2".parse().unwrap();
+        let dst6: Ipv6Addr = "fd00::1".parse().unwrap();
+
+        // Nested Fragment header (44) after Hop-by-Hop (0) -> Routing (43) -> DestOpt (60).
+        let mut frag = Vec::new();
+        frag.extend_from_slice(&[43, 0, 0, 0, 0, 0, 0, 0]);
+        frag.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
+        frag.extend_from_slice(&[44, 0, 0, 0, 0, 0, 0, 0]);
+        frag.extend_from_slice(&[17, 0, 0, 1, 0, 0, 0, 1]); // 8-byte Fragment header (next=UDP)
+        frag.extend_from_slice(&[0u8; 20]); // fragmented payload
+        let pkt_frag = build_ipv6_with_exts(src6, dst6, 0, &frag);
+        let parsed_frag = parse_ip_packet(&pkt_frag).expect("fragmented IPv6 still parses");
+        assert!(parsed_frag.is_fragment);
+        assert_eq!(parsed_frag.proto, 44);
+        assert!(parsed_frag.udp().is_none());
+        assert!(parsed_frag.tcp_tuple().is_none());
+        assert!(!parsed_frag.is_valid_tcp_syn());
+
+        // Truncated extension header (< 2 bytes remaining).
+        let pkt_trunc_2 = build_ipv6_with_exts(src6, dst6, 0, &[60]);
+        assert!(parse_ip_packet(&pkt_trunc_2).is_none());
+
+        // Extension header whose Hdr Ext Len overflows packet end.
+        let pkt_trunc_len = build_ipv6_with_exts(src6, dst6, 60, &[17, 2, 0, 0, 0, 0, 0, 0]);
+        assert!(parse_ip_packet(&pkt_trunc_len).is_none());
+
+        // Truncated Fragment header (< 8 bytes remaining).
+        let pkt_trunc_frag = build_ipv6_with_exts(src6, dst6, 44, &[17, 0, 0, 0, 0, 0, 0]);
+        assert!(parse_ip_packet(&pkt_trunc_frag).is_none());
+
+        // > MAX_IPV6_EXT_HEADERS (10 chained DestOpt headers) stops safely without looping.
+        let mut chain = Vec::new();
+        for _ in 0..9 {
+            chain.extend_from_slice(&[60, 0, 0, 0, 0, 0, 0, 0]);
+        }
+        chain.extend_from_slice(&[6, 0, 0, 0, 0, 0, 0, 0]);
+        chain.extend_from_slice(&[0u8; 20]);
+        let pkt_deep = build_ipv6_with_exts(src6, dst6, 60, &chain);
+        let parsed_deep = parse_ip_packet(&pkt_deep).expect("deep chain must not panic");
+        assert_eq!(parsed_deep.proto, 60);
+        assert!(!parsed_deep.is_fragment);
+        assert!(parsed_deep.tcp_tuple().is_none());
     }
 }

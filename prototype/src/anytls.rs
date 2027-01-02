@@ -5,7 +5,7 @@
 //! - Configurable traffic-shaping padding scheme (`stop`, ranges, checkmarks)
 //! - Framed session multiplexing (`CMD_WASTE`, `CMD_SYN`, `CMD_PSH`, `CMD_FIN`,
 //!   `CMD_SETTINGS`, `CMD_ALERT`, `CMD_UPDATE_PADDING_SCHEME`, `CMD_SYNACK`,
-//!   `CMD_HEARTBEAT`, `CMD_SERVER_SETTINGS`)
+//!   `CMD_HEART_REQUEST`, `CMD_HEART_RESPONSE`, `CMD_SERVER_SETTINGS`)
 //! - Inbound session acceptor (`AnyTlsInbound`)
 //! - Outbound reusable TLS session pool (`AnyTlsClientPool`)
 
@@ -15,7 +15,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -67,10 +67,23 @@ const WRITER_BATCH_IOV: usize = 32;
 /// Streaming read buffer capacity for the session reader task.
 const READER_BUF_CAP: usize = 128 * 1024;
 
-/// Static pre-encoded 7-byte `CMD_HEARTBEAT` frame (zero heap allocation).
-const HEARTBEAT_FRAME: Bytes = Bytes::from_static(&[CMD_HEARTBEAT, 0, 0, 0, 0, 0, 0]);
+/// Static pre-encoded 7-byte `CMD_HEART_REQUEST` frame (zero heap allocation).
+const HEART_REQUEST_FRAME: Bytes = Bytes::from_static(&[CMD_HEART_REQUEST, 0, 0, 0, 0, 0, 0]);
 
-// Command byte values.
+/// Static pre-encoded 7-byte `CMD_HEART_RESPONSE` frame (zero heap allocation).
+const HEART_RESPONSE_FRAME: Bytes = Bytes::from_static(&[CMD_HEART_RESPONSE, 0, 0, 0, 0, 0, 0]);
+
+/// Maximum queued driver-generated control frames before read polling pauses
+/// until write readiness drains `ctrl_out`.
+const MAX_CTRL_OUT: usize = 256;
+
+/// Upper bounds for parsed padding schemes (protects against remote OOM / CPU abuse).
+const MAX_PADDING_STOP: usize = 64;
+const MAX_PADDING_RULES: usize = 64;
+const MAX_PADDING_ELEMENTS_PER_RULE: usize = 64;
+const MAX_PADDING_RANGE_HI: usize = MAX_FRAME_PAYLOAD + FRAME_HEADER_LEN;
+
+// Command byte values (AnyTLS v2 wire spec).
 pub const CMD_WASTE: u8 = 0;
 pub const CMD_SYN: u8 = 1;
 pub const CMD_PSH: u8 = 2;
@@ -79,8 +92,9 @@ pub const CMD_SETTINGS: u8 = 4;
 pub const CMD_ALERT: u8 = 5;
 pub const CMD_UPDATE_PADDING_SCHEME: u8 = 6;
 pub const CMD_SYNACK: u8 = 7;
-pub const CMD_HEARTBEAT: u8 = 8;
-pub const CMD_SERVER_SETTINGS: u8 = 9;
+pub const CMD_HEART_REQUEST: u8 = 8;
+pub const CMD_HEART_RESPONSE: u8 = 9;
+pub const CMD_SERVER_SETTINGS: u8 = 10;
 
 // SOCKS5 address types used in `CMD_SYN` payload.
 const ATYP_IPV4: u8 = 0x01;
@@ -350,6 +364,10 @@ impl PaddingScheme {
                 let n: usize = v
                     .parse()
                     .with_context(|| format!("invalid stop value in padding scheme: {v}"))?;
+                ensure!(
+                    n <= MAX_PADDING_STOP,
+                    "padding scheme stop {n} exceeds maximum {MAX_PADDING_STOP}"
+                );
                 stop = Some(n);
             } else {
                 let pkt_idx: usize = k
@@ -361,6 +379,10 @@ impl PaddingScheme {
                     if tok.is_empty() {
                         continue;
                     }
+                    ensure!(
+                        elements.len() < MAX_PADDING_ELEMENTS_PER_RULE,
+                        "padding rule for packet {pkt_idx} exceeds maximum {MAX_PADDING_ELEMENTS_PER_RULE} elements"
+                    );
                     if tok == "c" {
                         elements.push(PaddingElement::CheckMark);
                     } else if let Some((lo_s, hi_s)) = tok.split_once('-') {
@@ -373,19 +395,41 @@ impl PaddingScheme {
                             .parse()
                             .with_context(|| format!("invalid range end: {tok}"))?;
                         ensure!(lo <= hi, "padding range start > end: {tok}");
+                        ensure!(
+                            hi <= MAX_PADDING_RANGE_HI,
+                            "padding range end {hi} exceeds maximum {MAX_PADDING_RANGE_HI}: {tok}"
+                        );
                         elements.push(PaddingElement::Range(lo, hi));
                     } else {
                         let exact: usize = tok
                             .parse()
                             .with_context(|| format!("invalid padding element: {tok}"))?;
+                        ensure!(
+                            exact <= MAX_PADDING_RANGE_HI,
+                            "padding target size {exact} exceeds maximum {MAX_PADDING_RANGE_HI}: {tok}"
+                        );
                         elements.push(PaddingElement::Range(exact, exact));
                     }
+                }
+                if !rules.contains_key(&pkt_idx) && rules.len() >= MAX_PADDING_RULES {
+                    bail!("padding scheme rule count exceeds maximum {MAX_PADDING_RULES}");
                 }
                 rules.insert(pkt_idx, elements);
             }
         }
 
-        let stop = stop.unwrap_or_else(|| rules.keys().copied().max().map_or(0, |m| m + 1));
+        let stop = match stop {
+            Some(n) => n,
+            None => rules
+                .keys()
+                .copied()
+                .max()
+                .map_or(0, |m| m.saturating_add(1)),
+        };
+        ensure!(
+            stop <= MAX_PADDING_STOP,
+            "padding scheme stop {stop} exceeds maximum {MAX_PADDING_STOP}"
+        );
         let wire_string = raw.join("\n");
         let digest = md5::compute(wire_string.as_bytes());
         let md5_hex = format!("{digest:x}");
@@ -547,8 +591,10 @@ impl FastRng {
         if lo >= hi {
             return lo;
         }
-        let span = (hi - lo) as u64 + 1;
-        lo + (self.next_u64() % span) as usize
+        match ((hi - lo) as u64).checked_add(1) {
+            Some(span) => lo + (self.next_u64() % span) as usize,
+            None => lo.wrapping_add(self.next_u64() as usize),
+        }
     }
 }
 
@@ -568,7 +614,8 @@ pub enum FrameCommand {
     Alert = CMD_ALERT,
     UpdatePaddingScheme = CMD_UPDATE_PADDING_SCHEME,
     SynAck = CMD_SYNACK,
-    Heartbeat = CMD_HEARTBEAT,
+    HeartRequest = CMD_HEART_REQUEST,
+    HeartResponse = CMD_HEART_RESPONSE,
     ServerSettings = CMD_SERVER_SETTINGS,
 }
 
@@ -583,7 +630,8 @@ impl FrameCommand {
             CMD_ALERT => Ok(Self::Alert),
             CMD_UPDATE_PADDING_SCHEME => Ok(Self::UpdatePaddingScheme),
             CMD_SYNACK => Ok(Self::SynAck),
-            CMD_HEARTBEAT => Ok(Self::Heartbeat),
+            CMD_HEART_REQUEST => Ok(Self::HeartRequest),
+            CMD_HEART_RESPONSE => Ok(Self::HeartResponse),
             CMD_SERVER_SETTINGS => Ok(Self::ServerSettings),
             _ => bail!("unknown AnyTLS frame command: {v}"),
         }
@@ -670,8 +718,12 @@ impl Frame {
         Self::new(FrameCommand::UpdatePaddingScheme, 0, scheme.wire_bytes())
     }
 
-    pub fn heartbeat() -> Self {
-        Self::new(FrameCommand::Heartbeat, 0, Bytes::new())
+    pub fn heart_request() -> Self {
+        Self::new(FrameCommand::HeartRequest, 0, Bytes::new())
+    }
+
+    pub fn heart_response() -> Self {
+        Self::new(FrameCommand::HeartResponse, 0, Bytes::new())
     }
 
     /// Appends the encoded wire bytes of this frame into `out`.
@@ -910,6 +962,7 @@ pub fn decode_socks_addr(buf: &[u8]) -> Result<(Target, usize)> {
             ensure!(buf.len() >= 1 + 4 + 2, "truncated IPv4 address in CMD_SYN");
             let ip = Ipv4Addr::new(buf[1], buf[2], buf[3], buf[4]);
             let port = u16::from_be_bytes([buf[5], buf[6]]);
+            ensure!(port != 0, "invalid port 0 in CMD_SYN");
             Ok((
                 Target {
                     host: Host::Ip(IpAddr::V4(ip)),
@@ -924,6 +977,7 @@ pub fn decode_socks_addr(buf: &[u8]) -> Result<(Target, usize)> {
             octets.copy_from_slice(&buf[1..17]);
             let ip = Ipv6Addr::from(octets);
             let port = u16::from_be_bytes([buf[17], buf[18]]);
+            ensure!(port != 0, "invalid port 0 in CMD_SYN");
             Ok((
                 Target {
                     host: Host::Ip(IpAddr::V6(ip)),
@@ -941,8 +995,9 @@ pub fn decode_socks_addr(buf: &[u8]) -> Result<(Target, usize)> {
             );
             let raw_domain =
                 std::str::from_utf8(&buf[2..2 + len]).context("non-UTF8 domain in CMD_SYN")?;
-            let domain = validate_domain(raw_domain)?.to_owned();
+            let domain = validate_domain(raw_domain)?.to_ascii_lowercase();
             let port = u16::from_be_bytes([buf[2 + len], buf[2 + len + 1]]);
+            ensure!(port != 0, "invalid port 0 in CMD_SYN");
             Ok((
                 Target {
                     host: Host::Name(domain),
@@ -966,6 +1021,7 @@ pub struct AnyTlsStream {
     read_buf: Bytes,
     write_tx: PollSender<Bytes>,
     shared: Arc<SessionShared>,
+    syn_ack_err: Arc<OnceLock<String>>,
     closed: bool,
 }
 
@@ -975,6 +1031,7 @@ impl AnyTlsStream {
         read_rx: mpsc::Receiver<Bytes>,
         write_tx: mpsc::Sender<Bytes>,
         shared: Arc<SessionShared>,
+        syn_ack_err: Arc<OnceLock<String>>,
     ) -> Self {
         Self {
             stream_id,
@@ -982,8 +1039,16 @@ impl AnyTlsStream {
             read_buf: Bytes::new(),
             write_tx: PollSender::new(write_tx),
             shared,
+            syn_ack_err,
             closed: false,
         }
+    }
+
+    #[inline]
+    fn syn_ack_io_error(&self) -> Option<io::Error> {
+        self.syn_ack_err
+            .get()
+            .map(|msg| io::Error::other(format!("AnyTLS SYNACK error: {msg}")))
     }
 
     pub fn stream_id(&self) -> u32 {
@@ -1023,7 +1088,12 @@ impl AsyncRead for AnyTlsStream {
                         }
                         break;
                     }
-                    Poll::Ready(None) => return Poll::Ready(Ok(())), // True EOF
+                    Poll::Ready(None) => {
+                        if let Some(err) = self.syn_ack_io_error() {
+                            return Poll::Ready(Err(err));
+                        }
+                        return Poll::Ready(Ok(())); // True EOF
+                    }
                     Poll::Pending => return Poll::Pending,
                 }
             }
@@ -1058,6 +1128,10 @@ impl AsyncWrite for AnyTlsStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if let Some(err) = this.syn_ack_io_error() {
+            this.closed = true;
+            return Poll::Ready(Err(err));
+        }
         if this.closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -1107,6 +1181,10 @@ impl AsyncWrite for AnyTlsStream {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if let Some(err) = this.syn_ack_io_error() {
+            this.closed = true;
+            return Poll::Ready(Err(err));
+        }
         if this.closed {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -1164,7 +1242,12 @@ impl AsyncWrite for AnyTlsStream {
     }
 
     fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        self.get_mut().write_tx.abort_send();
+        let this = self.get_mut();
+        this.write_tx.abort_send();
+        if let Some(err) = this.syn_ack_io_error() {
+            this.closed = true;
+            return Poll::Ready(Err(err));
+        }
         Poll::Ready(Ok(()))
     }
 
@@ -1191,7 +1274,7 @@ impl AsyncWrite for AnyTlsStream {
 impl Drop for AnyTlsStream {
     fn drop(&mut self) {
         self.write_tx.abort_send();
-        if !self.closed {
+        if !self.closed && self.syn_ack_err.get().is_none() {
             self.closed = true;
             if let Some(tx) = self.write_tx.get_ref() {
                 let _ = tx.try_send(encode_fin_bytes(self.stream_id));
@@ -1205,8 +1288,13 @@ impl Drop for AnyTlsStream {
 // Multiplexed session
 // ---------------------------------------------------------------------------
 
+struct StreamEntry {
+    tx: mpsc::Sender<Bytes>,
+    syn_ack_err: Arc<OnceLock<String>>,
+}
+
 struct SessionShared {
-    streams: Mutex<crate::quic::FastIntMap<u32, mpsc::Sender<Bytes>>>,
+    streams: Mutex<crate::quic::FastIntMap<u32, StreamEntry>>,
     syn_acks: Mutex<crate::quic::FastIntMap<u32, oneshot::Sender<Result<()>>>>,
     active_stream_count: AtomicUsize,
     padding: RwLock<Arc<PaddingScheme>>,
@@ -1226,7 +1314,7 @@ impl SessionShared {
             syn_acks: Mutex::new(crate::quic::FastIntMap::default()),
             active_stream_count: AtomicUsize::new(0),
             padding: RwLock::new(padding),
-            peer_version: AtomicU32::new(PROTOCOL_VERSION as u32),
+            peer_version: AtomicU32::new(1),
             closed: AtomicBool::new(false),
             active: AtomicBool::new(false),
             last_active_ms: AtomicU64::new(0),
@@ -1235,11 +1323,35 @@ impl SessionShared {
     }
 
     #[inline]
-    fn insert_stream(&self, stream_id: u32, tx: mpsc::Sender<Bytes>) {
+    fn has_stream(&self, stream_id: u32) -> bool {
+        self.streams.lock().unwrap().contains_key(&stream_id)
+    }
+
+    #[inline]
+    fn try_insert_stream(
+        &self,
+        stream_id: u32,
+        entry: StreamEntry,
+    ) -> std::result::Result<(), StreamEntry> {
         let mut streams = self.streams.lock().unwrap();
-        streams.insert(stream_id, tx);
+        if streams.contains_key(&stream_id) {
+            return Err(entry);
+        }
+        streams.insert(stream_id, entry);
         self.active_stream_count
             .store(streams.len(), Ordering::Relaxed);
+        Ok(())
+    }
+
+    #[inline]
+    fn fail_stream_syn_ack(&self, stream_id: u32, msg: String) {
+        if let Ok(mut streams) = self.streams.lock() {
+            if let Some(entry) = streams.remove(&stream_id) {
+                let _ = entry.syn_ack_err.set(msg);
+                self.active_stream_count
+                    .store(streams.len(), Ordering::Relaxed);
+            }
+        }
     }
 
     #[inline]
@@ -1682,6 +1794,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
 
         let mut steps = 0usize;
         loop {
+            if self.ctrl_out.len() >= MAX_CTRL_OUT {
+                return DriverStep::Pending;
+            }
             if steps >= DRIVER_MAX_READ_STEPS {
                 return DriverStep::HitFairnessCap;
             }
@@ -1721,23 +1836,64 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
                             let Some(strong_tx) = self.write_tx_weak.upgrade() else {
                                 return DriverStep::Closed;
                             };
+                            if stream_id == 0 {
+                                if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
+                                    self.ctrl_out.push_back(
+                                        Frame::syn_ack(0, Some("invalid stream id 0"))
+                                            .encode_bytes(),
+                                    );
+                                }
+                                continue;
+                            }
+                            if self.shared.has_stream(stream_id) {
+                                if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
+                                    self.ctrl_out.push_back(
+                                        Frame::syn_ack(stream_id, Some("duplicate stream id"))
+                                            .encode_bytes(),
+                                    );
+                                }
+                                continue;
+                            }
                             match decode_socks_addr(&payload) {
                                 Ok((target, consumed)) => {
                                     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
                                     if consumed < payload.len() {
                                         let _ = tx.try_send(payload.slice(consumed..));
                                     }
+                                    let syn_ack_err = Arc::new(OnceLock::new());
+                                    if self
+                                        .shared
+                                        .try_insert_stream(
+                                            stream_id,
+                                            StreamEntry {
+                                                tx,
+                                                syn_ack_err: Arc::clone(&syn_ack_err),
+                                            },
+                                        )
+                                        .is_err()
+                                    {
+                                        if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
+                                            self.ctrl_out.push_back(
+                                                Frame::syn_ack(
+                                                    stream_id,
+                                                    Some("duplicate stream id"),
+                                                )
+                                                .encode_bytes(),
+                                            );
+                                        }
+                                        continue;
+                                    }
                                     self.mru_remove(stream_id);
-                                    self.shared.insert_stream(stream_id, tx);
 
                                     let stream = AnyTlsStream::new(
                                         stream_id,
                                         rx,
                                         strong_tx,
                                         Arc::clone(&self.shared),
+                                        syn_ack_err,
                                     );
 
-                                    if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
+                                    if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
                                         self.ctrl_out.push_back(encode_syn_ack_ok(stream_id));
                                     }
 
@@ -1771,7 +1927,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
                                     }
                                 }
                                 Err(e) => {
-                                    if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
+                                    if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
                                         self.ctrl_out.push_back(
                                             Frame::syn_ack(stream_id, Some(&e.to_string()))
                                                 .encode_bytes(),
@@ -1782,6 +1938,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
                             }
                         }
                         FrameCommand::SynAck => {
+                            if !self.is_client {
+                                continue;
+                            }
                             if let Some(tx) =
                                 self.shared.syn_acks.lock().unwrap().remove(&stream_id)
                             {
@@ -1792,6 +1951,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
                                     let _ =
                                         tx.send(Err(anyhow::anyhow!("AnyTLS SYNACK error: {msg}")));
                                 }
+                            } else if !payload.is_empty() {
+                                let msg = String::from_utf8_lossy(&payload).into_owned();
+                                self.shared.fail_stream_syn_ack(stream_id, msg);
+                                self.mru_remove(stream_id);
                             }
                         }
                         FrameCommand::Psh => {
@@ -1835,8 +1998,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
                                     }
                                 }
                             } else {
-                                let tx =
-                                    self.shared.streams.lock().unwrap().get(&stream_id).cloned();
+                                let tx = self
+                                    .shared
+                                    .streams
+                                    .lock()
+                                    .unwrap()
+                                    .get(&stream_id)
+                                    .map(|entry| entry.tx.clone());
                                 if let Some(tx) = tx {
                                     match tx.try_send(payload) {
                                         Ok(()) => {
@@ -1875,45 +2043,68 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AnyTlsDriver<S> {
                             self.shared.remove_stream(stream_id);
                         }
                         FrameCommand::Settings => {
-                            let settings = parse_settings_map(&payload);
-                            if let Some(v) = settings.get("v").and_then(|s| s.parse::<u32>().ok()) {
-                                self.shared.peer_version.store(v, Ordering::Relaxed);
-                            }
-                            if !self.is_client && !self.write_rx_closed {
-                                let server_scheme = self.shared.padding.read().unwrap().clone();
-                                let client_md5 = settings
-                                    .get("padding-md5")
-                                    .map(String::as_str)
-                                    .unwrap_or("");
-                                if client_md5 != server_scheme.md5_hex_str() {
-                                    self.ctrl_out.push_back(
-                                        Frame::update_padding_scheme(&server_scheme).encode_bytes(),
-                                    );
+                            if !self.is_client {
+                                let settings = parse_settings_map(&payload);
+                                let v = settings
+                                    .get("v")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .unwrap_or(1);
+                                self.shared.peer_version.store(v, Ordering::Release);
+                                if !self.write_rx_closed {
+                                    let server_scheme = self.shared.padding.read().unwrap().clone();
+                                    let client_md5 = settings
+                                        .get("padding-md5")
+                                        .map(String::as_str)
+                                        .unwrap_or("");
+                                    if client_md5 != server_scheme.md5_hex_str() {
+                                        self.ctrl_out.push_back(
+                                            Frame::update_padding_scheme(&server_scheme)
+                                                .encode_bytes(),
+                                        );
+                                    }
+                                    if v >= 2 {
+                                        let v_str = PROTOCOL_VERSION.to_string();
+                                        self.ctrl_out.push_back(
+                                            Frame::server_settings(&[("v", &v_str)]).encode_bytes(),
+                                        );
+                                    }
                                 }
-                                let v_str = PROTOCOL_VERSION.to_string();
-                                self.ctrl_out.push_back(
-                                    Frame::server_settings(&[("v", &v_str)]).encode_bytes(),
-                                );
                             }
                         }
                         FrameCommand::ServerSettings => {
-                            let settings = parse_settings_map(&payload);
-                            if let Some(v) = settings.get("v").and_then(|s| s.parse::<u32>().ok()) {
-                                self.shared.peer_version.store(v, Ordering::Relaxed);
-                            }
-                        }
-                        FrameCommand::UpdatePaddingScheme => {
-                            if let Ok(text) = std::str::from_utf8(&payload) {
-                                if let Ok(new_scheme) = PaddingScheme::parse_str(text) {
-                                    *self.shared.padding.write().unwrap() = Arc::new(new_scheme);
+                            if self.is_client {
+                                let settings = parse_settings_map(&payload);
+                                let v = settings
+                                    .get("v")
+                                    .and_then(|s| s.parse::<u32>().ok())
+                                    .unwrap_or(1);
+                                self.shared.peer_version.store(v, Ordering::Release);
+                                if v < 2 {
+                                    if let Ok(mut acks) = self.shared.syn_acks.lock() {
+                                        for (_, tx) in acks.drain() {
+                                            let _ = tx.send(Ok(()));
+                                        }
+                                    }
                                 }
                             }
                         }
-                        FrameCommand::Heartbeat => {
-                            if !self.is_client && !self.write_rx_closed {
-                                self.ctrl_out.push_back(HEARTBEAT_FRAME.clone());
+                        FrameCommand::UpdatePaddingScheme => {
+                            if self.is_client {
+                                if let Ok(text) = std::str::from_utf8(&payload) {
+                                    if let Ok(new_scheme) = PaddingScheme::parse_str(text) {
+                                        self.padding_done = self.pkt_index >= new_scheme.stop;
+                                        *self.shared.padding.write().unwrap() =
+                                            Arc::new(new_scheme);
+                                    }
+                                }
                             }
                         }
+                        FrameCommand::HeartRequest => {
+                            if !self.write_rx_closed {
+                                self.ctrl_out.push_back(HEART_RESPONSE_FRAME.clone());
+                            }
+                        }
+                        FrameCommand::HeartResponse => {}
                         FrameCommand::Alert => {
                             let msg = String::from_utf8_lossy(&payload);
                             crate::log::warn("proxy/anytls", &format!("received alert: {msg}"));
@@ -1961,7 +2152,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for AnyTlsDriver<S> {
             DriverStep::Pending => {}
         }
 
-        match this.poll_reads(cx) {
+        let reads_paused_on_ctrl = match this.poll_reads(cx) {
             DriverStep::Closed => {
                 this.mru = [None, None, None, None];
                 this.pending_psh = None;
@@ -1969,12 +2160,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for AnyTlsDriver<S> {
                 this.shared.mark_closed();
                 return Poll::Ready(());
             }
-            DriverStep::HitFairnessCap => need_rewake = true,
-            DriverStep::Pending => {}
-        }
+            DriverStep::HitFairnessCap => {
+                need_rewake = true;
+                false
+            }
+            DriverStep::Pending => this.ctrl_out.len() >= MAX_CTRL_OUT,
+        };
 
         // If the read half enqueued control frames (SYNACK, ServerSettings,
-        // Heartbeat, etc.), drive writes immediately so they are flushed without
+        // HeartResponse, etc.), drive writes immediately so they are flushed without
         // waiting for an external wakeup.
         if !this.ctrl_out.is_empty() {
             match this.poll_writes(cx) {
@@ -1987,6 +2181,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Future for AnyTlsDriver<S> {
                 }
                 DriverStep::HitFairnessCap => need_rewake = true,
                 DriverStep::Pending => {}
+            }
+            // If read polling paused on the `ctrl_out` watermark and the write
+            // pass just freed space, re-schedule so buffered/pending reads resume.
+            if reads_paused_on_ctrl && this.ctrl_out.len() < MAX_CTRL_OUT {
+                need_rewake = true;
             }
         }
 
@@ -2104,20 +2303,32 @@ impl AnyTlsSession {
             .map_err(|_| anyhow::anyhow!("AnyTLS session closed"))
     }
 
-    /// Sends a `CMD_HEARTBEAT` frame to keep the session alive.
+    /// Sends a `CMD_HEART_REQUEST` frame to keep the session alive.
     pub async fn send_heartbeat(&self) -> Result<()> {
         self.write_tx
-            .send(HEARTBEAT_FRAME.clone())
+            .send(HEART_REQUEST_FRAME.clone())
             .await
             .map_err(|_| anyhow::anyhow!("AnyTLS session closed"))
+    }
+
+    #[inline]
+    fn alloc_stream_id(&self) -> u32 {
+        loop {
+            let id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                return id;
+            }
+        }
     }
 
     /// Opens a new outbound multiplexed stream to `target` (client-side).
     pub async fn open_stream(&self, target: &Target) -> Result<AnyTlsStream> {
         struct PendingStreamGuard<'a> {
             shared: &'a SessionShared,
+            write_tx: &'a mpsc::Sender<Bytes>,
             stream_id: u32,
             has_syn_ack: bool,
+            syn_sent: bool,
             armed: bool,
         }
 
@@ -2130,6 +2341,9 @@ impl AnyTlsSession {
                             acks.remove(&self.stream_id);
                         }
                     }
+                    if self.syn_sent {
+                        let _ = self.write_tx.try_send(encode_fin_bytes(self.stream_id));
+                    }
                 }
             }
         }
@@ -2140,43 +2354,76 @@ impl AnyTlsSession {
         );
         ensure!(!self.is_closed(), "AnyTLS session is closed");
 
-        let stream_id = self.next_stream_id.fetch_add(1, Ordering::Relaxed);
-        let syn_bytes = encode_syn_frame(stream_id, target)?;
-
-        let wait_syn_ack = self.shared.peer_version.load(Ordering::Relaxed) >= 2;
         let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
-        self.shared.insert_stream(stream_id, tx);
-
-        let ack_rx = if wait_syn_ack {
-            let (ack_tx, ack_rx) = oneshot::channel();
-            self.shared
-                .syn_acks
-                .lock()
-                .unwrap()
-                .insert(stream_id, ack_tx);
-            Some(ack_rx)
-        } else {
-            None
-        };
+        let syn_ack_err = Arc::new(OnceLock::new());
+        let mut entry_opt = Some(StreamEntry {
+            tx,
+            syn_ack_err: Arc::clone(&syn_ack_err),
+        });
+        let mut stream_id = 0u32;
+        for _ in 0..1024 {
+            let candidate = self.alloc_stream_id();
+            match self
+                .shared
+                .try_insert_stream(candidate, entry_opt.take().unwrap())
+            {
+                Ok(()) => {
+                    stream_id = candidate;
+                    break;
+                }
+                Err(returned_entry) => {
+                    entry_opt = Some(returned_entry);
+                }
+            }
+        }
+        ensure!(
+            stream_id != 0,
+            "AnyTLS session exhausted available stream IDs"
+        );
 
         let mut guard = PendingStreamGuard {
             shared: &self.shared,
+            write_tx: &self.write_tx,
             stream_id,
-            has_syn_ack: wait_syn_ack,
+            has_syn_ack: false,
+            syn_sent: false,
             armed: true,
+        };
+
+        let syn_bytes = encode_syn_frame(stream_id, target)?;
+
+        let ack_rx = if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
+            let mut acks = self.shared.syn_acks.lock().unwrap();
+            if self.shared.peer_version.load(Ordering::Acquire) >= 2 && !self.is_closed() {
+                let (ack_tx, ack_rx) = oneshot::channel();
+                acks.insert(stream_id, ack_tx);
+                guard.has_syn_ack = true;
+                Some(ack_rx)
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         if self.write_tx.send(syn_bytes).await.is_err() {
             bail!("AnyTLS session closed before SYN could be sent");
         }
+        guard.syn_sent = true;
 
         // Wait for SYNACK when talking to a v2+ server.
         if let Some(ack_rx) = ack_rx {
-            if self.shared.peer_version.load(Ordering::Relaxed) >= 2 {
+            if self.shared.peer_version.load(Ordering::Acquire) >= 2 {
                 match ack_rx.await {
                     Ok(Ok(())) => {}
-                    Ok(Err(e)) => return Err(e),
-                    Err(_) => bail!("AnyTLS session closed while waiting for SYNACK"),
+                    Ok(Err(e)) => {
+                        guard.syn_sent = false;
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        guard.syn_sent = false;
+                        bail!("AnyTLS session closed while waiting for SYNACK");
+                    }
                 }
             } else {
                 // Peer downgraded to v1 while SYN was queued; remove unused entry.
@@ -2190,6 +2437,7 @@ impl AnyTlsSession {
             rx,
             self.write_tx.clone(),
             Arc::clone(&self.shared),
+            syn_ack_err,
         ))
     }
 
@@ -2532,6 +2780,23 @@ mod tests {
 
     #[tokio::test]
     async fn frame_roundtrip_all_commands() {
+        assert_eq!(CMD_HEART_REQUEST, 8);
+        assert_eq!(CMD_HEART_RESPONSE, 9);
+        assert_eq!(CMD_SERVER_SETTINGS, 10);
+        assert_eq!(
+            FrameCommand::from_u8(8).unwrap(),
+            FrameCommand::HeartRequest
+        );
+        assert_eq!(
+            FrameCommand::from_u8(9).unwrap(),
+            FrameCommand::HeartResponse
+        );
+        assert_eq!(
+            FrameCommand::from_u8(10).unwrap(),
+            FrameCommand::ServerSettings
+        );
+        assert!(FrameCommand::from_u8(11).is_err());
+
         let frames = vec![
             Frame::waste(12),
             Frame::syn(1, b"\x01\x7f\x00\x00\x01\x01\xbb".as_slice()),
@@ -2541,7 +2806,8 @@ mod tests {
             Frame::alert("test alert"),
             Frame::update_padding_scheme(&PaddingScheme::default_scheme()),
             Frame::syn_ack(1, None),
-            Frame::heartbeat(),
+            Frame::heart_request(),
+            Frame::heart_response(),
             Frame::server_settings(&[("v", "2")]),
         ];
 
@@ -2792,11 +3058,11 @@ mod tests {
 
     #[tokio::test]
     async fn open_stream_v1_no_syn_ack_leak_and_v2_cancellation_cleans_maps() {
-        // v1 peer: open_stream must never insert into syn_acks.
+        // v1 peer (default before ServerSettings(v>=2)): open_stream must never
+        // block for SYNACK or insert into syn_acks.
         let (client_io, _server_io) = tokio::io::duplex(16 * 1024);
         let v1_session =
             AnyTlsSession::new_client(client_io, Arc::new(PaddingScheme::default_scheme()));
-        v1_session.shared.peer_version.store(1, Ordering::Relaxed);
         let target = Target {
             host: Host::Name("v1.example".into()),
             port: 80,
@@ -2808,10 +3074,13 @@ mod tests {
         assert_eq!(v1_session.active_streams(), 0);
 
         // v2 peer that never replies with SYNACK: cancelling open_stream must
-        // clean both `streams` and `syn_acks`.
-        let (client_io2, _silent_server_io) = tokio::io::duplex(16 * 1024);
-        let v2_session =
-            AnyTlsSession::new_client(client_io2, Arc::new(PaddingScheme::default_scheme()));
+        // clean both `streams` and `syn_acks` and send CMD_FIN on the wire.
+        let (client_io2, mut silent_server_io) = tokio::io::duplex(16 * 1024);
+        let v2_session = AnyTlsSession::new_client(
+            client_io2,
+            Arc::new(PaddingScheme::parse_str("stop=0").unwrap()),
+        );
+        v2_session.shared.peer_version.store(2, Ordering::Release);
         let res =
             tokio::time::timeout(Duration::from_millis(25), v2_session.open_stream(&target)).await;
         assert!(
@@ -2820,6 +3089,29 @@ mod tests {
         );
         assert_eq!(v2_session.active_streams(), 0);
         assert!(v2_session.shared.syn_acks.lock().unwrap().is_empty());
+
+        // Peer must receive CMD_SYN followed by CMD_FIN from PendingStreamGuard::drop.
+        let f1 = tokio::time::timeout(
+            Duration::from_secs(1),
+            Frame::read_from(&mut silent_server_io),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(f1.cmd, FrameCommand::Syn);
+        assert_eq!(f1.stream_id, 1);
+
+        let f2 = tokio::time::timeout(
+            Duration::from_secs(1),
+            Frame::read_from(&mut silent_server_io),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert_eq!(f2.cmd, FrameCommand::Fin);
+        assert_eq!(f2.stream_id, 1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -2889,7 +3181,7 @@ mod tests {
         let shared = Arc::new(SessionShared::new(
             Arc::new(PaddingScheme::default_scheme()),
         ));
-        let mut direct = AnyTlsStream::new(1, read_rx, write_tx, shared);
+        let mut direct = AnyTlsStream::new(1, read_rx, write_tx, shared, Arc::new(OnceLock::new()));
 
         read_tx.send(Bytes::new()).await.unwrap();
         read_tx.send(Bytes::new()).await.unwrap();
@@ -3014,5 +3306,723 @@ mod tests {
         assert_eq!(client.active_streams(), 0);
         drop(client);
         server_task.await.unwrap();
+    }
+
+    // -----------------------------------------------------------------------
+    // Regression tests for C6, C7, H3, H4, M8, M12
+    // -----------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn c6_heartbeat_wire_ids_and_bidirectional_roundtrip() {
+        let no_pad = Arc::new(PaddingScheme::parse_str("stop=0").unwrap());
+
+        // 1. Client -> Server: CMD_HEART_REQUEST (8) replies with CMD_HEART_RESPONSE (9).
+        let (mut client_wire, server_io) = tokio::io::duplex(16 * 1024);
+        let server = AnyTlsSession::new_server(server_io, Arc::clone(&no_pad));
+
+        client_wire
+            .write_all(&[CMD_HEART_REQUEST, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+
+        let mut resp = [0u8; FRAME_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(1), client_wire.read_exact(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp, [CMD_HEART_RESPONSE, 0, 0, 0, 0, 0, 0]);
+
+        // Server handles HeartResponse cleanly without closing the session.
+        client_wire
+            .write_all(&[CMD_HEART_RESPONSE, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!server.is_closed());
+        drop(server);
+
+        // 2. Server -> Client: CMD_HEART_REQUEST (8) replies with CMD_HEART_RESPONSE (9).
+        let (client_io, mut server_wire) = tokio::io::duplex(16 * 1024);
+        let client = AnyTlsSession::new_client(client_io, Arc::clone(&no_pad));
+
+        server_wire
+            .write_all(&[CMD_HEART_REQUEST, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        server_wire.flush().await.unwrap();
+
+        let mut resp2 = [0u8; FRAME_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(1), server_wire.read_exact(&mut resp2))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(resp2, [CMD_HEART_RESPONSE, 0, 0, 0, 0, 0, 0]);
+
+        // Client send_heartbeat() emits CMD_HEART_REQUEST (8) and handles HeartResponse (9).
+        client.send_heartbeat().await.unwrap();
+        let mut req = [0u8; FRAME_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(1), server_wire.read_exact(&mut req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(req, [CMD_HEART_REQUEST, 0, 0, 0, 0, 0, 0]);
+
+        server_wire
+            .write_all(&[CMD_HEART_RESPONSE, 0, 0, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        server_wire.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!client.is_closed());
+    }
+
+    #[test]
+    fn c7_fast_rng_range_inclusive_full_usize_and_padding_bounds() {
+        let mut rng = FastRng::from_seed(42);
+        // Must never overflow or divide by zero for (0, usize::MAX).
+        for _ in 0..16 {
+            let _ = rng.range_inclusive(0, usize::MAX);
+        }
+        assert_eq!(rng.range_inclusive(7, 7), 7);
+        assert_eq!(rng.range_inclusive(10, 5), 10);
+        let v = rng.range_inclusive(usize::MAX - 1, usize::MAX);
+        assert!(v == usize::MAX - 1 || v == usize::MAX);
+
+        // Excessive `hi` in range and exact value must be rejected.
+        let too_large = MAX_FRAME_PAYLOAD + FRAME_HEADER_LEN + 1;
+        assert!(PaddingScheme::parse_str(&format!("stop=1\n0=0-{too_large}\n")).is_err());
+        assert!(PaddingScheme::parse_str(&format!("stop=1\n0={too_large}\n")).is_err());
+        // Exact boundary `MAX_FRAME_PAYLOAD + FRAME_HEADER_LEN` is allowed.
+        let max_ok = MAX_FRAME_PAYLOAD + FRAME_HEADER_LEN;
+        assert!(PaddingScheme::parse_str(&format!("stop=1\n0=0-{max_ok}\n")).is_ok());
+
+        // Excessive `stop` (> 64) explicit and inferred must be rejected.
+        assert!(PaddingScheme::parse_str("stop=65\n0=10-20\n").is_err());
+        assert!(PaddingScheme::parse_str("64=10-20\n").is_err());
+        assert!(PaddingScheme::parse_str("stop=64\n0=10-20\n").is_ok());
+
+        // Excessive rule count (> 64) must be rejected.
+        let mut too_many_rules = String::from("stop=64\n");
+        for i in 0..65 {
+            too_many_rules.push_str(&format!("{i}=10-20\n"));
+        }
+        assert!(PaddingScheme::parse_str(&too_many_rules).is_err());
+
+        // Boundary 64 rules is accepted.
+        let mut ok_rules = String::from("stop=64\n");
+        for i in 0..64 {
+            ok_rules.push_str(&format!("{i}=10-20\n"));
+        }
+        assert!(PaddingScheme::parse_str(&ok_rules).is_ok());
+
+        // Excessive elements per rule (> 64) must be rejected.
+        let too_many_elems = format!("stop=1\n0={}\n", vec!["10-20"; 65].join(","));
+        assert!(PaddingScheme::parse_str(&too_many_elems).is_err());
+        let ok_elems = format!("stop=1\n0={}\n", vec!["10-20"; 64].join(","));
+        assert!(PaddingScheme::parse_str(&ok_elems).is_ok());
+    }
+
+    #[tokio::test]
+    async fn c7_server_ignores_client_update_padding_scheme() {
+        let initial = Arc::new(PaddingScheme::parse_str("stop=2\n0=30-30\n1=64-128\n").unwrap());
+        let (mut client_wire, server_io) = tokio::io::duplex(16 * 1024);
+        let server = AnyTlsSession::new_server(server_io, Arc::clone(&initial));
+
+        let attacker_scheme = PaddingScheme::parse_str("stop=64\n0=1000-2000\n").unwrap();
+        Frame::update_padding_scheme(&attacker_scheme)
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        // Follow with a HeartRequest to synchronize until server has processed the preceding frame.
+        Frame::heart_request()
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+
+        let reply =
+            tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut client_wire))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(reply.cmd, FrameCommand::HeartResponse);
+        assert_eq!(server.padding_scheme().as_ref(), initial.as_ref());
+    }
+
+    #[tokio::test]
+    async fn h3_ctrl_out_bounded_under_flood_and_resumes_on_drain() {
+        // 1. Direct driver test: stalled writer with 1,000 queued HeartRequest frames
+        //    must pause read polling at MAX_CTRL_OUT without unbounded growth, then
+        //    drain all responses cleanly once writes unblock.
+        struct GatedTransport {
+            in_buf: VecDeque<u8>,
+            out_buf: Vec<u8>,
+            write_open: bool,
+        }
+
+        impl AsyncRead for GatedTransport {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                if self.in_buf.is_empty() {
+                    return Poll::Pending;
+                }
+                let n = self.in_buf.len().min(buf.remaining());
+                for _ in 0..n {
+                    buf.put_slice(&[self.in_buf.pop_front().unwrap()]);
+                }
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        impl AsyncWrite for GatedTransport {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                if !self.write_open {
+                    return Poll::Pending;
+                }
+                self.out_buf.extend_from_slice(buf);
+                Poll::Ready(Ok(buf.len()))
+            }
+
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+                if !self.write_open {
+                    return Poll::Pending;
+                }
+                Poll::Ready(Ok(()))
+            }
+
+            fn poll_shutdown(
+                self: Pin<&mut Self>,
+                _cx: &mut TaskContext<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let total_reqs = 1000usize;
+        let mut in_buf = VecDeque::with_capacity(total_reqs * FRAME_HEADER_LEN);
+        for _ in 0..total_reqs {
+            in_buf.extend([CMD_HEART_REQUEST, 0, 0, 0, 0, 0, 0]);
+        }
+
+        let (write_tx, write_rx) = mpsc::channel(WRITER_CHANNEL_CAP);
+        let shared = Arc::new(SessionShared::new(Arc::new(
+            PaddingScheme::parse_str("stop=0").unwrap(),
+        )));
+        let mut driver = AnyTlsDriver {
+            transport: GatedTransport {
+                in_buf,
+                out_buf: Vec::new(),
+                write_open: false,
+            },
+            is_client: false,
+            shared,
+            write_tx_weak: write_tx.downgrade(),
+            write_rx,
+            write_rx_closed: false,
+            pkt_index: 0,
+            padding_done: true,
+            rng: FastRng::from_seed(1),
+            ctrl_out: VecDeque::new(),
+            padded_out: VecDeque::new(),
+            batch: Vec::with_capacity(WRITER_BATCH_IOV),
+            batch_idx: 0,
+            batch_off: 0,
+            fallback_buf: Vec::new(),
+            fallback_off: 0,
+            need_flush: false,
+            shutting_down: false,
+            read_buf: BytesMut::with_capacity(READER_BUF_CAP),
+            mru: [None, None, None, None],
+            pending_psh: None,
+            accept_tx: None,
+            pending_accept: None,
+        };
+
+        let waker = std::task::Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+
+        // Poll repeatedly while writes are stalled: ctrl_out must never exceed MAX_CTRL_OUT.
+        for _ in 0..32 {
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+            assert!(
+                driver.ctrl_out.len() <= MAX_CTRL_OUT,
+                "ctrl_out grew beyond MAX_CTRL_OUT: {}",
+                driver.ctrl_out.len()
+            );
+        }
+        assert_eq!(driver.ctrl_out.len(), MAX_CTRL_OUT);
+
+        // Unblock writes and poll until all 1,000 responses drain.
+        driver.transport.write_open = true;
+        for _ in 0..64 {
+            assert!(Pin::new(&mut driver).poll(&mut cx).is_pending());
+            if driver.transport.out_buf.len() == total_reqs * FRAME_HEADER_LEN {
+                break;
+            }
+        }
+        assert_eq!(
+            driver.transport.out_buf.len(),
+            total_reqs * FRAME_HEADER_LEN
+        );
+        assert!(driver.ctrl_out.is_empty());
+        assert!(driver.transport.in_buf.is_empty());
+
+        // 2. End-to-end duplex test: flood with tiny duplex buffer while peer
+        //    doesn't read (backpressures writer), then drain concurrently without deadlock.
+        let (client_wire, server_io) = tokio::io::duplex(256);
+        let _server = AnyTlsSession::new_server(
+            server_io,
+            Arc::new(PaddingScheme::parse_str("stop=0").unwrap()),
+        );
+        let (mut cr, mut cw) = tokio::io::split(client_wire);
+
+        let flood_count = 600usize;
+        let mut payload = Vec::with_capacity(flood_count * FRAME_HEADER_LEN);
+        for _ in 0..flood_count {
+            payload.extend_from_slice(&[CMD_HEART_REQUEST, 0, 0, 0, 0, 0, 0]);
+        }
+
+        // Start flooding without reading: must stall once server pauses reads on MAX_CTRL_OUT.
+        let write_task = tokio::spawn(async move {
+            cw.write_all(&payload).await.unwrap();
+            cw.flush().await.unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !write_task.is_finished(),
+            "flood writer should block once server pauses reads on MAX_CTRL_OUT"
+        );
+
+        // Once client drains responses, both reader and writer finish cleanly with zero deadlock.
+        let mut received = vec![0u8; flood_count * FRAME_HEADER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            cr.read_exact(&mut received).await.unwrap();
+            write_task.await.unwrap();
+        })
+        .await
+        .expect("draining ctrl_out must wake driver and complete without deadlock");
+        for chunk in received.chunks_exact(FRAME_HEADER_LEN) {
+            assert_eq!(chunk, &[CMD_HEART_RESPONSE, 0, 0, 0, 0, 0, 0]);
+        }
+    }
+
+    #[tokio::test]
+    async fn h4_v1_client_server_no_server_settings_or_synack_and_downgrade_unblocks() {
+        let no_pad = Arc::new(PaddingScheme::parse_str("stop=0").unwrap());
+
+        // 1. v1 client with explicit v=1 AND with missing v: server must NOT send
+        //    CMD_SERVER_SETTINGS and must NOT send CMD_SYNACK.
+        for settings_frame in [
+            Frame::settings(&[("v", "1"), ("padding-md5", no_pad.md5_hex_str())]),
+            Frame::settings(&[("padding-md5", no_pad.md5_hex_str())]),
+        ] {
+            let (mut client_wire, server_io) = tokio::io::duplex(16 * 1024);
+            let server = AnyTlsSession::new_server(server_io, Arc::clone(&no_pad));
+            let mut accept_rx = server.take_accept_rx().unwrap();
+
+            settings_frame.write_to(&mut client_wire).await.unwrap();
+            let target = Target {
+                host: Host::Name("v1-client.example".into()),
+                port: 443,
+            };
+            Frame::syn(1, encode_socks_addr(&target).unwrap())
+                .write_to(&mut client_wire)
+                .await
+                .unwrap();
+            // Send a HeartRequest after SYN so we know server processed both Settings and Syn.
+            Frame::heart_request()
+                .write_to(&mut client_wire)
+                .await
+                .unwrap();
+            client_wire.flush().await.unwrap();
+
+            let (accepted_target, _server_stream) =
+                tokio::time::timeout(Duration::from_secs(1), accept_rx.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(accepted_target, target);
+
+            // The ONLY frame server should emit is HeartResponse (no ServerSettings, no SynAck).
+            let frame =
+                tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut client_wire))
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(
+                frame.cmd,
+                FrameCommand::HeartResponse,
+                "v1 server must not send ServerSettings or SynAck before HeartResponse"
+            );
+        }
+
+        // 2. Client talking to v1 server that never sends ServerSettings/SynAck:
+        //    open_stream succeeds without deadlocking.
+        let (client_io, mut v1_server_wire) = tokio::io::duplex(16 * 1024);
+        let client = AnyTlsSession::new_client(client_io, Arc::clone(&no_pad));
+        client.send_client_settings().await.unwrap();
+
+        let target = Target {
+            host: Host::Name("v1-server.example".into()),
+            port: 80,
+        };
+        let mut s = tokio::time::timeout(Duration::from_secs(1), client.open_stream(&target))
+            .await
+            .expect("open_stream must not deadlock against v1 server")
+            .unwrap();
+        s.write_all(b"GET / HTTP/1.0\r\n\r\n").await.unwrap();
+
+        let f_settings = Frame::read_from(&mut v1_server_wire)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_settings.cmd, FrameCommand::Settings);
+        let f_syn = Frame::read_from(&mut v1_server_wire)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_syn.cmd, FrameCommand::Syn);
+        let f_psh = Frame::read_from(&mut v1_server_wire)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_psh.cmd, FrameCommand::Psh);
+        assert_eq!(f_psh.payload.as_ref(), b"GET / HTTP/1.0\r\n\r\n");
+
+        // 3. Client awaiting SYNACK on v2 receives ServerSettings(v=1):
+        //    in-flight open_stream resolves cleanly without deadlocking.
+        let (client_io2, mut server_wire2) = tokio::io::duplex(16 * 1024);
+        let client2 = Arc::new(AnyTlsSession::new_client(client_io2, Arc::clone(&no_pad)));
+
+        // First negotiate v2 so open_stream awaits SYNACK.
+        Frame::server_settings(&[("v", "2")])
+            .write_to(&mut server_wire2)
+            .await
+            .unwrap();
+        server_wire2.flush().await.unwrap();
+        // Synchronize via HeartRequest -> HeartResponse so client2 has applied ServerSettings(v=2).
+        Frame::heart_request()
+            .write_to(&mut server_wire2)
+            .await
+            .unwrap();
+        server_wire2.flush().await.unwrap();
+        let hr = Frame::read_from(&mut server_wire2).await.unwrap().unwrap();
+        assert_eq!(hr.cmd, FrameCommand::HeartResponse);
+        assert_eq!(client2.shared.peer_version.load(Ordering::Acquire), 2);
+
+        let c2 = Arc::clone(&client2);
+        let t2 = target.clone();
+        let open_task = tokio::spawn(async move { c2.open_stream(&t2).await });
+
+        // Wait for SYN on the wire (proving open_stream is now awaiting syn_ack).
+        let syn = tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut server_wire2))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(syn.cmd, FrameCommand::Syn);
+
+        // Downgrade to v1 mid-flight without sending SYNACK.
+        Frame::server_settings(&[("v", "1")])
+            .write_to(&mut server_wire2)
+            .await
+            .unwrap();
+        server_wire2.flush().await.unwrap();
+
+        let stream = tokio::time::timeout(Duration::from_secs(1), open_task)
+            .await
+            .expect("open_stream must unblock on mid-flight ServerSettings(v=1)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(stream.stream_id(), syn.stream_id);
+        assert!(client2.shared.syn_acks.lock().unwrap().is_empty());
+
+        // 4. v2 SYNACK error propagation still works when negotiated v2.
+        Frame::server_settings(&[("v", "2")])
+            .write_to(&mut server_wire2)
+            .await
+            .unwrap();
+        Frame::heart_request()
+            .write_to(&mut server_wire2)
+            .await
+            .unwrap();
+        server_wire2.flush().await.unwrap();
+        let hr2 = Frame::read_from(&mut server_wire2).await.unwrap().unwrap();
+        assert_eq!(hr2.cmd, FrameCommand::HeartResponse);
+
+        let c2_err = Arc::clone(&client2);
+        let t2_err = target.clone();
+        let err_task = tokio::spawn(async move { c2_err.open_stream(&t2_err).await });
+        let syn_err = Frame::read_from(&mut server_wire2).await.unwrap().unwrap();
+        assert_eq!(syn_err.cmd, FrameCommand::Syn);
+        Frame::syn_ack(syn_err.stream_id, Some("connection refused"))
+            .write_to(&mut server_wire2)
+            .await
+            .unwrap();
+        server_wire2.flush().await.unwrap();
+        let err = err_task
+            .await
+            .unwrap()
+            .err()
+            .expect("expected SYNACK error");
+        assert!(err.to_string().contains("connection refused"));
+    }
+
+    #[tokio::test]
+    async fn m8_update_padding_scheme_resumes_padding_after_padding_done() {
+        let initial = Arc::new(PaddingScheme::parse_str("stop=1\n0=40-40\n").unwrap());
+        let (client_io, mut server_wire) = tokio::io::duplex(16 * 1024);
+        let client = AnyTlsSession::new_client(client_io, initial);
+
+        // Packet 0: padded to 40 bytes (7-byte HeartRequest + 33-byte CMD_WASTE),
+        // which advances pkt_index to 1 and sets padding_done = true.
+        client.send_heartbeat().await.unwrap();
+        let f0 = Frame::read_from(&mut server_wire).await.unwrap().unwrap();
+        assert_eq!(f0.cmd, FrameCommand::HeartRequest);
+        let w0 = Frame::read_from(&mut server_wire).await.unwrap().unwrap();
+        assert_eq!(w0.cmd, FrameCommand::Waste);
+        assert_eq!(FRAME_HEADER_LEN + w0.payload.len(), 33);
+
+        // Packet while padding_done == true: emitted with NO waste frame.
+        client.send_heartbeat().await.unwrap();
+        let f1 = Frame::read_from(&mut server_wire).await.unwrap().unwrap();
+        assert_eq!(f1.cmd, FrameCommand::HeartRequest);
+
+        // Server pushes a new scheme with stop=3 and rule for pkt_index=1.
+        let updated = PaddingScheme::parse_str("stop=3\n1=120-120\n2=120-120\n").unwrap();
+        Frame::update_padding_scheme(&updated)
+            .write_to(&mut server_wire)
+            .await
+            .unwrap();
+        // Synchronize via HeartRequest -> HeartResponse so client has applied the update.
+        Frame::heart_request()
+            .write_to(&mut server_wire)
+            .await
+            .unwrap();
+        server_wire.flush().await.unwrap();
+
+        // Client's HeartResponse itself is packet 1 under the resumed scheme!
+        // Read frames until we see both HeartResponse and the resumed CMD_WASTE padding.
+        let r1 = tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut server_wire))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(r1.cmd, FrameCommand::HeartResponse);
+        let w1 = tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut server_wire))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(w1.cmd, FrameCommand::Waste);
+        assert_eq!(FRAME_HEADER_LEN + w1.payload.len(), 120 - FRAME_HEADER_LEN);
+    }
+
+    #[tokio::test]
+    async fn m12_syn_zero_duplicate_id_wrap_and_socks_addr_validation() {
+        // 1. decode_socks_addr rejects port == 0 for IPv4, IPv6, and Domain,
+        //    and lowercases Host::Name.
+        let ipv4_port0 = [ATYP_IPV4, 127, 0, 0, 1, 0, 0];
+        assert!(decode_socks_addr(&ipv4_port0).is_err());
+
+        let mut ipv6_port0 = vec![ATYP_IPV6];
+        ipv6_port0.extend_from_slice(&Ipv6Addr::LOCALHOST.octets());
+        ipv6_port0.extend_from_slice(&0u16.to_be_bytes());
+        assert!(decode_socks_addr(&ipv6_port0).is_err());
+
+        let mut dom_port0 = vec![ATYP_DOMAIN, 11];
+        dom_port0.extend_from_slice(b"Example.COM");
+        dom_port0.extend_from_slice(&0u16.to_be_bytes());
+        assert!(decode_socks_addr(&dom_port0).is_err());
+
+        let mut mixed_case_dom = vec![ATYP_DOMAIN, 11];
+        mixed_case_dom.extend_from_slice(b"ExAmPlE.CoM");
+        mixed_case_dom.extend_from_slice(&443u16.to_be_bytes());
+        let (decoded, consumed) = decode_socks_addr(&mixed_case_dom).unwrap();
+        assert_eq!(consumed, mixed_case_dom.len());
+        assert_eq!(
+            decoded,
+            Target {
+                host: Host::Name("example.com".into()),
+                port: 443,
+            }
+        );
+
+        // 2. Server rejects stream_id == 0 and duplicate active stream_id without
+        //    corrupting the active stream.
+        let no_pad = Arc::new(PaddingScheme::parse_str("stop=0").unwrap());
+        let (mut client_wire, server_io) = tokio::io::duplex(16 * 1024);
+        let server = AnyTlsSession::new_server(server_io, Arc::clone(&no_pad));
+        let mut accept_rx = server.take_accept_rx().unwrap();
+
+        // Negotiate v2 so server sends SYNACK responses we can inspect.
+        Frame::settings(&[("v", "2"), ("padding-md5", no_pad.md5_hex_str())])
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+        let ss = Frame::read_from(&mut client_wire).await.unwrap().unwrap();
+        assert_eq!(ss.cmd, FrameCommand::ServerSettings);
+
+        let target = Target {
+            host: Host::Name("valid.example".into()),
+            port: 443,
+        };
+        let addr_bytes = encode_socks_addr(&target).unwrap();
+
+        // stream_id == 0 must be rejected with SYNACK error and not accepted.
+        Frame::syn(0, addr_bytes.clone())
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+        let sa0 = Frame::read_from(&mut client_wire).await.unwrap().unwrap();
+        assert_eq!(sa0.cmd, FrameCommand::SynAck);
+        assert_eq!(sa0.stream_id, 0);
+        assert!(!sa0.payload.is_empty());
+        assert_eq!(server.active_streams(), 0);
+        assert!(accept_rx.try_recv().is_err());
+
+        // Open legitimate stream 7.
+        Frame::syn(7, addr_bytes.clone())
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+        let sa7 = Frame::read_from(&mut client_wire).await.unwrap().unwrap();
+        assert_eq!(sa7.cmd, FrameCommand::SynAck);
+        assert_eq!(sa7.stream_id, 7);
+        assert!(sa7.payload.is_empty());
+        let (_t7, mut stream7) = accept_rx.recv().await.unwrap();
+        assert_eq!(server.active_streams(), 1);
+
+        // Duplicate SYN for active stream 7 must return SYNACK error and NOT
+        // overwrite stream 7 or send FIN.
+        Frame::syn(7, addr_bytes)
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        Frame::psh(7, Bytes::from_static(b"still-alive"))
+            .write_to(&mut client_wire)
+            .await
+            .unwrap();
+        client_wire.flush().await.unwrap();
+
+        let sa7_dup = Frame::read_from(&mut client_wire).await.unwrap().unwrap();
+        assert_eq!(sa7_dup.cmd, FrameCommand::SynAck);
+        assert_eq!(sa7_dup.stream_id, 7);
+        assert!(!sa7_dup.payload.is_empty());
+        assert_eq!(server.active_streams(), 1);
+        assert!(accept_rx.try_recv().is_err());
+
+        // Original stream 7 still receives subsequent PSH data cleanly.
+        let mut buf = [0u8; 32];
+        let n = tokio::time::timeout(Duration::from_secs(1), stream7.read(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"still-alive");
+
+        // 3. Client next_stream_id wrap skips 0.
+        let (c_io, _s_io) = tokio::io::duplex(4 * 1024);
+        let c_sess = AnyTlsSession::new_client(c_io, no_pad);
+        c_sess.next_stream_id.store(u32::MAX, Ordering::Relaxed);
+        assert_eq!(c_sess.alloc_stream_id(), u32::MAX);
+        assert_eq!(c_sess.alloc_stream_id(), 1);
+    }
+
+    #[tokio::test]
+    async fn h4_pipelined_first_stream_propagates_v2_synack_error_on_read_and_write() {
+        let no_pad = Arc::new(PaddingScheme::parse_str("stop=0").unwrap());
+        let (client_io, mut server_wire) = tokio::io::duplex(16 * 1024);
+        let client = AnyTlsSession::new_client(client_io, Arc::clone(&no_pad));
+
+        // Pipeline send_client_settings + open_stream before ServerSettings(v=2) arrives
+        // (mirrors AnyTlsClientPool::acquire_or_dial 0-RTT behavior).
+        client.send_client_settings().await.unwrap();
+        let target = Target {
+            host: Host::Name("unreachable.example".into()),
+            port: 443,
+        };
+        let mut stream = client.open_stream(&target).await.unwrap();
+
+        // Server receives Settings + SYN, then responds with ServerSettings(v=2)
+        // and rejects stream 1 with a SYNACK error.
+        let f_settings = Frame::read_from(&mut server_wire).await.unwrap().unwrap();
+        assert_eq!(f_settings.cmd, FrameCommand::Settings);
+        let f_syn = Frame::read_from(&mut server_wire).await.unwrap().unwrap();
+        assert_eq!(f_syn.cmd, FrameCommand::Syn);
+        assert_eq!(f_syn.stream_id, stream.stream_id());
+
+        Frame::server_settings(&[("v", "2")])
+            .write_to(&mut server_wire)
+            .await
+            .unwrap();
+        Frame::syn_ack(f_syn.stream_id, Some("target unreachable"))
+            .write_to(&mut server_wire)
+            .await
+            .unwrap();
+        server_wire.flush().await.unwrap();
+
+        // Read must surface the SYNACK error instead of returning clean Ok(0) EOF.
+        let mut buf = [0u8; 64];
+        let read_err = tokio::time::timeout(Duration::from_secs(1), stream.read(&mut buf))
+            .await
+            .unwrap()
+            .expect_err("expected SYNACK error from read, not clean EOF");
+        assert!(
+            read_err.to_string().contains("target unreachable"),
+            "unexpected read error: {read_err}"
+        );
+
+        // Write, write_vectored, and flush must all return the SYNACK error and not
+        // send further CMD_PSH frames.
+        let write_err = stream
+            .write(b"should-not-send")
+            .await
+            .expect_err("expected SYNACK error from write");
+        assert!(write_err.to_string().contains("target unreachable"));
+
+        let bufs = [io::IoSlice::new(b"vec-should-not-send")];
+        let vec_err = stream
+            .write_vectored(&bufs)
+            .await
+            .expect_err("expected SYNACK error from write_vectored");
+        assert!(vec_err.to_string().contains("target unreachable"));
+
+        let flush_err = stream
+            .flush()
+            .await
+            .expect_err("expected SYNACK error from flush");
+        assert!(flush_err.to_string().contains("target unreachable"));
+
+        // Verify no CMD_PSH frame was transmitted on the wire.
+        Frame::heart_request()
+            .write_to(&mut server_wire)
+            .await
+            .unwrap();
+        server_wire.flush().await.unwrap();
+        let next_frame =
+            tokio::time::timeout(Duration::from_secs(1), Frame::read_from(&mut server_wire))
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        assert_eq!(
+            next_frame.cmd,
+            FrameCommand::HeartResponse,
+            "stream must not send CMD_PSH after SYNACK error"
+        );
     }
 }
