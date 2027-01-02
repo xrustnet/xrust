@@ -4,7 +4,7 @@
 //! keyed BLAKE2s-128 MAC, and `subtle` for constant-time comparisons.
 
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Result, bail, ensure};
@@ -20,6 +20,9 @@ const CONSTRUCTION: &[u8] = b"Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s";
 const IDENTIFIER: &[u8] = b"WireGuard v1 zx2c4 Jason@zx2c4.com";
 const LABEL_MAC1: &[u8] = b"mac1----";
 const LABEL_COOKIE: &[u8] = b"cookie--";
+
+static INITIAL_CK: LazyLock<[u8; 32]> = LazyLock::new(|| hash1(CONSTRUCTION));
+static INITIAL_H: LazyLock<[u8; 32]> = LazyLock::new(|| hash2(INITIAL_CK.as_slice(), IDENTIFIER));
 
 pub const MSG_HANDSHAKE_INIT: u8 = 1;
 pub const MSG_HANDSHAKE_RESP: u8 = 2;
@@ -94,11 +97,9 @@ pub fn public_from_private(priv_key: &[u8; 32]) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn dh(priv_key: &[u8; 32], peer_pub: &[u8; 32]) -> Result<[u8; 32]> {
-    let key = PrivateKey::from_private_key(&X25519, priv_key)
-        .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
+fn dh_with_key(key: &PrivateKey, peer_pub: &[u8; 32]) -> Result<[u8; 32]> {
     agree(
-        &key,
+        key,
         UnparsedPublicKey::new(&X25519, peer_pub),
         anyhow::anyhow!("X25519 DH failed"),
         |shared| {
@@ -111,6 +112,12 @@ fn dh(priv_key: &[u8; 32], peer_pub: &[u8; 32]) -> Result<[u8; 32]> {
             Ok(out)
         },
     )
+}
+
+fn dh(priv_key: &[u8; 32], peer_pub: &[u8; 32]) -> Result<[u8; 32]> {
+    let key = PrivateKey::from_private_key(&X25519, priv_key)
+        .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
+    dh_with_key(&key, peer_pub)
 }
 
 fn hash1(a: &[u8]) -> [u8; 32] {
@@ -669,11 +676,15 @@ struct PendingInitiation {
 
 /// Per-peer Noise_IKpsk2 handshake and session manager.
 pub struct PeerCrypto {
-    local_priv: [u8; 32],
+    local_priv_key: PrivateKey,
     local_pub: [u8; 32],
     peer_pub: [u8; 32],
     preshared_key: [u8; 32],
     static_static: [u8; 32],
+    peer_initial_h: [u8; 32],
+    peer_mac1_key: [u8; 32],
+    local_mac1_key: [u8; 32],
+    peer_cookie_key: [u8; 32],
     reserved: [u8; 3],
     tai64n: Tai64nGenerator,
     /// Shared between all listener ports of an inbound peer; a standalone
@@ -701,14 +712,28 @@ impl PeerCrypto {
         reserved: [u8; 3],
         keepalive: Option<Duration>,
     ) -> Result<Self> {
-        let local_pub = public_from_private(&local_priv)?;
-        let static_static = dh(&local_priv, &peer_pub)?;
+        let local_priv_key = PrivateKey::from_private_key(&X25519, &local_priv)
+            .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
+        let pub_bytes = local_priv_key
+            .compute_public_key()
+            .map_err(|_| anyhow::anyhow!("failed to derive X25519 public key"))?;
+        let mut local_pub = [0u8; 32];
+        local_pub.copy_from_slice(pub_bytes.as_ref());
+        let static_static = dh_with_key(&local_priv_key, &peer_pub)?;
+        let peer_initial_h = hash2(INITIAL_H.as_slice(), &peer_pub);
+        let peer_mac1_key = hash2(LABEL_MAC1, &peer_pub);
+        let local_mac1_key = hash2(LABEL_MAC1, &local_pub);
+        let peer_cookie_key = hash2(LABEL_COOKIE, &peer_pub);
         Ok(Self {
-            local_priv,
+            local_priv_key,
             local_pub,
             peer_pub,
             preshared_key,
             static_static,
+            peer_initial_h,
+            peer_mac1_key,
+            local_mac1_key,
+            peer_cookie_key,
             reserved,
             tai64n: Tai64nGenerator::default(),
             handshake_replay: Arc::new(Mutex::new(HandshakeReplay::default())),
@@ -808,12 +833,8 @@ impl PeerCrypto {
         let (ephemeral_priv, ephemeral_pub) = generate_keypair()?;
         let sender_index = next_sender_index();
 
-        let initial_ck = hash1(CONSTRUCTION);
-        let initial_h = hash2(&initial_ck, IDENTIFIER);
-        let mut h = hash2(&initial_h, &self.peer_pub);
-
-        let mut ck = kdf1(&initial_ck, &ephemeral_pub);
-        h = hash2(&h, &ephemeral_pub);
+        let mut ck = kdf1(&INITIAL_CK, &ephemeral_pub);
+        let mut h = hash2(&self.peer_initial_h, &ephemeral_pub);
 
         let e_sr = dh(&ephemeral_priv, &self.peer_pub)?;
         let (new_ck, k1) = kdf2(&ck, &e_sr);
@@ -835,8 +856,7 @@ impl PeerCrypto {
         msg[40..88].copy_from_slice(&enc_static);
         msg[88..116].copy_from_slice(&enc_ts);
 
-        let mac1_key = hash2(LABEL_MAC1, &self.peer_pub);
-        let mac1 = mac128(&mac1_key, &msg[0..116]);
+        let mac1 = mac128(&self.peer_mac1_key, &msg[0..116]);
         msg[116..132].copy_from_slice(&mac1);
 
         let now = Instant::now();
@@ -884,8 +904,7 @@ impl PeerCrypto {
         msg.copy_from_slice(raw);
         msg[1..4].copy_from_slice(&[0, 0, 0]);
 
-        let mac1_key = hash2(LABEL_MAC1, &self.local_pub);
-        let expected_mac1 = mac128(&mac1_key, &msg[0..60]);
+        let expected_mac1 = mac128(&self.local_mac1_key, &msg[0..60]);
         ensure!(
             bool::from(expected_mac1.ct_eq(&msg[60..76])),
             "handshake response MAC1 mismatch"
@@ -909,7 +928,7 @@ impl PeerCrypto {
         let ee = dh(&pending.ephemeral_priv, &e_r_pub)?;
         ck = kdf1(&ck, &ee);
 
-        let se = dh(&self.local_priv, &e_r_pub)?;
+        let se = dh_with_key(&self.local_priv_key, &e_r_pub)?;
         ck = kdf1(&ck, &se);
 
         let (new_ck, tau, k) = kdf3(&ck, &self.preshared_key);
@@ -951,9 +970,13 @@ impl PeerCrypto {
             "cookie reply index mismatch"
         );
         let nonce: [u8; 24] = raw[8..32].try_into().unwrap();
-        let cookie_key = hash2(LABEL_COOKIE, &self.peer_pub);
         let enc_cookie: [u8; 32] = raw[32..64].try_into().unwrap();
-        let cookie = xaead_open_16(&cookie_key, &nonce, &enc_cookie, &pending.last_mac1)?;
+        let cookie = xaead_open_16(
+            &self.peer_cookie_key,
+            &nonce,
+            &enc_cookie,
+            &pending.last_mac1,
+        )?;
         self.cookie = Some((cookie, Instant::now()));
         Ok(())
     }
@@ -997,8 +1020,7 @@ impl PeerCrypto {
         resp[12..44].copy_from_slice(&e_r_pub);
         resp[44..60].copy_from_slice(&enc_nothing);
 
-        let mac1_key = hash2(LABEL_MAC1, &self.peer_pub);
-        let mac1 = mac128(&mac1_key, &resp[0..60]);
+        let mac1 = mac128(&self.peer_mac1_key, &resp[0..60]);
         resp[60..76].copy_from_slice(&mac1);
         resp[1..4].copy_from_slice(&self.reserved);
 
@@ -1167,54 +1189,73 @@ pub struct ParsedInitiation {
     pub encrypted_timestamp: [u8; 28],
 }
 
+/// Precomputed device-constant state for parsing Type 1 Handshake Initiations.
+pub struct InitiationParser {
+    local_priv_key: PrivateKey,
+    mac1_key: [u8; 32],
+    initial_h: [u8; 32],
+}
+
+impl InitiationParser {
+    pub fn new(local_priv: &[u8; 32], local_pub: &[u8; 32]) -> Result<Self> {
+        let local_priv_key = PrivateKey::from_private_key(&X25519, local_priv)
+            .map_err(|_| anyhow::anyhow!("invalid X25519 private key"))?;
+        Ok(Self {
+            local_priv_key,
+            mac1_key: hash2(LABEL_MAC1, local_pub),
+            initial_h: hash2(INITIAL_H.as_slice(), local_pub),
+        })
+    }
+
+    pub fn parse(&self, raw: &[u8]) -> Result<ParsedInitiation> {
+        ensure!(
+            raw.len() == HANDSHAKE_INIT_LEN && raw[0] == MSG_HANDSHAKE_INIT,
+            "invalid handshake initiation length or type"
+        );
+        let mut msg = [0u8; HANDSHAKE_INIT_LEN];
+        msg.copy_from_slice(raw);
+        // Zero bytes 1..4 before MAC1 verification (matching Xray bind.go).
+        msg[1..4].copy_from_slice(&[0, 0, 0]);
+
+        let expected_mac1 = mac128(&self.mac1_key, &msg[0..116]);
+        ensure!(
+            bool::from(expected_mac1.ct_eq(&msg[116..132])),
+            "handshake initiation MAC1 mismatch"
+        );
+
+        let sender_index = u32::from_le_bytes(msg[4..8].try_into().unwrap());
+        let ephemeral_pub: [u8; 32] = msg[8..40].try_into().unwrap();
+
+        let mut ck = kdf1(&INITIAL_CK, &ephemeral_pub);
+        let mut h = hash2(&self.initial_h, &ephemeral_pub);
+
+        let e_sr = dh_with_key(&self.local_priv_key, &ephemeral_pub)?;
+        let (new_ck, k1) = kdf2(&ck, &e_sr);
+        ck = new_ck;
+
+        let enc_static: [u8; 48] = msg[40..88].try_into().unwrap();
+        let peer_pub: [u8; 32] = aead_open_array(&k1, 0, &enc_static, &h)?;
+        h = hash2(&h, &msg[40..88]);
+
+        let encrypted_timestamp: [u8; 28] = msg[88..116].try_into().unwrap();
+        Ok(ParsedInitiation {
+            sender_index,
+            peer_pub,
+            ephemeral_pub,
+            chaining_key: ck,
+            hash: h,
+            encrypted_timestamp,
+        })
+    }
+}
+
 /// Verifies MAC1 and decrypts the initiator's static public key from a Type 1 packet.
 pub fn parse_handshake_initiation(
     local_priv: &[u8; 32],
     local_pub: &[u8; 32],
     raw: &[u8],
 ) -> Result<ParsedInitiation> {
-    ensure!(
-        raw.len() == HANDSHAKE_INIT_LEN && raw[0] == MSG_HANDSHAKE_INIT,
-        "invalid handshake initiation length or type"
-    );
-    let mut msg = [0u8; HANDSHAKE_INIT_LEN];
-    msg.copy_from_slice(raw);
-    // Zero bytes 1..4 before MAC1 verification (matching Xray bind.go).
-    msg[1..4].copy_from_slice(&[0, 0, 0]);
-
-    let mac1_key = hash2(LABEL_MAC1, local_pub);
-    let expected_mac1 = mac128(&mac1_key, &msg[0..116]);
-    ensure!(
-        bool::from(expected_mac1.ct_eq(&msg[116..132])),
-        "handshake initiation MAC1 mismatch"
-    );
-
-    let sender_index = u32::from_le_bytes(msg[4..8].try_into().unwrap());
-    let ephemeral_pub: [u8; 32] = msg[8..40].try_into().unwrap();
-
-    let initial_ck = hash1(CONSTRUCTION);
-    let initial_h = hash2(&initial_ck, IDENTIFIER);
-    let mut h = hash2(&initial_h, local_pub);
-    let mut ck = kdf1(&initial_ck, &ephemeral_pub);
-    h = hash2(&h, &ephemeral_pub);
-
-    let e_sr = dh(local_priv, &ephemeral_pub)?;
-    let (new_ck, k1) = kdf2(&ck, &e_sr);
-    ck = new_ck;
-
-    let enc_static: [u8; 48] = msg[40..88].try_into().unwrap();
-    let peer_pub: [u8; 32] = aead_open_array(&k1, 0, &enc_static, &h)?;
-    h = hash2(&h, &msg[40..88]);
-
-    let encrypted_timestamp: [u8; 28] = msg[88..116].try_into().unwrap();
-    Ok(ParsedInitiation {
-        sender_index,
-        peer_pub,
-        ephemeral_pub,
-        chaining_key: ck,
-        hash: h,
-        encrypted_timestamp,
-    })
+    InitiationParser::new(local_priv, local_pub)?.parse(raw)
 }
 
 #[cfg(test)]
@@ -1396,6 +1437,29 @@ mod tests {
             } else {
                 assert_eq!(plain.unwrap(), expected.as_slice());
             }
+        }
+    }
+
+    #[test]
+    fn initiation_parser_matches_stateless_parse_across_handshakes() {
+        let (c_priv, c_pub) = generate_keypair().unwrap();
+        let (s_priv, s_pub) = generate_keypair().unwrap();
+        let psk = [0x33u8; 32];
+
+        let mut client = PeerCrypto::new(c_priv, s_pub, psk, [7, 8, 9], None).unwrap();
+        let parser = InitiationParser::new(&s_priv, &s_pub).unwrap();
+
+        for _ in 0..3 {
+            let (init, _) = client.initiate_handshake().unwrap();
+            let a = parse_handshake_initiation(&s_priv, &s_pub, &init).unwrap();
+            let b = parser.parse(&init).unwrap();
+            assert_eq!(a.sender_index, b.sender_index);
+            assert_eq!(a.peer_pub, c_pub);
+            assert_eq!(a.peer_pub, b.peer_pub);
+            assert_eq!(a.ephemeral_pub, b.ephemeral_pub);
+            assert_eq!(a.chaining_key, b.chaining_key);
+            assert_eq!(a.hash, b.hash);
+            assert_eq!(a.encrypted_timestamp, b.encrypted_timestamp);
         }
     }
 }

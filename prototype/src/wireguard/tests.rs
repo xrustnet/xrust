@@ -493,7 +493,7 @@ async fn loopback_xrust_outbound_to_xrust_inbound_tcp_and_udp() {
         .unwrap()
         .unwrap();
     assert_eq!(from, udp_echo_addr);
-    assert_eq!(data, b"hello-wg-udp");
+    assert_eq!(data.as_ref(), b"hello-wg-udp");
 
     services.abort_all();
 }
@@ -628,7 +628,7 @@ async fn interop_xrust_outbound_to_go_xray_inbound() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(data, b"xrust-wg-udp-to-go-xray");
+    assert_eq!(data.as_ref(), b"xrust-wg-udp-to-go-xray");
 
     let _ = tokio::fs::remove_file(cfg_path).await;
 }

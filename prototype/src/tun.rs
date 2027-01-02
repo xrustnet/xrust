@@ -2,7 +2,7 @@
 //! caller-supplied `tun_fd` (Android `VpnService` / iOS `NEPacketTunnelProvider`),
 //! with an in-process `smoltcp` IPv4/IPv6 TCP/UDP stack, FakeDNS, and sniffing.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -18,6 +18,7 @@ use tokio::time::{Instant, timeout};
 use uuid::Uuid;
 
 use crate::backend::{Backend, Flow};
+use crate::quic::FastIntMap;
 use crate::routing::{Host, StringList, Target};
 use crate::sniff::Sniffing;
 use crate::state::{Meter, Metered, Traffic};
@@ -26,8 +27,8 @@ use crate::udp::{self, ContextInfo, Packet};
 use crate::wireguard::stack::new_tcp_socket;
 use crate::wireguard::stack::{
     ChannelDevice, DirtyBridgeQueue, TCP_RX_SLAB_CAP, TcpBridge, TcpSocketPool, WgTcpStream,
-    build_interface, build_udp_packet_into, has_ipv6_ext_header, parse_tcp_syn, parse_tcp_tuple,
-    parse_udp_packet_ref, smol_instant, to_smol_endpoint,
+    build_interface, build_udp_packet_into, carve_slab_bytes, parse_ip_packet, smol_instant,
+    to_smol_endpoint,
 };
 use crate::{CONNECT_TIMEOUT, canonical_address};
 
@@ -588,24 +589,28 @@ mod unix {
         let mut tcp_pool = TcpSocketPool::new();
         let wake = Arc::new(Notify::new());
         let dirty_queue = Arc::new(DirtyBridgeQueue::new(wake.clone()));
-        let mut tcp_bridges: HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)> =
-            HashMap::new();
+        let mut tcp_bridges: FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)> =
+            FastIntMap::default();
         let mut local_dirty: Vec<SocketHandle> = Vec::with_capacity(64);
         let mut dirty_work: Vec<SocketHandle> = Vec::with_capacity(64);
         let mut app_dirty_scratch: Vec<SocketHandle> = Vec::with_capacity(64);
-        let mut active_tcp_tuples: HashMap<(SocketAddr, SocketAddr), SocketHandle> = HashMap::new();
-        let mut pending_streams: HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)> =
-            HashMap::new();
+        let mut active_tcp_tuples: FastIntMap<(SocketAddr, SocketAddr), SocketHandle> =
+            FastIntMap::default();
+        let mut pending_streams: FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)> =
+            FastIntMap::default();
         let mut pending_keys: Vec<(SocketAddr, SocketAddr)> = Vec::new();
 
-        let mut udp_sessions: HashMap<SocketAddr, TunUdpSession> = HashMap::new();
+        let mut udp_sessions: FastIntMap<SocketAddr, TunUdpSession> = FastIntMap::default();
         let mut udp_lru: VecDeque<(SocketAddr, u64)> = VecDeque::with_capacity(128);
         let mut udp_gen: u64 = 0;
         let (udp_reply_tx, mut udp_reply_rx) = mpsc::channel::<TunUdpReply>(512);
         let mut pending_tx: VecDeque<TxPacket> = VecDeque::with_capacity(128);
         let mut pool = PacketPool::new(max_frame);
         let mut tcp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
+        let mut udp_rx_slab = BytesMut::with_capacity(TCP_RX_SLAB_CAP);
         let mut next_maintenance = Instant::now() + Duration::from_secs(2);
+        let mut next_tcp_poll_at: Option<Instant> = None;
+        let mut sleep_deadline: Option<Instant> = None;
         let counters = traffic.metrics.inbound_counters(&inbound.tag, "tun");
         let mut tcp_dirty = false;
         let mut tcp_timer_due = false;
@@ -666,15 +671,26 @@ mod unix {
             let std_now = now.into_std();
             let smol_now = smol_instant(epoch, std_now);
 
+            if let Some(deadline) = next_tcp_poll_at {
+                if now >= deadline {
+                    tcp_dirty = true;
+                    tcp_timer_due = true;
+                    next_tcp_poll_at = None;
+                }
+            }
+
             if dirty_queue.has_pending() {
                 tcp_dirty = true;
             }
 
-            // 1. Pump only dirty TCP bridges (app <-> smoltcp) and poll smoltcp only when TCP is dirty.
-            if tcp_dirty {
+            // 1. Pump only dirty TCP bridges (app <-> smoltcp) and poll smoltcp only when TCP is dirty
+            //    and `pending_tx` has headroom so TX segments are never dropped silently.
+            if tcp_dirty && pending_tx.len() < MAX_PENDING_TX - 64 {
+                let mut iface_polled = false;
                 if !device.rx_queue.is_empty() || tcp_timer_due {
                     iface.poll(smol_now, &mut device, &mut sockets);
                     tcp_timer_due = false;
+                    iface_polled = true;
                 }
                 dirty_queue.drain_into(&mut app_dirty_scratch);
                 for h in app_dirty_scratch.drain(..) {
@@ -723,6 +739,7 @@ mod unix {
                 );
                 if any_progressed || aborted_stale || !device.rx_queue.is_empty() {
                     iface.poll(smol_now, &mut device, &mut sockets);
+                    iface_polled = true;
                 }
                 while let Some((pkt, len)) = device.pop_tx_with_len() {
                     if pending_tx.len() < MAX_PENDING_TX {
@@ -732,6 +749,18 @@ mod unix {
                     }
                 }
                 tcp_dirty = !device.rx_queue.is_empty() || !local_dirty.is_empty();
+                if iface_polled {
+                    let has_tcp_now = !tcp_bridges.is_empty()
+                        || !pending_streams.is_empty()
+                        || !device.rx_queue.is_empty();
+                    next_tcp_poll_at = if has_tcp_now {
+                        iface
+                            .poll_delay(smol_now, &sockets)
+                            .map(|d| now + Duration::from_micros(d.total_micros()))
+                    } else {
+                        None
+                    };
+                }
             }
 
             // 2. Flush pending_tx to TUN fd non-blockingly.
@@ -793,35 +822,42 @@ mod unix {
                 }
             }
 
-            let has_tcp = !tcp_bridges.is_empty()
-                || !pending_streams.is_empty()
-                || !device.rx_queue.is_empty();
-            let poll_wait = if tcp_dirty {
-                Duration::ZERO
-            } else if has_tcp {
-                iface
-                    .poll_delay(smol_now, &sockets)
-                    .map(|d| Duration::from_micros(d.total_micros()))
-                    .unwrap_or(Duration::from_millis(250))
-                    .min(Duration::from_millis(250))
-            } else {
-                Duration::from_millis(250)
+            let tx_congested = pending_tx.len() >= MAX_PENDING_TX - 64;
+            if tcp_dirty && !tx_congested {
+                continue;
+            }
+            if tcp_bridges.is_empty() && pending_streams.is_empty() && device.rx_queue.is_empty() {
+                next_tcp_poll_at = None;
+            }
+            let desired = match next_tcp_poll_at {
+                Some(tcp_at) => tcp_at.min(next_maintenance),
+                None => next_maintenance,
             };
-            let sleep_dur = poll_wait.min(next_maintenance.saturating_duration_since(now));
-            sleep.as_mut().reset(now + sleep_dur);
+            let need_reset = match sleep_deadline {
+                None => true,
+                Some(cur) => desired < cur || now >= cur,
+            };
+            if need_reset {
+                sleep.as_mut().reset(desired);
+                sleep_deadline = Some(desired);
+            }
 
             tokio::select! {
                 _ = shutdown.cancelled() => return Ok(()),
                 Ok(mut guard) = async_fd.writable(), if tx_blocked => {
                     guard.clear_ready();
                 }
-                Some(reply) = udp_reply_rx.recv() => {
+                Some(reply) = udp_reply_rx.recv(), if !tx_congested => {
                     enqueue_udp_reply(reply, &mut pending_tx, &mut pool);
-                    while let Ok(reply) = udp_reply_rx.try_recv() {
+                    for _ in 0..63 {
+                        if pending_tx.len() >= MAX_PENDING_TX - 64 {
+                            break;
+                        }
+                        let Ok(reply) = udp_reply_rx.try_recv() else { break };
                         enqueue_udp_reply(reply, &mut pending_tx, &mut pool);
                     }
                 }
-                Ok(mut guard) = async_fd.readable() => {
+                Ok(mut guard) = async_fd.readable(), if !tx_congested => {
                     let rx_now = Instant::now();
                     for _ in 0..MAX_READ_BATCH {
                         let mut pkt = device.take_rx_buf().unwrap_or_else(|| pool.take());
@@ -867,7 +903,9 @@ mod unix {
                                     &mut udp_lru,
                                     &mut udp_gen,
                                     &udp_reply_tx,
+                                    &mut udp_rx_slab,
                                     &mut pool,
+                                    &mut tcp_timer_due,
                                     epoch,
                                     rx_now,
                                 ) {
@@ -894,14 +932,11 @@ mod unix {
                         }
                     }
                 }
-                _ = wake.notified() => {
+                _ = wake.notified(), if !tx_congested => {
                     tcp_dirty = true;
                 }
                 _ = &mut sleep => {
-                    if has_tcp {
-                        tcp_dirty = true;
-                        tcp_timer_due = true;
-                    }
+                    sleep_deadline = None;
                 }
             }
         }
@@ -912,11 +947,11 @@ mod unix {
     /// `PENDING_SYN_TIMEOUT`. Returns `true` if any stale socket was aborted.
     #[allow(clippy::too_many_arguments)]
     fn spawn_established(
-        pending: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+        pending: &mut FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
         keys: &mut Vec<(SocketAddr, SocketAddr)>,
-        tuples: &HashMap<(SocketAddr, SocketAddr), SocketHandle>,
+        tuples: &FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
         sockets: &mut SocketSet<'static>,
-        tcp_bridges: &mut HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+        tcp_bridges: &mut FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
         local_dirty: &mut Vec<SocketHandle>,
         listener_addr: SocketAddr,
         inbound: &Arc<Inbound>,
@@ -1000,6 +1035,7 @@ mod unix {
     }
 
     /// IPv4 with MF set or a non-zero fragment offset, or an IPv6 Fragment header.
+    #[cfg(test)]
     pub(super) fn is_ip_fragment(pkt: &[u8]) -> bool {
         match pkt.first().map(|b| b >> 4) {
             Some(4) => pkt.len() >= 8 && (u16::from_be_bytes([pkt[6], pkt[7]]) & 0x3fff) != 0,
@@ -1009,6 +1045,7 @@ mod unix {
     }
 
     /// IPv4/IPv6 multicast or IPv4 limited broadcast (`255.255.255.255`).
+    #[cfg(test)]
     pub(super) fn is_multicast_or_broadcast(pkt: &[u8]) -> bool {
         match pkt.first().map(|b| b >> 4) {
             Some(4) if pkt.len() >= 20 => {
@@ -1056,52 +1093,164 @@ mod unix {
         sockets: &mut SocketSet<'static>,
         tcp_pool: &mut TcpSocketPool,
         dirty_queue: &Arc<DirtyBridgeQueue>,
-        tcp_bridges: &mut HashMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+        tcp_bridges: &mut FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
         local_dirty: &mut Vec<SocketHandle>,
-        active_tcp_tuples: &mut HashMap<(SocketAddr, SocketAddr), SocketHandle>,
-        pending_streams: &mut HashMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
-        udp_sessions: &mut HashMap<SocketAddr, TunUdpSession>,
+        active_tcp_tuples: &mut FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
+        pending_streams: &mut FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+        udp_sessions: &mut FastIntMap<SocketAddr, TunUdpSession>,
         udp_lru: &mut VecDeque<(SocketAddr, u64)>,
         udp_gen: &mut u64,
         udp_reply_tx: &mpsc::Sender<TunUdpReply>,
+        udp_rx_slab: &mut BytesMut,
         pool: &mut PacketPool,
+        tcp_timer_due: &mut bool,
         epoch: std::time::Instant,
         now: Instant,
     ) -> bool {
-        let ip = &pkt[offset..];
+        let Some(ip) = parse_ip_packet(&pkt[offset..]) else {
+            pool.recycle(pkt);
+            return false;
+        };
         // IP fragments carry no L4 header (except the first) and are not reassembled:
         // never let them be parsed as UDP/SYN.
-        if is_ip_fragment(ip) || is_multicast_or_broadcast(ip) {
+        if ip.is_fragment || ip.is_multicast_or_broadcast() {
             pool.recycle(pkt);
             return false;
         }
-        // 1. UDP datagram -> dispatch into xrust native UDP relay (supports FakeDNS,
-        //    QUIC sniffing, and published `udp::Direct` fast-path shortcut).
-        if let Some((src, dst, payload)) = parse_udp_packet_ref(ip) {
-            let target = Target {
-                host: Host::Ip(dst.ip()),
-                port: dst.port(),
-            };
-            // A session whose relay task ended is a black hole: evict and recreate it
-            // rather than refreshing `last_active` on a closed sender.
-            if udp_sessions.get(&src).is_some_and(|s| s.tx.is_closed()) {
-                udp_sessions.remove(&src);
-            }
-            if let Some(session) = udp_sessions.get_mut(&src) {
-                session.last_active = now;
-                let mut needs_lru_compact = false;
-                if now.saturating_duration_since(session.last_lru_touch) >= Duration::from_secs(1) {
+
+        match ip.proto {
+            // 1. UDP datagram -> dispatch into xrust native UDP relay (supports FakeDNS,
+            //    QUIC sniffing, and published `udp::Direct` fast-path shortcut).
+            17 => {
+                if let Some((src, dst, payload)) = ip.udp() {
+                    let target = Target {
+                        host: Host::Ip(dst.ip()),
+                        port: dst.port(),
+                    };
+                    if let Some(session) = udp_sessions.get_mut(&src) {
+                        if !session.tx.is_closed() {
+                            session.last_active = now;
+                            let mut needs_lru_compact = false;
+                            if now.saturating_duration_since(session.last_lru_touch)
+                                >= Duration::from_secs(1)
+                            {
+                                *udp_gen = udp_gen.wrapping_add(1);
+                                session.generation = *udp_gen;
+                                session.last_lru_touch = now;
+                                udp_lru.push_back((src, session.generation));
+                                let lru_cap = inbound.max_udp_sessions.saturating_mul(4).max(1024);
+                                needs_lru_compact = udp_lru.len() > lru_cap;
+                            }
+                            if !inbound.sniffing.udp_bittorrent(payload)
+                                && session.direct.try_send(&target, payload)
+                            {
+                                if needs_lru_compact {
+                                    udp_lru.retain(|(k, g)| {
+                                        udp_sessions.get(k).is_some_and(|s| s.generation == *g)
+                                    });
+                                }
+                                pool.recycle(pkt);
+                                return false;
+                            }
+                            session.direct.queue();
+                            match session.tx.try_reserve() {
+                                Ok(permit) => {
+                                    permit.send(Packet {
+                                        target,
+                                        data: carve_slab_bytes(udp_rx_slab, payload),
+                                    });
+                                }
+                                Err(_) => {
+                                    session.direct.unqueue();
+                                }
+                            }
+                            if needs_lru_compact {
+                                udp_lru.retain(|(k, g)| {
+                                    udp_sessions.get(k).is_some_and(|s| s.generation == *g)
+                                });
+                            }
+                            pool.recycle(pkt);
+                            return false;
+                        }
+                        // Cold path: session's relay task ended; evict and recreate below.
+                        udp_sessions.remove(&src);
+                    }
+
+                    if udp_sessions.len() >= inbound.max_udp_sessions {
+                        // Evict the oldest active session in O(1) amortized via generation-stamped LRU queue.
+                        while let Some((cand_key, cand_gen)) = udp_lru.pop_front() {
+                            if udp_sessions
+                                .get(&cand_key)
+                                .is_some_and(|s| s.generation == cand_gen)
+                            {
+                                udp_sessions.remove(&cand_key);
+                                break;
+                            }
+                        }
+                        if udp_sessions.len() >= inbound.max_udp_sessions {
+                            if let Some(&k) = udp_sessions.keys().next() {
+                                udp_sessions.remove(&k);
+                            }
+                        }
+                    }
                     *udp_gen = udp_gen.wrapping_add(1);
-                    session.generation = *udp_gen;
-                    session.last_lru_touch = now;
-                    udp_lru.push_back((src, session.generation));
+                    let generation = *udp_gen;
+                    let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
+                    let direct = Arc::new(udp::Direct::default());
+                    direct.queue();
+                    match pkt_tx.try_reserve() {
+                        Ok(permit) => {
+                            permit.send(Packet {
+                                target,
+                                data: carve_slab_bytes(udp_rx_slab, payload),
+                            });
+                        }
+                        Err(_) => {
+                            direct.unqueue();
+                        }
+                    }
+                    let inbound_for_task = inbound.clone();
+                    let backend_for_task = backend.clone();
+                    let traffic_for_task = traffic.clone();
+                    let counters_for_task = counters.clone();
+                    let direct_for_task = direct.clone();
+                    let replies = udp::Replies::Tun(udp_reply_tx.clone(), src);
+                    let task = tokio::spawn(async move {
+                        let _active = traffic_for_task
+                            .metrics
+                            .track_connection(&counters_for_task);
+                        let flow = Flow {
+                            inbound: &inbound_for_task.tag,
+                            email: "",
+                            id: Uuid::nil(),
+                            route: 0,
+                            peer: canonical_address(src),
+                            listener: listener_addr,
+                        };
+                        let ctx = ContextInfo {
+                            backend: &backend_for_task,
+                            traffic: traffic_for_task,
+                            flow,
+                            sniffing: &inbound_for_task.sniffing,
+                        };
+                        let _ =
+                            udp::relay_packets_with(pkt_rx, replies, &ctx, Some(&direct_for_task))
+                                .await;
+                    });
+                    udp_sessions.insert(
+                        src,
+                        TunUdpSession {
+                            tx: pkt_tx,
+                            direct,
+                            last_active: now,
+                            last_lru_touch: now,
+                            generation,
+                            abort: task.abort_handle(),
+                        },
+                    );
+                    udp_lru.push_back((src, generation));
                     let lru_cap = inbound.max_udp_sessions.saturating_mul(4).max(1024);
-                    needs_lru_compact = udp_lru.len() > lru_cap;
-                }
-                if !inbound.sniffing.udp_bittorrent(payload)
-                    && session.direct.try_send(&target, payload)
-                {
-                    if needs_lru_compact {
+                    if udp_lru.len() > lru_cap {
                         udp_lru.retain(|(k, g)| {
                             udp_sessions.get(k).is_some_and(|s| s.generation == *g)
                         });
@@ -1109,169 +1258,85 @@ mod unix {
                     pool.recycle(pkt);
                     return false;
                 }
-                session.direct.queue();
-                match session.tx.try_reserve() {
-                    Ok(permit) => {
-                        permit.send(Packet {
-                            target,
-                            data: Bytes::copy_from_slice(payload),
-                        });
-                    }
-                    Err(_) => {
-                        session.direct.unqueue();
-                    }
-                }
-                if needs_lru_compact {
-                    udp_lru
-                        .retain(|(k, g)| udp_sessions.get(k).is_some_and(|s| s.generation == *g));
-                }
-                pool.recycle(pkt);
-                return false;
+                device.push_rx_with_offset(pkt, offset);
+                true
             }
-
-            if udp_sessions.len() >= inbound.max_udp_sessions {
-                // Evict the oldest active session in O(1) amortized via generation-stamped LRU queue.
-                while let Some((cand_key, cand_gen)) = udp_lru.pop_front() {
-                    if udp_sessions
-                        .get(&cand_key)
-                        .is_some_and(|s| s.generation == cand_gen)
-                    {
-                        udp_sessions.remove(&cand_key);
-                        break;
+            // 2. TCP packet: SYN admission or O(dirty) bridge dispatch.
+            6 => {
+                let mut syn_inserted = false;
+                if let Some((src, dst)) = ip.tcp_tuple() {
+                    if ip.is_valid_tcp_syn() {
+                        if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
+                            if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+                                if !bridge.local_queued {
+                                    bridge.local_queued = true;
+                                    local_dirty.push(h);
+                                }
+                            }
+                        } else {
+                            if active_tcp_tuples.len() >= inbound.max_tcp_sessions {
+                                pool.recycle(pkt);
+                                return false;
+                            }
+                            let mut tcp_sock = tcp_pool.take();
+                            if tcp_sock.listen(to_smol_endpoint(dst)).is_ok() {
+                                let handle = sockets.add(tcp_sock);
+                                active_tcp_tuples.insert((src, dst), handle);
+                                let (stream, mut bridge) =
+                                    WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+                                bridge.local_queued = true;
+                                local_dirty.push(handle);
+                                tcp_bridges.insert(handle, ((src, dst), bridge));
+                                // The upstream dial starts only once the 3-way handshake completed
+                                // (see `spawn_established`), like Xray; until then the stream is parked
+                                // here, which also keeps the bridge's channels alive.
+                                pending_streams.insert((src, dst), (stream, now));
+                                syn_inserted = true;
+                            } else {
+                                tcp_pool.recycle(tcp_sock);
+                            }
+                        }
+                    } else if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
+                        if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+                            if !bridge.local_queued {
+                                bridge.local_queued = true;
+                                local_dirty.push(h);
+                            }
+                        }
                     }
                 }
-                if udp_sessions.len() >= inbound.max_udp_sessions {
-                    if let Some(&k) = udp_sessions.keys().next() {
-                        udp_sessions.remove(&k);
-                    }
+                device.push_rx_with_offset(pkt, offset);
+                if syn_inserted {
+                    // Process ingress immediately only when a new listening socket was inserted so
+                    // the SYN transitions it to SynReceived before any concurrent SYN to the same
+                    // dst arrives.
+                    let syn_now = smol_instant(epoch, now.into_std());
+                    iface.poll_maintenance(syn_now);
+                    while !matches!(
+                        iface.poll_ingress_single(syn_now, device, sockets),
+                        smoltcp::iface::PollIngressSingleResult::None
+                    ) {}
+                    *tcp_timer_due = true;
                 }
+                true
             }
-            *udp_gen = udp_gen.wrapping_add(1);
-            let generation = *udp_gen;
-            let (pkt_tx, pkt_rx) = mpsc::channel::<Packet>(64);
-            let direct = Arc::new(udp::Direct::default());
-            direct.queue();
-            match pkt_tx.try_reserve() {
-                Ok(permit) => {
-                    permit.send(Packet {
-                        target,
-                        data: Bytes::copy_from_slice(payload),
-                    });
-                }
-                Err(_) => {
-                    direct.unqueue();
-                }
-            }
-            let inbound_for_task = inbound.clone();
-            let backend_for_task = backend.clone();
-            let traffic_for_task = traffic.clone();
-            let counters_for_task = counters.clone();
-            let direct_for_task = direct.clone();
-            let replies = udp::Replies::Tun(udp_reply_tx.clone(), src);
-            let task = tokio::spawn(async move {
-                let _active = traffic_for_task
-                    .metrics
-                    .track_connection(&counters_for_task);
-                let flow = Flow {
-                    inbound: &inbound_for_task.tag,
-                    email: "",
-                    id: Uuid::nil(),
-                    route: 0,
-                    peer: canonical_address(src),
-                    listener: listener_addr,
-                };
-                let ctx = ContextInfo {
-                    backend: &backend_for_task,
-                    traffic: traffic_for_task,
-                    flow,
-                    sniffing: &inbound_for_task.sniffing,
-                };
-                let _ =
-                    udp::relay_packets_with(pkt_rx, replies, &ctx, Some(&direct_for_task)).await;
-            });
-            udp_sessions.insert(
-                src,
-                TunUdpSession {
-                    tx: pkt_tx,
-                    direct,
-                    last_active: now,
-                    last_lru_touch: now,
-                    generation,
-                    abort: task.abort_handle(),
-                },
-            );
-            udp_lru.push_back((src, generation));
-            let lru_cap = inbound.max_udp_sessions.saturating_mul(4).max(1024);
-            if udp_lru.len() > lru_cap {
-                udp_lru.retain(|(k, g)| udp_sessions.get(k).is_some_and(|s| s.generation == *g));
-            }
-            pool.recycle(pkt);
-            return false;
-        }
-
-        // 2. TCP SYN -> create listening smoltcp socket on `dst` and feed SYN immediately.
-        if let Some((src, dst)) = parse_tcp_syn(ip) {
-            let mut syn_inserted = false;
-            if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
-                if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
+            // 3. IPv6 extension headers (Hop-by-Hop, Routing, Destination Options; Fragment already dropped).
+            0 | 43 | 60 if ip.dst.is_ipv6() => {
+                for (&h, (_, bridge)) in tcp_bridges.iter_mut() {
                     if !bridge.local_queued {
                         bridge.local_queued = true;
                         local_dirty.push(h);
                     }
                 }
-            } else {
-                if active_tcp_tuples.len() >= inbound.max_tcp_sessions {
-                    pool.recycle(pkt);
-                    return false;
-                }
-                let mut tcp_sock = tcp_pool.take();
-                if tcp_sock.listen(to_smol_endpoint(dst)).is_ok() {
-                    let handle = sockets.add(tcp_sock);
-                    active_tcp_tuples.insert((src, dst), handle);
-                    let (stream, mut bridge) =
-                        WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
-                    bridge.local_queued = true;
-                    local_dirty.push(handle);
-                    tcp_bridges.insert(handle, ((src, dst), bridge));
-                    // The upstream dial starts only once the 3-way handshake completed
-                    // (see `spawn_established`), like Xray; until then the stream is parked
-                    // here, which also keeps the bridge's channels alive.
-                    pending_streams.insert((src, dst), (stream, now));
-                    syn_inserted = true;
-                } else {
-                    tcp_pool.recycle(tcp_sock);
-                }
+                device.push_rx_with_offset(pkt, offset);
+                true
             }
-            device.push_rx_with_offset(pkt, offset);
-            if syn_inserted {
-                // Poll immediately only when a new listening socket was inserted so the SYN
-                // transitions it to SynReceived before any concurrent SYN to the same dst arrives.
-                iface.poll(smol_instant(epoch, now.into_std()), device, sockets);
-            }
-            return true;
-        }
-
-        // 3. Any other IP packet (TCP data/ACK/FIN/RST, ICMP, etc.) -> feed into smoltcp
-        //    and mark the matching TCP bridge dirty in O(1).
-        if let Some(tuple) = parse_tcp_tuple(ip) {
-            if let Some(&h) = active_tcp_tuples.get(&tuple) {
-                if let Some((_, bridge)) = tcp_bridges.get_mut(&h) {
-                    if !bridge.local_queued {
-                        bridge.local_queued = true;
-                        local_dirty.push(h);
-                    }
-                }
-            }
-        } else if has_ipv6_ext_header(ip) {
-            for (&h, (_, bridge)) in tcp_bridges.iter_mut() {
-                if !bridge.local_queued {
-                    bridge.local_queued = true;
-                    local_dirty.push(h);
-                }
+            // 4. Any other IP packet (ICMP, etc.) -> feed into smoltcp.
+            _ => {
+                device.push_rx_with_offset(pkt, offset);
+                true
             }
         }
-        device.push_rx_with_offset(pkt, offset);
-        true
     }
 
     async fn serve_tun_tcp(
