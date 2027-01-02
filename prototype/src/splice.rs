@@ -9,8 +9,8 @@ mod imp {
     use tokio::io::{AsyncWriteExt, Interest};
     use tokio::net::TcpStream;
 
-    const LOCAL_PIPE_LIMIT: usize = 4;
-    const LOCAL_BIG_PIPE_LIMIT: usize = 4;
+    const LOCAL_PIPE_LIMIT: usize = 2;
+    const LOCAL_BIG_PIPE_LIMIT: usize = 2;
     const POOL_SHARDS: usize = 8;
     const GLOBAL_PIPE_CAP: usize = 512;
     /// Go's maxSpliceSize: the most one splice asks for, and the capacity of a busy pipe.
@@ -21,7 +21,7 @@ mod imp {
     const GROW_AFTER: usize = 4 << 20;
     /// Large pipes at once: half of the default quota of an unprivileged user.
     const BIG_PIPES: usize = 32;
-    const SHARD_BIG_PIPE_LIMIT: usize = BIG_PIPES / POOL_SHARDS;
+    const SHARD_BIG_PIPE_LIMIT: usize = 2;
 
     #[repr(align(128))]
     struct PaddedPipeShard(Mutex<Vec<Pipe>>);
