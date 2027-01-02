@@ -223,7 +223,7 @@ mod remnanode_api_socket_tests {
 
     #[test]
     fn parses_xray_compatible_cli_arguments() {
-        use super::{CliAction, parse_cli};
+        use super::{CliAction, config::ConfigFormat, parse_cli};
         let s = |items: &[&str]| items.iter().map(|v| (*v).to_owned()).collect::<Vec<_>>();
         assert_eq!(parse_cli(s(&["version"])).unwrap(), CliAction::Version);
         assert_eq!(parse_cli(s(&["-version"])).unwrap(), CliAction::Version);
@@ -233,6 +233,7 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["run", "-c", "a.json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
+                format: ConfigFormat::Auto,
                 test_only: false,
                 dump: false,
                 watch_secs: None,
@@ -242,6 +243,7 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["run", "-c", "a.json", "-test"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
+                format: ConfigFormat::Auto,
                 test_only: true,
                 dump: false,
                 watch_secs: None,
@@ -251,7 +253,58 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["-test", "-config=a.json", "-format=json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
+                format: ConfigFormat::Json,
                 test_only: true,
+                dump: false,
+                watch_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-format", "toml", "-c", "a.toml"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.toml".into()],
+                format: ConfigFormat::Toml,
+                test_only: false,
+                dump: false,
+                watch_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-format", "yaml", "-c", "a.yaml"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.yaml".into()],
+                format: ConfigFormat::Yaml,
+                test_only: false,
+                dump: false,
+                watch_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-format=yml", "-c", "a.yml"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.yml".into()],
+                format: ConfigFormat::Yaml,
+                test_only: false,
+                dump: false,
+                watch_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-format=jsonc", "-c", "a.jsonc"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.jsonc".into()],
+                format: ConfigFormat::Json,
+                test_only: false,
+                dump: false,
+                watch_secs: None,
+            }
+        );
+        assert_eq!(
+            parse_cli(s(&["run", "-format=auto", "-c", "a.json"])).unwrap(),
+            CliAction::Run {
+                paths: vec!["a.json".into()],
+                format: ConfigFormat::Auto,
+                test_only: false,
                 dump: false,
                 watch_secs: None,
             }
@@ -260,6 +313,7 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["run", "-c", "a.json", "-c", "b.json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into(), "b.json".into()],
+                format: ConfigFormat::Auto,
                 test_only: false,
                 dump: false,
                 watch_secs: None,
@@ -269,6 +323,7 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["a.json"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
+                format: ConfigFormat::Auto,
                 test_only: false,
                 dump: false,
                 watch_secs: None,
@@ -278,6 +333,7 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["run", "-c", "a.json", "--watch=5"])).unwrap(),
             CliAction::Run {
                 paths: vec!["a.json".into()],
+                format: ConfigFormat::Auto,
                 test_only: false,
                 dump: false,
                 watch_secs: Some(5),
@@ -327,7 +383,7 @@ mod remnanode_api_socket_tests {
             parse_cli(s(&["mldsa65"])).unwrap(),
             CliAction::Mldsa65(vec![])
         );
-        assert!(parse_cli(s(&["run", "-format", "yaml", "-c", "a.json"])).is_err());
+        assert!(parse_cli(s(&["run", "-format", "xml", "-c", "a.json"])).is_err());
         assert!(parse_cli(s(&[])).is_err());
     }
 }
@@ -369,10 +425,12 @@ enum CliAction {
     Bench(Vec<String>),
     Strict {
         paths: Vec<String>,
+        format: config::ConfigFormat,
         json: bool,
     },
     Run {
         paths: Vec<String>,
+        format: config::ConfigFormat,
         test_only: bool,
         dump: bool,
         watch_secs: Option<u64>,
@@ -486,6 +544,7 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
         _ => {}
     }
     let mut dump = false;
+    let mut format = config::ConfigFormat::Auto;
     let mut watch_secs: Option<u64> = None;
     let mut paths: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
@@ -532,18 +591,12 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
             }
         } else if matches!(arg.as_str(), "-format" | "--format") {
             let value = args.next().context("missing config format")?;
-            ensure!(
-                matches!(value.as_str(), "json" | "auto"),
-                "unsupported config format: {value}"
-            );
+            format = config::ConfigFormat::parse(&value)?;
         } else if let Some(value) = arg
             .strip_prefix("-format=")
             .or_else(|| arg.strip_prefix("--format="))
         {
-            ensure!(
-                matches!(value, "json" | "auto"),
-                "unsupported config format: {value}"
-            );
+            format = config::ConfigFormat::parse(value)?;
         } else if arg.starts_with('-') {
             bail!("unsupported CLI argument: {arg}");
         } else {
@@ -561,10 +614,15 @@ fn parse_cli(args: impl IntoIterator<Item = String>) -> Result<CliAction> {
             strict && !dump && watch_secs.is_none(),
             "use check --strict [--json] without dump/watch"
         );
-        return Ok(CliAction::Strict { paths, json });
+        return Ok(CliAction::Strict {
+            paths,
+            format,
+            json,
+        });
     }
     Ok(CliAction::Run {
         paths,
+        format,
         test_only,
         dump,
         watch_secs,
@@ -655,9 +713,13 @@ pub async fn run_cli() -> Result<()> {
     ) {
         cli::allow_sigpipe();
     }
-    let (paths, test_only, dump, watch_secs) = match action {
-        CliAction::Strict { paths, json } => {
-            if !config::strict::check(&paths, json).await {
+    let (paths, format, test_only, dump, watch_secs) = match action {
+        CliAction::Strict {
+            paths,
+            format,
+            json,
+        } => {
+            if !config::strict::check_with_format(&paths, format, json).await {
                 std::process::exit(23);
             }
             return Ok(());
@@ -686,18 +748,19 @@ pub async fn run_cli() -> Result<()> {
         CliAction::Bench(args) => return bench::run_bench(&args).await,
         CliAction::Run {
             paths,
+            format,
             test_only,
             dump,
             watch_secs,
-        } => (paths, test_only, dump, watch_secs),
+        } => (paths, format, test_only, dump, watch_secs),
     };
     if dump {
-        println!("{}", config::dump_merged(&paths).await?);
+        println!("{}", config::dump_merged_with_format(&paths, format).await?);
         return Ok(());
     }
     // The fingerprints come from the very tree that is loaded; the tree itself is dropped.
     let (mut config, initial_prints) =
-        config::load_many_with(&paths, reload::udp_fingerprints).await?;
+        config::load_many_with_format(&paths, format, reload::udp_fingerprints).await?;
     if test_only {
         println!("{}", i18n::config_ok(&version::short()));
         return Ok(());

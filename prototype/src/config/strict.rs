@@ -1885,11 +1885,15 @@ fn items(v: &Value) -> impl Iterator<Item = (usize, &Value)> {
 }
 
 async fn collect_issues(paths: &[String]) -> Vec<Value> {
+    collect_issues_with_format(paths, ConfigFormat::Auto).await
+}
+
+async fn collect_issues_with_format(paths: &[String], format: ConfigFormat) -> Vec<Value> {
     let mut issues = Vec::new();
     let mut source = 1;
     let result = crate::log::CHECK_ONLY
         .scope((), async {
-            let merged = read_inspected(paths, |index, text, value| {
+            let merged = read_inspected(paths, format, |index, text, value| {
                 let mut lint = Lint::default();
                 lint.profile(value);
                 if !lint.0.is_empty() {
@@ -1936,15 +1940,24 @@ async fn collect_issues(paths: &[String]) -> Vec<Value> {
                 "kind": "invalid",
                 "line": pos.map_or(1, |e| e.line().max(1)),
                 "column": pos.map_or(1, |e| e.column().max(1)),
-                "hint": "Check JSON syntax, types and required configuration fields"
+                "hint": "Check config syntax, types and required configuration fields"
             }));
         }
     }
     issues
 }
 
+#[allow(dead_code)]
 pub(crate) async fn check(paths: &[String], json_output: bool) -> bool {
-    let issues = collect_issues(paths).await;
+    check_with_format(paths, ConfigFormat::Auto, json_output).await
+}
+
+pub(crate) async fn check_with_format(
+    paths: &[String],
+    format: ConfigFormat,
+    json_output: bool,
+) -> bool {
+    let issues = collect_issues_with_format(paths, format).await;
     let ok = issues.is_empty();
     if json_output {
         println!("{}", json!({"ok":ok,"diagnostics":issues}));

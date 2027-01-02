@@ -2625,26 +2625,109 @@ impl ClientHelloVerifier for VerifyServerName {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConfigFormat {
+    #[default]
+    Auto,
+    Json,
+    Toml,
+    Yaml,
+}
+
+impl ConfigFormat {
+    pub fn parse(s: &str) -> Result<Self> {
+        s.parse()
+    }
+
+    pub fn resolve(self, source: &str) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        if source == "stdin:" || source == "-" || source.starts_with('@') {
+            return Self::Json;
+        }
+        match std::path::Path::new(source)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("toml") => Self::Toml,
+            Some("yaml" | "yml") => Self::Yaml,
+            _ => Self::Json,
+        }
+    }
+}
+
+impl std::str::FromStr for ConfigFormat {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "json" | "jsonc" => Ok(Self::Json),
+            "toml" => Ok(Self::Toml),
+            "yaml" | "yml" => Ok(Self::Yaml),
+            other => bail!(
+                "unsupported config format: {other} (expected auto, json, jsonc, toml, yaml, or yml)"
+            ),
+        }
+    }
+}
+
+/// Parses a configuration string in JSON/JSONC, TOML, or YAML format into a
+/// canonical `serde_json::Value`.
+pub fn parse_config_str(
+    text: &str,
+    source: &str,
+    format: ConfigFormat,
+) -> Result<serde_json::Value> {
+    match format.resolve(source) {
+        ConfigFormat::Json | ConfigFormat::Auto => {
+            let clean = crate::cli::strip_jsonc(text);
+            serde_json::from_str(&clean).with_context(|| format!("decode config JSON ({source})"))
+        }
+        ConfigFormat::Toml => {
+            toml::from_str(text).with_context(|| format!("decode config TOML ({source})"))
+        }
+        ConfigFormat::Yaml => {
+            serde_yaml_ng::from_str(text).with_context(|| format!("decode config YAML ({source})"))
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub async fn load(argument: &str) -> Result<Config> {
     load_many(&[argument.to_owned()]).await
 }
 
 pub async fn load_many(arguments: &[String]) -> Result<Config> {
-    load_many_inner(arguments, false).await
+    load_many_inner(arguments, ConfigFormat::Auto).await
 }
 
 pub async fn dump_merged(arguments: &[String]) -> Result<String> {
-    let value = read_and_merge(arguments).await?;
+    dump_merged_with_format(arguments, ConfigFormat::Auto).await
+}
+
+pub async fn dump_merged_with_format(arguments: &[String], format: ConfigFormat) -> Result<String> {
+    let value = read_and_merge_with_format(arguments, format).await?;
     Ok(serde_json::to_string_pretty(&value)?)
 }
 
 pub(crate) async fn read_and_merge(arguments: &[String]) -> Result<serde_json::Value> {
-    read_inspected(arguments, |_, _, _| {}).await
+    read_and_merge_with_format(arguments, ConfigFormat::Auto).await
+}
+
+pub(crate) async fn read_and_merge_with_format(
+    arguments: &[String],
+    format: ConfigFormat,
+) -> Result<serde_json::Value> {
+    read_inspected(arguments, format, |_, _, _| {}).await
 }
 
 async fn read_inspected(
     arguments: &[String],
+    format: ConfigFormat,
     mut inspect: impl FnMut(usize, &str, &serde_json::Value),
 ) -> Result<serde_json::Value> {
     ensure!(!arguments.is_empty(), "supply a config file");
@@ -2663,12 +2746,18 @@ async fn read_inspected(
             std::fs::read(PathBuf::from(argument))
                 .with_context(|| format!("read config file {argument}"))?
         };
-        // Xray reads JSONC (comments, trailing commas) from every config file.
         let text = String::from_utf8(bytes).context("config is not valid UTF-8")?;
-        let clean = crate::cli::strip_jsonc(&text);
-        let value: serde_json::Value =
-            serde_json::from_str(&clean).context("decode config JSON")?;
-        inspect(index, &clean, &value);
+        let effective = format.resolve(argument);
+        let (clean_for_inspect, value) = if effective == ConfigFormat::Json {
+            let clean = crate::cli::strip_jsonc(&text);
+            let value: serde_json::Value = serde_json::from_str(&clean)
+                .with_context(|| format!("decode config JSON ({argument})"))?;
+            (clean, value)
+        } else {
+            let value = parse_config_str(&text, argument, effective)?;
+            (String::new(), value)
+        };
+        inspect(index, &clean_for_inspect, &value);
         if let Some(base) = merged.as_mut() {
             crate::cli::merge_json_named(base, value, argument);
         } else {
@@ -2707,8 +2796,8 @@ pub async fn load_json(json: &str) -> Result<Config> {
     load_value(value).await
 }
 
-async fn load_many_inner(arguments: &[String], _reserved: bool) -> Result<Config> {
-    let value = read_and_merge(arguments).await?;
+async fn load_many_inner(arguments: &[String], format: ConfigFormat) -> Result<Config> {
+    let value = read_and_merge_with_format(arguments, format).await?;
     load_value(value).await
 }
 
@@ -2719,7 +2808,15 @@ pub async fn load_many_with<T>(
     arguments: &[String],
     inspect: impl FnOnce(&serde_json::Value) -> T,
 ) -> Result<(Config, T)> {
-    let value = read_and_merge(arguments).await?;
+    load_many_with_format(arguments, ConfigFormat::Auto, inspect).await
+}
+
+pub async fn load_many_with_format<T>(
+    arguments: &[String],
+    format: ConfigFormat,
+    inspect: impl FnOnce(&serde_json::Value) -> T,
+) -> Result<(Config, T)> {
+    let value = read_and_merge_with_format(arguments, format).await?;
     let seen = inspect(&value);
     Ok((load_value(value).await?, seen))
 }
@@ -7392,5 +7489,154 @@ mod sockopt_null_tests {
             "shortIds": ["0102"]
         });
         assert!(validate_reality_settings_json(&empty_sni_reality.to_string()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn loads_real_config_from_toml_and_yaml() {
+        let tmp = std::env::temp_dir().join(format!("xrust-toml-yaml-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let toml_path = tmp.join("config.toml");
+        std::fs::write(
+            &toml_path,
+            r#"
+[log]
+loglevel = "warning"
+
+[[inbounds]]
+tag = "vless-in"
+listen = "127.0.0.1"
+port = 18641
+protocol = "vless"
+
+[inbounds.settings]
+decryption = "none"
+clients = []
+
+[[outbounds]]
+tag = "direct"
+protocol = "freedom"
+
+[routing]
+domainStrategy = "AsIs"
+
+[[routing.rules]]
+type = "field"
+outboundTag = "direct"
+ip = ["0.0.0.0/0"]
+"#,
+        )
+        .unwrap();
+
+        let yaml_path = tmp.join("config.yaml");
+        std::fs::write(
+            &yaml_path,
+            r#"
+log:
+  loglevel: info
+inbounds:
+  - tag: vless-yaml
+    listen: 127.0.0.1
+    port: 18642
+    protocol: vless
+    settings:
+      decryption: none
+      clients: []
+outbounds:
+  - tag: direct
+    protocol: freedom
+routing:
+  domainStrategy: AsIs
+  rules:
+    - type: field
+      outboundTag: direct
+      ip:
+        - 0.0.0.0/0
+"#,
+        )
+        .unwrap();
+
+        let cfg_toml = load(toml_path.to_str().unwrap()).await.unwrap();
+        assert_eq!(cfg_toml.inbounds.len(), 1);
+        assert_eq!(cfg_toml.inbounds[0].tag, "vless-in");
+
+        let cfg_yaml = load(yaml_path.to_str().unwrap()).await.unwrap();
+        assert_eq!(cfg_yaml.inbounds.len(), 1);
+        assert_eq!(cfg_yaml.inbounds[0].tag, "vless-yaml");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn parse_config_str_explicit_format_and_error_context() {
+        let toml_val =
+            parse_config_str("loglevel = \"debug\"\n", "stdin:", ConfigFormat::Toml).unwrap();
+        assert_eq!(toml_val["loglevel"], "debug");
+
+        let yaml_val = parse_config_str("loglevel: error\n", "-", ConfigFormat::Yaml).unwrap();
+        assert_eq!(yaml_val["loglevel"], "error");
+
+        let toml_err =
+            parse_config_str("invalid = [unclosed", "broken.toml", ConfigFormat::Auto).unwrap_err();
+        assert!(
+            toml_err.to_string().contains("broken.toml"),
+            "unexpected error: {toml_err}"
+        );
+
+        let yaml_err =
+            parse_config_str("a: [1, 2\n", "broken.yaml", ConfigFormat::Auto).unwrap_err();
+        assert!(
+            yaml_err.to_string().contains("broken.yaml"),
+            "unexpected error: {yaml_err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_format_confdir_merges_json_toml_and_yaml() {
+        let tmp = std::env::temp_dir().join(format!("xrust-mixed-confdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        std::fs::write(
+            tmp.join("01_log.json"),
+            r#"{"log": {"loglevel": "warning"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("02_inbounds.toml"),
+            r#"
+[[inbounds]]
+tag = "in-toml"
+listen = "127.0.0.1"
+port = 18643
+protocol = "vless"
+
+[inbounds.settings]
+decryption = "none"
+clients = []
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("03_outbounds.yaml"),
+            r#"
+outbounds:
+  - tag: direct
+    protocol: freedom
+"#,
+        )
+        .unwrap();
+
+        let paths: Vec<String> = crate::cli::confdir_files(&tmp)
+            .unwrap()
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let cfg = load_many(&paths).await.unwrap();
+        assert_eq!(cfg.inbounds.len(), 1);
+        assert_eq!(cfg.inbounds[0].tag, "in-toml");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

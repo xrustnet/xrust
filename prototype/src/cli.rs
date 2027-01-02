@@ -41,8 +41,8 @@ pub fn print_help_for(topic: Option<&str>) {
             println!(
                 "{} ({})\n\
                  {}\n\
-                 \txrust [--lang <en|ru>] [run] [-c config.json ...] [-confdir dir] [-format json] [-test] [-dump]\n\
-                 \txrust check [--strict [--json]] [-c config.json ...] [-confdir dir]\n\
+                 \txrust [--lang <en|ru>] [run] [-c config.json|toml|yaml ...] [-confdir dir] [-format auto|json|toml|yaml] [-test] [-dump]\n\
+                 \txrust check [--strict [--json]] [-c config.json|toml|yaml ...] [-confdir dir] [-format auto|json|toml|yaml]\n\
                  \txrust doctor [--config PATH] [--json] [--lang en|ru]\n\
                  \txrust probe <host:port> [--sni NAME] [--timeout SEC] [--json] [--lang en|ru]\n\
                  \txrust bench [--suite all|tcp|vless|ss2022] [--bytes <MiB>] [--concurrency <N>] [--json]\n\
@@ -1328,9 +1328,8 @@ fn load_and_merge_jsonc_files(paths: &[String], stdin_str: Option<&str>) -> Resu
             std::fs::read_to_string(path)
                 .with_context(|| format!("failed to read config file {path}"))?
         };
-        let stripped = strip_jsonc(&raw);
-        let value: Value = serde_json::from_str(&stripped)
-            .with_context(|| format!("invalid JSON/JSONC in {path}"))?;
+        let value: Value =
+            crate::config::parse_config_str(&raw, path, crate::config::ConfigFormat::Auto)?;
         if let Some(base) = merged.as_mut() {
             merge_json_named(base, value, path);
         } else {
@@ -1489,7 +1488,7 @@ pub fn run_convert(args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Collects sorted `.json`/`.jsonc` files from a `-confdir` directory.
+/// Collects sorted `.json`/`.jsonc`/`.toml`/`.yaml`/`.yml` files from a `-confdir` directory.
 pub fn confdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)
@@ -1501,7 +1500,12 @@ pub fn confdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
             && path
                 .extension()
                 .and_then(|ext| ext.to_str())
-                .is_some_and(|ext| ext == "json" || ext == "jsonc")
+                .is_some_and(|ext| {
+                    matches!(
+                        ext.to_ascii_lowercase().as_str(),
+                        "json" | "jsonc" | "toml" | "yaml" | "yml"
+                    )
+                })
         {
             files.push(path);
         }
@@ -1509,7 +1513,7 @@ pub fn confdir_files(dir: &Path) -> Result<Vec<PathBuf>> {
     files.sort();
     ensure!(
         !files.is_empty(),
-        "no .json/.jsonc files found in confdir {}",
+        "no .json/.jsonc/.toml/.yaml/.yml files found in confdir {}",
         dir.display()
     );
     Ok(files)
@@ -1808,10 +1812,18 @@ mod tests {
     }
 
     #[test]
-    fn confdir_files_takes_json_and_jsonc_only() {
+    fn confdir_files_takes_supported_config_formats() {
         let tmp = std::env::temp_dir().join(format!("xrust-confdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        for n in ["b.jsonc", "a.json", "c.toml", "D.JSON"] {
+        for n in [
+            "01_a.json",
+            "02_b.jsonc",
+            "03_c.toml",
+            "04_d.yaml",
+            "05_e.yml",
+            "06_ignore.txt",
+        ] {
             std::fs::write(tmp.join(n), "{}").unwrap();
         }
         let names: Vec<String> = confdir_files(&tmp)
@@ -1820,7 +1832,16 @@ mod tests {
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         let _ = std::fs::remove_dir_all(&tmp);
-        assert_eq!(names, vec!["a.json", "b.jsonc"]);
+        assert_eq!(
+            names,
+            vec![
+                "01_a.json",
+                "02_b.jsonc",
+                "03_c.toml",
+                "04_d.yaml",
+                "05_e.yml"
+            ]
+        );
     }
 
     #[test]
