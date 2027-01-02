@@ -279,7 +279,8 @@ async fn session(
     };
     match request {
         Request::Associate => {
-            let bind_ip = inbound.udp_ip.unwrap_or_else(|| listener.ip());
+            // The PROXY destination is routing metadata and may be a nonlocal VIP.
+            let bind_ip = inbound.udp_ip.unwrap_or_else(|| local_listener.ip());
             let relay = crate::address::bind_inbound_udp(
                 SocketAddr::new(bind_ip, 0),
                 &inbound.socket_options,
@@ -1077,6 +1078,44 @@ mod tests {
         let hs = task.await.unwrap();
         assert_eq!(hs.user, "u1");
         assert_eq!(hs.request, connect("example.com", 443, ""));
+    }
+
+    #[tokio::test]
+    async fn udp_associate_does_not_bind_the_proxy_destination() {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let outbounds = serde_json::from_value(serde_json::json!([
+            {"tag":"direct", "protocol":"freedom"}
+        ]))
+        .unwrap();
+        let backend = Backend::Native(
+            crate::routing::Router::new(Default::default(), outbounds, None, None).unwrap(),
+        );
+        for (ip, expected) in [
+            (None, Ipv4Addr::LOCALHOST),
+            (Some("0.0.0.0"), Ipv4Addr::UNSPECIFIED),
+        ] {
+            let mut config = serde_json::json!({
+                "protocol":"socks", "listen":"127.0.0.1", "port":addr.port(), "settings":{"udp":true},
+                "streamSettings":{"sockopt":{"acceptProxyProtocol":true}}
+            });
+            if let Some(ip) = ip {
+                config["settings"]["ip"] = ip.into();
+            }
+            let socks = inbound(config);
+            let mut app = TcpStream::connect(addr).await.unwrap();
+            let (socket, peer) = server.accept().await.unwrap();
+            app.write_all(b"PROXY TCP4 192.0.2.1 203.0.113.1 1234 1080\r\n\x05\x01\0\x05\x03\0\x01\0\0\0\0\0\0").await.unwrap();
+            app.shutdown().await.unwrap();
+            session(socket, peer, &socks, &backend, Arc::new(Traffic::default()))
+                .await
+                .unwrap();
+            let mut reply = [0; 12];
+            app.read_exact(&mut reply).await.unwrap();
+            assert_eq!(reply[..6], [5, 0, 5, 0, 0, 1]);
+            assert_eq!(reply[6..10], expected.octets());
+            assert_ne!(reply[10..], [0, 0]);
+        }
     }
 
     #[tokio::test]

@@ -1098,6 +1098,12 @@ async fn classify(
         );
         return Ok((target, Vec::new(), detected));
     }
+    // Only sniff a new destination, never a reused socket or a pending QUIC flight.
+    let detected = if native && detected.protocol.is_empty() {
+        ctx.sniffing.udp_protocol(&data).unwrap_or_default()
+    } else {
+        detected
+    };
     Ok((target, vec![data], detected))
 }
 
@@ -1893,6 +1899,73 @@ mod sender_tests {
         Target {
             host: Host::Ip(std::net::Ipv4Addr::new(1, 2, 3, 4).into()),
             port: 53,
+        }
+    }
+
+    #[tokio::test]
+    async fn first_datagram_protocol_selects_udp_route() {
+        use serde_json::json;
+        let config = serde_json::from_value(json!({"rules": [
+            {"type":"field", "protocol":["dns"], "outboundTag":"dns-out"},
+            {"type":"field", "protocol":["dtls"], "outboundTag":"dtls-out"}
+        ]}))
+        .unwrap();
+        let outbounds = serde_json::from_value(json!([
+            {"tag":"fallback", "protocol":"freedom"},
+            {"tag":"dns-out", "protocol":"freedom"},
+            {"tag":"dtls-out", "protocol":"freedom"}
+        ]))
+        .unwrap();
+        let backend =
+            Backend::Native(crate::routing::Router::new(config, outbounds, None, None).unwrap());
+        let Backend::Native(router) = &backend else {
+            unreachable!()
+        };
+        let dns =
+            Bytes::from_static(b"\x12\x34\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01");
+        let dtls = Bytes::from_static(b"\x16\xfe\xfd\0\0\0\0\0\0\0\0\0\0");
+        for (enabled, metadata_only, data, expected) in [
+            (true, false, dns.clone(), "dns-out"),
+            (true, false, dtls.clone(), "dtls-out"),
+            (true, true, dns, "fallback"),
+            (false, false, dtls, "fallback"),
+        ] {
+            let sniffing =
+                serde_json::from_value(json!({"enabled": enabled, "metadataOnly": metadata_only}))
+                    .unwrap();
+            let ctx = ContextInfo {
+                backend: &backend,
+                traffic: Arc::new(Traffic::default()),
+                flow: Flow {
+                    inbound: "in",
+                    email: "udp@test",
+                    id: Uuid::nil(),
+                    route: 0,
+                    peer: "127.0.0.1:1234".parse().unwrap(),
+                    listener: "127.0.0.1:1080".parse().unwrap(),
+                },
+                sniffing: &sniffing,
+            };
+            let (target, frames, detected) = classify(
+                Packet {
+                    target: example_target(),
+                    data: data.clone(),
+                },
+                &ctx,
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                &mut HashMap::new(),
+                0,
+                &mut Vec::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(frames, [data]);
+            let route = router
+                .route(&target, "udp", ctx.flow, &sniffing, &detected)
+                .await
+                .unwrap();
+            assert_eq!(route.tag.as_ref(), expected);
         }
     }
 
