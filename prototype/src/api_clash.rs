@@ -4,14 +4,14 @@
 //! (`ApiMode::XrayGrpc`) so existing Xray/Remnawave deployments remain unchanged.
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::convert::Infallible;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,8 +21,8 @@ use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http::header::{
     ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, ORIGIN, SEC_WEBSOCKET_ACCEPT,
-    SEC_WEBSOCKET_KEY, UPGRADE,
+    AUTHORIZATION, CONNECTION, CONTENT_TYPE, HeaderName, HeaderValue, LOCATION, ORIGIN,
+    SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY, UPGRADE,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body::{Body, Frame};
@@ -34,7 +34,8 @@ use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use sha1::{Digest as _, Sha1};
 use subtle::ConstantTimeEq as _;
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -113,6 +114,26 @@ pub fn is_clash_active() -> bool {
 pub(crate) fn set_clash_active(active: bool) {
     CLASH_ACTIVE.store(active, Ordering::Release);
 }
+
+static REGISTERED_BACKEND: RwLock<Option<Weak<crate::backend::Backend>>> = RwLock::new(None);
+
+/// Registers a process-wide weak reference to the active [`crate::backend::Backend`]
+/// so [`serve`] can automatically attach and populate [`ClashApiState`] at startup.
+pub(crate) fn register_backend(backend: Weak<crate::backend::Backend>) {
+    *REGISTERED_BACKEND
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = Some(backend.clone());
+    if let Some(strong) = backend.upgrade()
+        && let Some(clash) = crate::backend::clash_api_global()
+    {
+        clash.attach_backend(&strong);
+    }
+}
+
+/// Optional custom outbound dialer hook for delay probes (used by unit tests / embedders).
+pub type DelayDialFuture =
+    Pin<Box<dyn std::future::Future<Output = Result<Box<dyn crate::backend::Tunnel>>> + Send>>;
+pub type DelayDialer = Arc<dyn Fn(String, crate::routing::Target) -> DelayDialFuture + Send + Sync>;
 
 /// Selects which management API server(s) `xrust` exposes.
 ///
@@ -320,7 +341,9 @@ pub struct ConnectionMetadata {
     pub network: String,
     #[serde(rename = "type")]
     pub kind: String,
+    #[serde(rename = "sourceIP", alias = "sourceIp")]
     pub source_ip: String,
+    #[serde(rename = "destinationIP", alias = "destinationIp")]
     pub destination_ip: String,
     pub source_port: String,
     pub destination_port: String,
@@ -394,7 +417,9 @@ struct RawMetadataView<'a> {
     network: &'static str,
     #[serde(rename = "type")]
     kind: &'a str,
+    #[serde(rename = "sourceIP")]
     source_ip: DisplayStr<IpAddr>,
+    #[serde(rename = "destinationIP")]
     destination_ip: OptDisplayStr<IpAddr>,
     source_port: DisplayStr<u16>,
     destination_port: DisplayStr<u16>,
@@ -450,13 +475,21 @@ struct ConnectionSnapshot {
     rule_payload: Arc<str>,
 }
 
+struct Rfc3339Timestamp(u64);
+
+impl Serialize for Rfc3339Timestamp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&format_unix_rfc3339(self.0))
+    }
+}
+
 #[derive(Serialize)]
 struct ConnectionSnapshotView<'a> {
     id: DisplayStr<u64>,
     metadata: &'a StoredMetadata,
     upload: u64,
     download: u64,
-    start: DisplayStr<u64>,
+    start: Rfc3339Timestamp,
     chains: ArcStrSlice<'a>,
     rule: &'a str,
     #[serde(rename = "rulePayload")]
@@ -470,7 +503,7 @@ impl Serialize for ConnectionSnapshot {
             metadata: &self.meta,
             upload: self.upload,
             download: self.download,
-            start: DisplayStr(self.start_unix_secs),
+            start: Rfc3339Timestamp(self.start_unix_secs),
             chains: ArcStrSlice(&self.chains),
             rule: self.rule.as_ref(),
             rule_payload: self.rule_payload.as_ref(),
@@ -567,6 +600,8 @@ pub struct ClashApiState {
     version: String,
     runtime_config: RwLock<ClashRuntimeConfig>,
     proxies: RwLock<BTreeMap<String, ProxyNode>>,
+    managed_outbounds: RwLock<HashSet<String>>,
+    synced_groups: RwLock<HashSet<String>>,
     rules: RwLock<Vec<ClashRule>>,
     next_conn_id: CachePadded<AtomicU64>,
     connections: [ConnShard; CONNECTION_SHARDS],
@@ -575,11 +610,37 @@ pub struct ClashApiState {
     log_tx: broadcast::Sender<LogEntry>,
     fakeip_flush_hook: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
     proxy_groups: RwLock<Option<Arc<crate::proxy_groups::ProxyGroupManager>>>,
+    backend: RwLock<Option<Weak<crate::backend::Backend>>>,
+    delay_dialer: RwLock<Option<DelayDialer>>,
 }
 
 impl Default for ClashApiState {
     fn default() -> Self {
         Self::new(None)
+    }
+}
+
+fn clash_proxy_kind_for_proto(proto_type: &str) -> &'static str {
+    match proto_type {
+        "xray.proxy.freedom.Config" => "Direct",
+        "xray.proxy.blackhole.Config" => "Reject",
+        "xray.proxy.vless.outbound.Config" => "VLESS",
+        "xray.proxy.shadowsocks.ClientConfig" => "Shadowsocks",
+        "xray.proxy.hysteria.ClientConfig" => "Hysteria2",
+        "xray.proxy.wireguard.DeviceConfig" => "WireGuard",
+        "xray.proxy.socks.ClientConfig" => "Socks5",
+        "xray.proxy.http.ClientConfig" => "Http",
+        "xray.proxy.anytls.ClientConfig" => "AnyTLS",
+        "xray.proxy.tuic.ClientConfig" => "TUIC",
+        "xray.proxy.masque.ClientConfig" => "MASQUE",
+        "xray.proxy.shadowtls.ClientConfig" => "ShadowTLS",
+        "xray.proxy.naive.ClientConfig" => "Naive",
+        "xray.proxy.mieru.ClientConfig" => "Mieru",
+        "xray.proxy.shadowquic.ClientConfig" => "ShadowQUIC",
+        "xray.proxy.dns.Config" => "Dns",
+        "xray.proxy.loopback.Config" => "Loopback",
+        "xray.app.reverse.PortalConfig" => "ReversePortal",
+        _ => "Outbound",
     }
 }
 
@@ -599,6 +660,8 @@ impl ClashApiState {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             runtime_config: RwLock::new(ClashRuntimeConfig::default()),
             proxies: RwLock::new(proxies),
+            managed_outbounds: RwLock::new(HashSet::new()),
+            synced_groups: RwLock::new(HashSet::new()),
             rules: RwLock::new(Vec::new()),
             next_conn_id: CachePadded::new(AtomicU64::new(1)),
             connections: std::array::from_fn(|_| CachePadded::new(RwLock::new(HashMap::new()))),
@@ -607,7 +670,100 @@ impl ClashApiState {
             log_tx,
             fakeip_flush_hook: RwLock::new(None),
             proxy_groups: RwLock::new(None),
+            backend: RwLock::new(None),
+            delay_dialer: RwLock::new(None),
         }
+    }
+
+    /// Attaches a live [`crate::backend::Backend`] (stored as `Weak`) and populates
+    /// outbounds, rules, and proxy groups from it.
+    pub(crate) fn attach_backend(&self, backend: &Arc<crate::backend::Backend>) {
+        *self.backend.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::downgrade(backend));
+        self.refresh_from_backend(backend);
+    }
+
+    /// If no live backend is currently attached, upgrades the process-wide registered
+    /// backend (if any) and attaches it.
+    pub(crate) fn try_attach_registered_backend(&self) {
+        let has_live = self
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some();
+        if has_live {
+            return;
+        }
+        let registered = REGISTERED_BACKEND
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        if let Some(backend) = registered {
+            self.attach_backend(&backend);
+        }
+    }
+
+    /// Refreshes outbounds, routing rules, and proxy groups from `backend`.
+    pub(crate) fn refresh_from_backend(&self, backend: &crate::backend::Backend) {
+        let crate::backend::Backend::Native(router) = backend else {
+            return;
+        };
+        let outbounds = router.list_outbounds();
+        let rules: Vec<ClashRule> = router
+            .list_rules()
+            .into_iter()
+            .map(|(proxy, rule_tag)| ClashRule {
+                kind: if rule_tag.is_empty() {
+                    "Rule".to_owned()
+                } else {
+                    "RuleTag".to_owned()
+                },
+                payload: rule_tag,
+                proxy,
+            })
+            .collect();
+        let new_tags: HashSet<String> = outbounds.iter().map(|(tag, _)| tag.clone()).collect();
+        {
+            let synced = self
+                .synced_groups
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut managed = self
+                .managed_outbounds
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut proxies = self.proxies.write().unwrap_or_else(|e| e.into_inner());
+            for old_tag in managed.iter() {
+                if !new_tags.contains(old_tag)
+                    && old_tag != "DIRECT"
+                    && old_tag != "REJECT"
+                    && !synced.contains(old_tag)
+                {
+                    proxies.remove(old_tag);
+                }
+            }
+            for (tag, proto_type) in outbounds {
+                let kind = clash_proxy_kind_for_proto(&proto_type).to_owned();
+                if let Some(existing) = proxies.get_mut(&tag) {
+                    if !is_proxy_group(existing) {
+                        existing.kind = kind;
+                    }
+                } else {
+                    proxies.insert(tag.clone(), ProxyNode::outbound(tag, kind, true));
+                }
+            }
+            *managed = new_tags;
+        }
+        self.set_rules(rules);
+        self.set_proxy_groups(router.proxy_groups());
+    }
+
+    /// Installs an optional custom outbound dialer hook for delay probes (used by unit tests).
+    pub fn set_delay_dialer(&self, dialer: Option<DelayDialer>) {
+        *self.delay_dialer.write().unwrap_or_else(|e| e.into_inner()) = dialer;
     }
 
     /// Attaches a live [`crate::proxy_groups::ProxyGroupManager`] and syncs its groups into `self.proxies`.
@@ -622,11 +778,39 @@ impl ClashApiState {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let managed = self
+            .managed_outbounds
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let mut synced = self
+            .synced_groups
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut proxies = self.proxies.write().unwrap_or_else(|e| e.into_inner());
+
         let Some(manager) = manager else {
+            for old_group in synced.drain() {
+                if old_group != "DIRECT" && old_group != "REJECT" && !managed.contains(&old_group) {
+                    proxies.remove(&old_group);
+                }
+            }
             return;
         };
+
         let statuses = manager.list_groups();
-        let mut proxies = self.proxies.write().unwrap_or_else(|e| e.into_inner());
+        let live_names: HashSet<String> = statuses.iter().map(|s| s.name.clone()).collect();
+        for old_group in synced.iter() {
+            if !live_names.contains(old_group)
+                && old_group != "DIRECT"
+                && old_group != "REJECT"
+                && !managed.contains(old_group)
+            {
+                proxies.remove(old_group);
+            }
+        }
+        *synced = live_names;
+
         for status in statuses {
             let kind = proxy_group_kind_str(status.kind).to_owned();
             if let Some(existing) = proxies.get_mut(&status.name) {
@@ -702,8 +886,28 @@ impl ClashApiState {
 
     /// Populates `/proxies` and `/rules` from the configured outbound tags and routing rules.
     pub fn populate_from_tags(&self, outbound_tags: &[String], rule_summaries: Vec<ClashRule>) {
+        let new_tags: HashSet<String> = outbound_tags.iter().cloned().collect();
         {
+            let synced = self
+                .synced_groups
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let mut managed = self
+                .managed_outbounds
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
             let mut proxies = self.proxies.write().unwrap_or_else(|e| e.into_inner());
+            for old_tag in managed.iter() {
+                if !new_tags.contains(old_tag)
+                    && old_tag != "DIRECT"
+                    && old_tag != "REJECT"
+                    && old_tag != "PROXY"
+                    && !synced.contains(old_tag)
+                {
+                    proxies.remove(old_tag);
+                }
+            }
             for tag in outbound_tags {
                 proxies
                     .entry(tag.clone())
@@ -720,6 +924,7 @@ impl ClashApiState {
                     ProxyNode::selector("PROXY", outbound_tags.to_vec(), current_now),
                 );
             }
+            *managed = new_tags;
         }
         self.set_rules(rule_summaries);
     }
@@ -864,20 +1069,14 @@ impl ClashApiState {
     }
 
     pub fn traffic_totals(&self) -> (u64, u64) {
+        if let Some(metrics) = &self.metrics {
+            return (metrics.bytes_uplink(), metrics.bytes_downlink());
+        }
         let mut up = 0u64;
         let mut down = 0u64;
         for shard in self.bytes.iter() {
             up = up.wrapping_add(shard.0[0].load(Ordering::Relaxed));
             down = down.wrapping_add(shard.0[1].load(Ordering::Relaxed));
-        }
-        if up == 0
-            && down == 0
-            && let Some(metrics) = &self.metrics
-        {
-            // MetricsRegistry exposes combined total_bytes(); fall back only if
-            // per-direction counters haven't been pushed directly.
-            let total = metrics.total_bytes();
-            return (0, total);
         }
         (up, down)
     }
@@ -899,6 +1098,7 @@ pub async fn serve(
     state: Arc<ClashApiState>,
     shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
+    state.try_attach_registered_backend();
     let addr: SocketAddr = config
         .listen
         .parse()
@@ -1179,15 +1379,37 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
         return resp;
     }
 
+    let method = req.method().clone();
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().unwrap_or("").to_owned();
+
+    if method == Method::GET
+        && let Some(ui_dir) = config
+            .external_ui
+            .as_deref()
+            .filter(|d| !d.trim().is_empty())
+    {
+        if path == "/ui" {
+            let mut resp = Response::builder()
+                .status(StatusCode::FOUND)
+                .header(LOCATION, "/ui/")
+                .body(ApiBody::empty())
+                .unwrap();
+            apply_cors(&mut resp, config, origin.as_deref());
+            return resp;
+        }
+        if let Some(rel) = path.strip_prefix("/ui/") {
+            let mut resp = handle_external_ui(ui_dir, rel).await;
+            apply_cors(&mut resp, config, origin.as_deref());
+            return resp;
+        }
+    }
+
     if !is_authorized(&req, &config.secret) {
         let mut resp = json_error(StatusCode::UNAUTHORIZED, "Unauthorized");
         apply_cors(&mut resp, config, origin.as_deref());
         return resp;
     }
-
-    let method = req.method().clone();
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().unwrap_or("").to_owned();
 
     let mut resp = match (method, path.as_str()) {
         (Method::GET, "/version") => json_response(
@@ -1227,6 +1449,14 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
             handle_select_proxy(req, state, &name).await
         }
         (Method::GET, "/group") => handle_get_groups(state),
+        (Method::GET, p)
+            if p.starts_with("/group/")
+                && p.ends_with("/delay")
+                && p.len() > "/group/".len() + "/delay".len() =>
+        {
+            let name = decode_segment(&p["/group/".len()..p.len() - "/delay".len()]);
+            handle_group_delay(state.clone(), &name, &query).await
+        }
         (Method::GET, p) if p.starts_with("/group/") => {
             let name = decode_segment(&p["/group/".len()..]);
             handle_get_group(state, &name)
@@ -1238,7 +1468,7 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
                 providers: EmptyObject {},
             },
         ),
-        (Method::GET, "/dns/query") => handle_dns_query(&query).await,
+        (Method::GET, "/dns/query") => handle_dns_query(state, &query).await,
         (Method::GET, "/memory") => handle_memory(req, ctx),
         (Method::POST, "/cache/fakeip/flush") => {
             state.flush_fakeip_cache();
@@ -1253,7 +1483,7 @@ async fn handle_request(req: Request<Incoming>, ctx: &RequestContext) -> Respons
                 },
             )
         }
-        (Method::GET, "/connections") => handle_get_connections(state),
+        (Method::GET, "/connections") => handle_get_connections(req, ctx, &query),
         (Method::DELETE, "/connections") => {
             state.close_all_connections();
             empty_response(StatusCode::NO_CONTENT)
@@ -1284,6 +1514,24 @@ async fn handle_patch_configs(req: Request<Incoming>, state: &ClashApiState) -> 
         Ok(p) => p,
         Err(err) => return json_error(StatusCode::BAD_REQUEST, &format!("invalid json: {err}")),
     };
+    if let Some(ref mode) = patch.mode {
+        let lower = mode.trim().to_ascii_lowercase();
+        if !matches!(lower.as_str(), "rule" | "global" | "direct") {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "invalid mode: expected \"rule\", \"global\", or \"direct\"",
+            );
+        }
+    }
+    if let Some(ref level) = patch.log_level {
+        let lower = level.trim().to_ascii_lowercase();
+        if !matches!(
+            lower.as_str(),
+            "debug" | "info" | "warning" | "warn" | "error" | "silent" | "none"
+        ) {
+            return json_error(StatusCode::BAD_REQUEST, "invalid log-level");
+        }
+    }
     let mut cfg = state
         .runtime_config
         .write()
@@ -1304,10 +1552,10 @@ async fn handle_patch_configs(req: Request<Incoming>, state: &ClashApiState) -> 
         cfg.bind_address = v;
     }
     if let Some(v) = patch.mode {
-        cfg.mode = v;
+        cfg.mode = v.trim().to_ascii_lowercase();
     }
     if let Some(v) = patch.log_level {
-        cfg.log_level = v;
+        cfg.log_level = v.trim().to_ascii_lowercase();
     }
     if let Some(v) = patch.ipv6 {
         cfg.ipv6 = v;
@@ -1373,8 +1621,18 @@ fn proxy_group_kind_str(kind: crate::proxy_groups::ProxyGroupType) -> &'static s
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MihomoProxyProviderView {
+    name: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    vehicle_type: &'static str,
+    proxies: Vec<ProxyNode>,
+}
+
+#[derive(Serialize)]
 struct ProxyProvidersResponse {
-    providers: BTreeMap<String, crate::proxy_groups::ProxyProviderStatus>,
+    providers: BTreeMap<String, MihomoProxyProviderView>,
 }
 
 fn handle_get_proxy_providers(state: &ClashApiState) -> Response<ApiBody> {
@@ -1391,10 +1649,35 @@ fn handle_get_proxy_providers(state: &ClashApiState) -> Response<ApiBody> {
             },
         );
     };
-    let providers: BTreeMap<String, crate::proxy_groups::ProxyProviderStatus> = manager
+    let known = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+    let providers: BTreeMap<String, MihomoProxyProviderView> = manager
         .list_providers()
         .into_iter()
-        .map(|p| (p.name.clone(), p))
+        .map(|p| {
+            let vehicle_type = match p.kind {
+                crate::proxy_groups::ProxyProviderKind::Http => "HTTP",
+                crate::proxy_groups::ProxyProviderKind::File => "File",
+            };
+            let proxies = p
+                .proxies
+                .into_iter()
+                .map(|node_name| {
+                    known
+                        .get(&node_name)
+                        .cloned()
+                        .unwrap_or_else(|| ProxyNode::outbound(node_name, "Outbound", true))
+                })
+                .collect();
+            (
+                p.name.clone(),
+                MihomoProxyProviderView {
+                    name: p.name,
+                    kind: "Proxy",
+                    vehicle_type,
+                    proxies,
+                },
+            )
+        })
         .collect();
     json_response(StatusCode::OK, &ProxyProvidersResponse { providers })
 }
@@ -1426,47 +1709,122 @@ fn handle_get_group(state: &ClashApiState, name: &str) -> Response<ApiBody> {
     }
 }
 
-fn parse_probe_target(url: &str) -> Option<(String, u16)> {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
-    let default_port: u16 = if scheme.eq_ignore_ascii_case("https") {
-        443
-    } else {
-        80
-    };
-    let authority = rest.split('/').next().unwrap_or("");
-    let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.is_empty() {
-        return None;
-    }
-    if let Some(after_bracket) = authority.strip_prefix('[') {
-        let (host, tail) = after_bracket.split_once(']')?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => p.parse::<u16>().ok()?,
-            None => default_port,
-        };
-        return Some((host.to_owned(), port));
-    }
-    if let Some((host, p)) = authority.rsplit_once(':')
-        && let Ok(port) = p.parse::<u16>()
-    {
-        return Some((host.to_owned(), port));
-    }
-    Some((authority.to_owned(), default_port))
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeTarget {
+    scheme_https: bool,
+    host: String,
+    port: u16,
+    path_and_query: String,
+    host_header: String,
 }
 
-async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> Response<ApiBody> {
-    let proxy_kind = {
-        let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
-        let Some(node) = proxies.get(name) else {
-            return json_error(StatusCode::NOT_FOUND, "proxy not found");
+fn parse_probe_target(url: &str) -> Option<ProbeTarget> {
+    if url.is_empty() || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let without_frag = url.split('#').next().unwrap_or(url);
+    let (scheme_https, rest) = if let Some((scheme, rest)) = without_frag.split_once("://") {
+        if scheme.eq_ignore_ascii_case("https") {
+            (true, rest)
+        } else if scheme.eq_ignore_ascii_case("http") {
+            (false, rest)
+        } else {
+            return None;
+        }
+    } else {
+        (false, without_frag)
+    };
+    let default_port: u16 = if scheme_https { 443 } else { 80 };
+
+    let slash = rest.find('/');
+    let qmark = rest.find('?');
+    let (authority, path_and_query) = match (slash, qmark) {
+        (Some(s), Some(q)) if q < s => (&rest[..q], format!("/{}", &rest[q..])),
+        (Some(s), _) => (&rest[..s], rest[s..].to_owned()),
+        (None, Some(q)) => (&rest[..q], format!("/{}", &rest[q..])),
+        (None, None) => (rest, "/".to_owned()),
+    };
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+
+    let (host, port, host_header) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (ipv6_host, tail) = after_bracket.split_once(']')?;
+        ipv6_host.parse::<std::net::Ipv6Addr>().ok()?;
+        let port = if tail.is_empty() {
+            default_port
+        } else if let Some(p) = tail.strip_prefix(':') {
+            let parsed = p.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            parsed
+        } else {
+            return None;
         };
-        node.kind.clone()
+        let host_header = if port == default_port {
+            format!("[{ipv6_host}]")
+        } else {
+            format!("[{ipv6_host}]:{port}")
+        };
+        (ipv6_host.to_owned(), port, host_header)
+    } else {
+        if host_port.contains(']') {
+            return None;
+        }
+        let (host, port) = if let Some((h, p)) = host_port.rsplit_once(':') {
+            if h.is_empty() || h.contains(':') {
+                return None;
+            }
+            let parsed = p.parse::<u16>().ok()?;
+            if parsed == 0 {
+                return None;
+            }
+            (h.to_owned(), parsed)
+        } else {
+            (host_port.to_owned(), default_port)
+        };
+        let host_header = if port == default_port {
+            host.clone()
+        } else {
+            format!("{host}:{port}")
+        };
+        (host, port, host_header)
     };
 
+    Some(ProbeTarget {
+        scheme_https,
+        host,
+        port,
+        path_and_query,
+        host_header,
+    })
+}
+
+fn clash_probe_tls_config() -> Result<Arc<rustls::ClientConfig>> {
+    static TLS: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    if let Some(config) = TLS.get() {
+        return Ok(config.clone());
+    }
+    let mut tls = rustls::ClientConfig::builder(Arc::new(rustls_aws_lc_rs::DEFAULT_PROVIDER))
+        .with_root_certificates(crate::dns::system_roots_arc()?)
+        .with_no_client_auth()?;
+    tls.alpn_protocols = vec![b"http/1.1".as_slice().into()];
+    let arc = Arc::new(tls);
+    Ok(TLS.get_or_init(|| arc.clone()).clone())
+}
+
+fn parse_delay_query_params(query: &str) -> Result<(ProbeTarget, u64), Response<ApiBody>> {
     let timeout_ms: u64 = match query_param(query, "timeout") {
         Some(raw) if !raw.is_empty() => match raw.parse::<u64>() {
             Ok(v) if v > 0 => v.min(60_000),
-            _ => return json_error(StatusCode::BAD_REQUEST, "invalid timeout parameter"),
+            _ => {
+                return Err(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid timeout parameter",
+                ));
+            }
         },
         _ => 5_000,
     };
@@ -1475,23 +1833,201 @@ async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> R
         .filter(|u| !u.is_empty())
         .unwrap_or_else(|| "http://www.gstatic.com/generate_204".to_owned());
 
-    if proxy_kind.eq_ignore_ascii_case("Reject") {
-        return json_error(StatusCode::GATEWAY_TIMEOUT, "proxy rejected delay probe");
-    }
-
-    let Some((host, port)) = parse_probe_target(&url) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid url parameter");
+    let Some(probe_target) = parse_probe_target(&url) else {
+        return Err(json_error(StatusCode::BAD_REQUEST, "invalid url parameter"));
     };
 
+    Ok((probe_target, timeout_ms))
+}
+
+fn resolve_probe_outbound_tag(
+    state: &ClashApiState,
+    name: &str,
+) -> Result<String, (StatusCode, String)> {
+    let manager = state
+        .proxy_groups
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if let Some(manager) = manager
+        && manager.contains_group(name)
+    {
+        return manager.resolve(name).ok_or_else(|| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                "proxy group has no selectable target".to_owned(),
+            )
+        });
+    }
+
+    let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+    let mut current = name.to_owned();
+    let mut visited = HashSet::new();
+    for _ in 0..16 {
+        if !visited.insert(current.clone()) {
+            return Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "proxy group resolution cycle".to_owned(),
+            ));
+        }
+        let Some(node) = proxies.get(&current) else {
+            break;
+        };
+        if let Some(next) = &node.now {
+            current = next.clone();
+        } else {
+            break;
+        }
+    }
+    Ok(current)
+}
+
+async fn run_http_probe_over_stream(
+    mut stream: Box<dyn crate::backend::Tunnel>,
+    probe_target: &ProbeTarget,
+) -> Result<()> {
+    if probe_target.scheme_https {
+        let server_name = rustls::pki_types::ServerName::try_from(probe_target.host.clone())
+            .map_err(|_| anyhow::anyhow!("invalid TLS server name {:?}", probe_target.host))?;
+        let tls = clash_probe_tls_config()?;
+        stream = Box::new(crate::tls_stream::TlsStream::connect(stream, tls, server_name).await?);
+    }
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: xrust\r\nConnection: close\r\n\r\n",
+        probe_target.path_and_query, probe_target.host_header
+    );
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut status_prefix = [0u8; 5];
+    stream.read_exact(&mut status_prefix).await?;
+    anyhow::ensure!(&status_prefix == b"HTTP/", "probe answer is not HTTP");
+    Ok(())
+}
+
+async fn probe_proxy_delay(
+    state: &ClashApiState,
+    name: &str,
+    probe_target: &ProbeTarget,
+    timeout_ms: u64,
+) -> Result<u32, (StatusCode, String)> {
+    state.sync_proxy_groups();
+
+    let proxy_kind = {
+        let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+        let Some(node) = proxies.get(name) else {
+            return Err((StatusCode::NOT_FOUND, "proxy not found".to_owned()));
+        };
+        node.kind.clone()
+    };
+
+    let record_group_delay = |target_name: &str, delay: Option<u32>| {
+        if let Some(manager) = state
+            .proxy_groups
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            manager.record_delay(target_name, delay);
+        }
+    };
+
+    if proxy_kind.eq_ignore_ascii_case("Reject") {
+        record_group_delay(name, None);
+        return Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "proxy rejected delay probe".to_owned(),
+        ));
+    }
+
+    let resolved_tag = resolve_probe_outbound_tag(state, name)?;
+    let resolved_is_reject = resolved_tag.eq_ignore_ascii_case("REJECT")
+        || state
+            .proxies
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&resolved_tag)
+            .is_some_and(|n| n.kind.eq_ignore_ascii_case("Reject"));
+    if resolved_is_reject {
+        record_group_delay(&resolved_tag, None);
+        return Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            "proxy rejected delay probe".to_owned(),
+        ));
+    }
+
+    let target = crate::routing::Target {
+        host: match probe_target.host.parse::<IpAddr>() {
+            Ok(ip) => crate::routing::Host::Ip(ip),
+            Err(_) => crate::routing::Host::Name(probe_target.host.clone()),
+        },
+        port: probe_target.port,
+    };
+
+    let custom_dialer = state
+        .delay_dialer
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let backend = state
+        .backend
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(Weak::upgrade);
+
+    if custom_dialer.is_none()
+        && !matches!(backend.as_deref(), Some(crate::backend::Backend::Native(_)))
+        && !resolved_tag.eq_ignore_ascii_case("DIRECT")
+    {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "proxy dialer unavailable: backend not attached".to_owned(),
+        ));
+    }
+
     let start = Instant::now();
-    let probe = tokio::time::timeout(
-        Duration::from_millis(timeout_ms),
-        tokio::net::TcpStream::connect((host.as_str(), port)),
-    )
+    let probe = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        let stream: Box<dyn crate::backend::Tunnel> = if let Some(dialer) = custom_dialer {
+            dialer(resolved_tag.clone(), target.clone()).await?
+        } else if let Some(backend) = backend.as_deref() {
+            match backend {
+                crate::backend::Backend::Native(router) => {
+                    if router.egress(&resolved_tag).is_some() {
+                        crate::backend::dial_tag(router, &resolved_tag, &target).await?
+                    } else if resolved_tag.eq_ignore_ascii_case("DIRECT") {
+                        if router.egress("DIRECT").is_some() {
+                            crate::backend::dial_tag(router, "DIRECT", &target).await?
+                        } else if router.egress("direct").is_some() {
+                            crate::backend::dial_tag(router, "direct", &target).await?
+                        } else {
+                            let direct = crate::egress::Egress::Direct(Default::default());
+                            let addrs = match &direct {
+                                crate::egress::Egress::Direct(d) => {
+                                    d.addresses(router, &target, false).await?
+                                }
+                                _ => Vec::new(),
+                            };
+                            crate::backend::dial(router, &direct, &target, &addrs).await?
+                        }
+                    } else {
+                        anyhow::bail!("unknown outbound {resolved_tag:?}");
+                    }
+                }
+                crate::backend::Backend::Go(_) => {
+                    anyhow::bail!("delay probe requires native router backend");
+                }
+            }
+        } else {
+            // Only reached for explicit DIRECT when no backend is attached.
+            Box::new(TcpStream::connect((probe_target.host.as_str(), probe_target.port)).await?)
+        };
+        run_http_probe_over_stream(stream, probe_target).await
+    })
     .await;
 
     match probe {
-        Ok(Ok(_stream)) => {
+        Ok(Ok(())) => {
             let delay = start.elapsed().as_millis().clamp(1, u32::MAX as u128) as u32;
             {
                 let mut proxies = state.proxies.write().unwrap_or_else(|e| e.into_inner());
@@ -1506,42 +2042,91 @@ async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> R
                     }
                 }
             }
-            if let Some(manager) = state
-                .proxy_groups
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                manager.record_delay(name, Some(delay));
-            }
-            json_response(StatusCode::OK, &DelayResponse { delay })
+            record_group_delay(&resolved_tag, Some(delay));
+            Ok(delay)
         }
         Ok(Err(err)) => {
-            if let Some(manager) = state
-                .proxy_groups
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                manager.record_delay(name, None);
-            }
-            json_error(
+            record_group_delay(&resolved_tag, None);
+            Err((
                 StatusCode::GATEWAY_TIMEOUT,
-                &format!("delay probe failed: {err}"),
-            )
+                format!("delay probe failed: {err}"),
+            ))
         }
         Err(_) => {
-            if let Some(manager) = state
-                .proxy_groups
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-            {
-                manager.record_delay(name, None);
-            }
-            json_error(StatusCode::GATEWAY_TIMEOUT, "delay probe timed out")
+            record_group_delay(&resolved_tag, None);
+            Err((
+                StatusCode::GATEWAY_TIMEOUT,
+                "delay probe timed out".to_owned(),
+            ))
         }
     }
+}
+
+async fn handle_proxy_delay(state: &ClashApiState, name: &str, query: &str) -> Response<ApiBody> {
+    let (probe_target, timeout_ms) = match parse_delay_query_params(query) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+    match probe_proxy_delay(state, name, &probe_target, timeout_ms).await {
+        Ok(delay) => json_response(StatusCode::OK, &DelayResponse { delay }),
+        Err((status, msg)) => json_error(status, &msg),
+    }
+}
+
+async fn handle_group_delay(
+    state: Arc<ClashApiState>,
+    group_name: &str,
+    query: &str,
+) -> Response<ApiBody> {
+    state.sync_proxy_groups();
+    let members = {
+        let proxies = state.proxies.read().unwrap_or_else(|e| e.into_inner());
+        match proxies.get(group_name) {
+            Some(node) if is_proxy_group(node) => node.all.clone(),
+            _ => return json_error(StatusCode::NOT_FOUND, "group not found"),
+        }
+    };
+    let (probe_target, timeout_ms) = match parse_delay_query_params(query) {
+        Ok(v) => v,
+        Err(resp) => return resp,
+    };
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for member in members {
+        let st = state.clone();
+        let target = probe_target.clone();
+        tasks.spawn(async move {
+            let res = probe_proxy_delay(&st, &member, &target, timeout_ms).await;
+            (member, res)
+        });
+    }
+
+    let mut results: BTreeMap<String, u32> = BTreeMap::new();
+    let mut saw_unavailable = false;
+    let mut total = 0usize;
+    while let Some(joined) = tasks.join_next().await {
+        if let Ok((member, res)) = joined {
+            total += 1;
+            match res {
+                Ok(delay) => {
+                    results.insert(member, delay);
+                }
+                Err((StatusCode::SERVICE_UNAVAILABLE, _)) => {
+                    saw_unavailable = true;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    if results.is_empty() && saw_unavailable && total > 0 {
+        return json_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "proxy dialer unavailable: backend not attached",
+        );
+    }
+
+    json_response(StatusCode::OK, &results)
 }
 
 fn parse_dns_qtype(raw: &str) -> u16 {
@@ -1560,7 +2145,7 @@ fn parse_dns_qtype(raw: &str) -> u16 {
     }
 }
 
-async fn handle_dns_query(query: &str) -> Response<ApiBody> {
+async fn handle_dns_query(state: &ClashApiState, query: &str) -> Response<ApiBody> {
     let Some(name) = query_param(query, "name").filter(|n| !n.trim().is_empty()) else {
         return json_error(StatusCode::BAD_REQUEST, "missing name parameter");
     };
@@ -1571,27 +2156,76 @@ async fn handle_dns_query(query: &str) -> Response<ApiBody> {
     let mut status_code: u16 = 0;
 
     if matches!(qtype, 1 | 28) {
-        match tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((name.as_str(), 0)),
-        )
-        .await
+        let backend = state
+            .backend
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .and_then(Weak::upgrade);
+        let used_router_dns = if let Some(backend) = backend.as_deref()
+            && let crate::backend::Backend::Native(router) = backend
+            && router.dns_resolver().is_some()
         {
-            Ok(Ok(addrs)) => {
-                for addr in addrs {
-                    let ip = addr.ip();
-                    if (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()) {
-                        answers.push(DnsAnswer {
-                            name: &name,
-                            kind: qtype,
-                            ttl: 60,
-                            data: DisplayStr(ip),
-                        });
+            let target = crate::routing::Target {
+                host: crate::routing::Host::Name(name.clone()),
+                port: 0,
+            };
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                router.resolve(&target, true, qtype == 1),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => {
+                    for addr in addrs {
+                        let ip = addr.ip();
+                        if (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()) {
+                            answers.push(DnsAnswer {
+                                name: &name,
+                                kind: qtype,
+                                ttl: 60,
+                                data: DisplayStr(ip),
+                            });
+                        }
                     }
                 }
+                Ok(Err(err)) => {
+                    status_code = err
+                        .downcast_ref::<crate::dns::DnsRcode>()
+                        .map_or(3, |r| r.0);
+                }
+                Err(_) => {
+                    status_code = 2; // SERVFAIL / timeout
+                }
             }
-            Ok(Err(_)) | Err(_) => {
-                status_code = 3; // NXDOMAIN / lookup failed
+            true
+        } else {
+            false
+        };
+
+        if !used_router_dns {
+            match tokio::time::timeout(
+                Duration::from_secs(5),
+                tokio::net::lookup_host((name.as_str(), 0)),
+            )
+            .await
+            {
+                Ok(Ok(addrs)) => {
+                    for addr in addrs {
+                        let ip = addr.ip();
+                        if (qtype == 1 && ip.is_ipv4()) || (qtype == 28 && ip.is_ipv6()) {
+                            answers.push(DnsAnswer {
+                                name: &name,
+                                kind: qtype,
+                                ttl: 60,
+                                data: DisplayStr(ip),
+                            });
+                        }
+                    }
+                }
+                Ok(Err(_)) | Err(_) => {
+                    status_code = 3; // NXDOMAIN / lookup failed
+                }
             }
         }
     }
@@ -1675,7 +2309,7 @@ fn handle_memory(req: Request<Incoming>, ctx: &RequestContext) -> Response<ApiBo
     )
 }
 
-fn handle_get_connections(state: &ClashApiState) -> Response<ApiBody> {
+fn serialize_connections_snapshot(state: &ClashApiState) -> String {
     let (upload_total, download_total) = state.traffic_totals();
     let mut snapshots: Vec<ConnectionSnapshot> = Vec::new();
     for shard in &state.connections {
@@ -1686,14 +2320,139 @@ fn handle_get_connections(state: &ClashApiState) -> Response<ApiBody> {
         }
     }
     snapshots.sort_unstable_by_key(|snap| snap.id);
-    json_response(
-        StatusCode::OK,
-        &ConnectionsResponse {
-            download_total,
-            upload_total,
-            connections: snapshots.as_slice(),
-        },
-    )
+    serde_json::to_string(&ConnectionsResponse {
+        download_total,
+        upload_total,
+        connections: snapshots.as_slice(),
+    })
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn handle_get_connections(
+    req: Request<Incoming>,
+    ctx: &RequestContext,
+    query: &str,
+) -> Response<ApiBody> {
+    if is_websocket_upgrade(&req) {
+        let interval_ms = query_param(query, "interval")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map_or(1_000, |ms| ms.clamp(100, 60_000));
+        let state = ctx.state.clone();
+        return upgrade_websocket(req, ctx, move |mut ws, mut shutdown| async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_shutdown(&mut shutdown) => break,
+                    incoming = ws.next() => {
+                        match incoming {
+                            None | Some(Ok(Message::Close(_))) | Some(Err(_)) => break,
+                            Some(Ok(Message::Ping(payload))) => {
+                                if ws.send(Message::Pong(payload)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(Ok(_)) => {}
+                        }
+                    }
+                    _ = ticker.tick() => {
+                        let line = serialize_connections_snapshot(&state);
+                        if ws.send(Message::Text(line.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let body = serialize_connections_snapshot(&ctx.state);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json; charset=utf-8")
+        .body(ApiBody::from_bytes(body))
+        .unwrap()
+}
+
+fn ui_content_type(path: &std::path::Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+async fn handle_external_ui(root_dir: &str, raw_rel: &str) -> Response<ApiBody> {
+    const MAX_UI_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    let decoded = decode_segment(raw_rel);
+    if decoded.contains('\0') || decoded.contains('\\') {
+        return json_error(StatusCode::FORBIDDEN, "forbidden path");
+    }
+    let rel = decoded.trim_start_matches('/');
+    let mut rel_path = std::path::PathBuf::new();
+    for comp in std::path::Path::new(rel).components() {
+        match comp {
+            std::path::Component::Normal(seg) => rel_path.push(seg),
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return json_error(StatusCode::FORBIDDEN, "forbidden path");
+            }
+        }
+    }
+    let Ok(canonical_root) = tokio::fs::canonicalize(root_dir).await else {
+        return json_error(StatusCode::NOT_FOUND, "external UI directory not found");
+    };
+    let mut candidate = if rel_path.as_os_str().is_empty() {
+        canonical_root.join("index.html")
+    } else {
+        canonical_root.join(&rel_path)
+    };
+    if let Ok(meta) = tokio::fs::metadata(&candidate).await
+        && meta.is_dir()
+    {
+        candidate = candidate.join("index.html");
+    }
+    let Ok(canonical_file) = tokio::fs::canonicalize(&candidate).await else {
+        return json_error(StatusCode::NOT_FOUND, "file not found");
+    };
+    if !canonical_file.starts_with(&canonical_root) {
+        return json_error(StatusCode::FORBIDDEN, "forbidden path");
+    }
+    let Ok(meta) = tokio::fs::metadata(&canonical_file).await else {
+        return json_error(StatusCode::NOT_FOUND, "file not found");
+    };
+    if !meta.is_file() || meta.len() > MAX_UI_FILE_BYTES {
+        return json_error(StatusCode::NOT_FOUND, "file not found");
+    }
+    let Ok(bytes) = tokio::fs::read(&canonical_file).await else {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "failed to read UI asset");
+    };
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, ui_content_type(&canonical_file))
+        .body(ApiBody::from_bytes(bytes))
+        .unwrap()
 }
 
 fn handle_traffic(req: Request<Incoming>, ctx: &RequestContext) -> Response<ApiBody> {
@@ -2047,15 +2806,35 @@ fn now_unix_secs() -> u64 {
         .as_secs()
 }
 
+/// Formats a Unix timestamp in seconds as an RFC 3339 UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
+fn format_unix_rfc3339(secs: u64) -> String {
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
 fn unix_timestamp_rfc3339() -> String {
-    now_unix_secs().to_string()
+    format_unix_rfc3339(now_unix_secs())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpStream;
 
     async fn spawn_test_server(
         config: ClashApiConfig,
@@ -2452,12 +3231,18 @@ mod tests {
         assert_eq!(conns[0]["download"], 1024);
         assert_eq!(conns[0]["metadata"]["network"], "tcp");
         assert_eq!(conns[0]["metadata"]["type"], "vless-in");
-        assert_eq!(conns[0]["metadata"]["sourceIp"], "198.51.100.10");
+        assert_eq!(conns[0]["metadata"]["sourceIP"], "198.51.100.10");
         assert_eq!(conns[0]["metadata"]["sourcePort"], "54321");
-        assert_eq!(conns[0]["metadata"]["destinationIp"], "93.184.216.34");
+        assert_eq!(conns[0]["metadata"]["destinationIP"], "93.184.216.34");
         assert_eq!(conns[0]["metadata"]["destinationPort"], "443");
         assert_eq!(conns[0]["metadata"]["host"], "example.com");
         assert_eq!(conns[0]["metadata"]["dnsMode"], "normal");
+        assert!(
+            conns[0]["start"].as_str().unwrap().ends_with('Z')
+                && conns[0]["start"].as_str().unwrap().contains('T'),
+            "connection start must be RFC 3339 UTC timestamp: {}",
+            conns[0]["start"]
+        );
         assert_eq!(conns[0]["chains"], serde_json::json!(["direct"]));
         assert_eq!(conns[0]["rule"], "MATCH");
         assert_eq!(conns[0]["rulePayload"], "");
@@ -2608,24 +3393,44 @@ mod tests {
         .await;
         assert_eq!(status, 504);
 
-        // 1c. Live local TCP listener -> 200 with {"delay": ...} and history updated
+        // 1c. Non-DIRECT proxy with no backend/dialer attached -> 503 (never bypasses proxy!)
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /proxies/vless-1/delay?url=http://127.0.0.1:80/generate_204&timeout=500 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 503);
+        assert!(state.proxies.read().unwrap()["vless-1"].history.is_empty());
+
+        // 1d. DIRECT proxy probing a live HTTP server -> 200 with {"delay": ...} and history updated
         let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let probe_addr = probe_listener.local_addr().unwrap();
         let accept_task = tokio::spawn(async move {
-            let _ = probe_listener.accept().await;
+            if let Ok((mut stream, _)) = probe_listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
         });
         let (status, _, body) = send_raw_http(
             addr,
             &format!(
-                "GET /proxies/vless-1/delay?url=http://{probe_addr}/generate_204&timeout=2000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                "GET /proxies/DIRECT/delay?url=http://{probe_addr}/generate_204&timeout=2000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
             ),
         )
         .await;
         let _ = accept_task.await;
-        assert_eq!(status, 200);
+        assert_eq!(status, 200, "body: {body}");
         let d: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(d["delay"].as_u64().unwrap() >= 1);
-        assert_eq!(state.proxies.read().unwrap()["vless-1"].history.len(), 1);
+        assert_eq!(state.proxies.read().unwrap()["DIRECT"].history.len(), 1);
+        assert!(
+            state.proxies.read().unwrap()["DIRECT"].history[0]
+                .time
+                .ends_with('Z')
+        );
 
         // 2. GET /group and GET /group/:name
         let (status, _, body) = send_raw_http(
@@ -3211,7 +4016,7 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
         assert_eq!(body["now"], "node-b");
 
-        // GET /providers/proxies returns providers from ProxyGroupManager
+        // GET /providers/proxies returns Mihomo-compatible providers from ProxyGroupManager
         let (status, _, body_str) = send_raw_http(
             addr,
             "GET /providers/proxies HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
@@ -3220,13 +4025,334 @@ mod tests {
         assert_eq!(status, 200, "body: {body_str}");
         let body: serde_json::Value = serde_json::from_str(&body_str).unwrap();
         assert_eq!(body["providers"]["sub1"]["name"], "sub1");
-        assert_eq!(body["providers"]["sub1"]["type"], "file");
-        assert_eq!(
-            body["providers"]["sub1"]["proxies"],
-            serde_json::json!(["sub-node"])
-        );
+        assert_eq!(body["providers"]["sub1"]["type"], "Proxy");
+        assert_eq!(body["providers"]["sub1"]["vehicleType"], "File");
+        assert_eq!(body["providers"]["sub1"]["proxies"][0]["name"], "sub-node");
 
         let _ = tx.send(true);
         let _ = server.await;
+    }
+
+    #[test]
+    fn parse_probe_target_handles_query_fragment_ipv6_and_rejects_invalid_ports() {
+        let p = parse_probe_target("http://www.gstatic.com/generate_204?k=v#frag").unwrap();
+        assert!(!p.scheme_https);
+        assert_eq!(p.host, "www.gstatic.com");
+        assert_eq!(p.port, 80);
+        assert_eq!(p.path_and_query, "/generate_204?k=v");
+        assert_eq!(p.host_header, "www.gstatic.com");
+
+        let q_only = parse_probe_target("https://example.com?probe=1#top").unwrap();
+        assert!(q_only.scheme_https);
+        assert_eq!(q_only.host, "example.com");
+        assert_eq!(q_only.port, 443);
+        assert_eq!(q_only.path_and_query, "/?probe=1");
+
+        let v6 = parse_probe_target("http://[::1]:8080/check?x=1").unwrap();
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 8080);
+        assert_eq!(v6.path_and_query, "/check?x=1");
+        assert_eq!(v6.host_header, "[::1]:8080");
+
+        let v6_def = parse_probe_target("https://[::1]/check").unwrap();
+        assert_eq!(v6_def.host, "::1");
+        assert_eq!(v6_def.port, 443);
+        assert_eq!(v6_def.host_header, "[::1]");
+
+        // Invalid ports, schemes, or control characters must be rejected.
+        assert!(parse_probe_target("http://example.com:99999/test").is_none());
+        assert!(parse_probe_target("http://example.com:abc/test").is_none());
+        assert!(parse_probe_target("http://example.com:0/test").is_none());
+        assert!(parse_probe_target("ftp://example.com/test").is_none());
+        assert!(parse_probe_target("http://[::1]garbage/test").is_none());
+        assert!(parse_probe_target("http://example.com/a\r\nEvil: 1").is_none());
+    }
+
+    #[test]
+    fn format_unix_rfc3339_emits_true_utc_iso_strings() {
+        assert_eq!(format_unix_rfc3339(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix_rfc3339(1_700_000_000), "2023-11-14T22:13:20Z");
+        // Leap day 2024-02-29T12:34:56Z = 1709210096
+        assert_eq!(format_unix_rfc3339(1_709_210_096), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn traffic_totals_with_metrics_uses_directional_metrics_monotonically() {
+        let metrics = Arc::new(MetricsRegistry::new());
+        let state = ClashApiState::new(Some(metrics.clone()));
+
+        // Simulate UDP/QUIC traffic recorded only in MetricsRegistry.
+        metrics.add_bytes(1_000, true);
+        metrics.add_bytes(4_000, false);
+        assert_eq!(state.traffic_totals(), (1_000, 4_000));
+
+        // Recording a small TCP byte directly on ClashApiState must never cause
+        // totals to jump backwards or lose the UDP/QUIC bytes in MetricsRegistry.
+        state.record_traffic(10, 20);
+        assert_eq!(state.traffic_totals(), (1_000, 4_000));
+
+        metrics.add_bytes(500, true);
+        assert_eq!(state.traffic_totals(), (1_500, 4_000));
+    }
+
+    #[tokio::test]
+    async fn delay_probe_uses_custom_dialer_and_never_poisons_proxy_groups() {
+        use crate::proxy_groups::{ProxyGroupConfig, ProxyGroupManager, ProxyGroupType};
+
+        let manager = Arc::new(ProxyGroupManager::new(
+            vec![ProxyGroupConfig {
+                name: "Auto".to_owned(),
+                kind: ProxyGroupType::UrlTest,
+                proxies: vec!["alive-node".to_owned(), "dead-node".to_owned()],
+                use_providers: Vec::new(),
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 150,
+                lazy: true,
+            }],
+            Vec::new(),
+        ));
+
+        let state = Arc::new(ClashApiState::new(None));
+        state.register_proxy(ProxyNode::outbound("alive-node", "VLESS", true));
+        state.register_proxy(ProxyNode::outbound("dead-node", "VLESS", true));
+        state.set_proxy_groups(Some(manager.clone()));
+
+        // Without backend or dialer, probing dead-node returns 503 and does NOT poison manager.
+        let (addr, stop_tx, server) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /proxies/dead-node/delay?url=http://example.com/generate_204&timeout=1000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 503);
+
+        // Attach custom dialer: alive-node returns HTTP 204 over duplex, dead-node fails.
+        let dialed_tags = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let dialed_tags_clone = dialed_tags.clone();
+        state.set_delay_dialer(Some(Arc::new(move |tag, _target| {
+            let dialed_tags = dialed_tags_clone.clone();
+            Box::pin(async move {
+                dialed_tags.lock().unwrap().push(tag.clone());
+                if tag == "alive-node" {
+                    let (client, mut server) = tokio::io::duplex(1024);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 512];
+                        let n = server.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        assert!(req.starts_with("GET /generate_204 HTTP/1.1\r\n"));
+                        let _ = server
+                            .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    });
+                    Ok(Box::new(client) as Box<dyn crate::backend::Tunnel>)
+                } else {
+                    anyhow::bail!("simulated dead outbound")
+                }
+            })
+        })));
+
+        // Probing dead-node -> 504, records dead in ProxyGroupManager.
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /proxies/dead-node/delay?url=http://example.com/generate_204&timeout=1000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 504);
+
+        // Probing alive-node -> 200, records RTT, and Auto resolves to alive-node.
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /proxies/alive-node/delay?url=http://example.com/generate_204&timeout=1000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body}");
+        let d: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(d["delay"].as_u64().unwrap() >= 1);
+        assert_eq!(manager.resolve("Auto").as_deref(), Some("alive-node"));
+
+        // GET /group/Auto/delay probes all members concurrently and returns only alive ones.
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /group/Auto/delay?url=http://example.com/generate_204&timeout=1000 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body}");
+        let group_delays: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(group_delays["alive-node"].as_u64().unwrap() >= 1);
+        assert!(group_delays.get("dead-node").is_none());
+
+        let seen = dialed_tags.lock().unwrap().clone();
+        assert!(seen.contains(&"alive-node".to_owned()));
+        assert!(seen.contains(&"dead-node".to_owned()));
+
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_from_backend_populates_outbounds_rules_prunes_groups_and_uses_dns() {
+        use crate::backend::Backend;
+        use crate::proxy_groups::{ProxyGroupConfig, ProxyGroupManager, ProxyGroupType};
+        use crate::routing::{Outbound, Router, RoutingConfig};
+
+        let outbounds: Vec<Outbound> = serde_json::from_value(serde_json::json!([
+            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "block-out", "protocol": "blackhole"}
+        ]))
+        .unwrap();
+        let routing_cfg: RoutingConfig = serde_json::from_value(serde_json::json!({
+            "rules": [{
+                "type": "field",
+                "ruleTag": "r-block",
+                "domain": ["full:ads.test"],
+                "outboundTag": "block-out"
+            }]
+        }))
+        .unwrap();
+        let dns_cfg: crate::dns::Config = serde_json::from_value(serde_json::json!({
+            "hosts": {
+                "clash-dns.test": "203.0.113.42"
+            }
+        }))
+        .unwrap();
+        let pg = Arc::new(ProxyGroupManager::new(
+            vec![ProxyGroupConfig {
+                name: "OldGroup".to_owned(),
+                kind: ProxyGroupType::Select,
+                proxies: vec!["direct".to_owned()],
+                use_providers: Vec::new(),
+                url: None,
+                interval_secs: 300,
+                tolerance_ms: 150,
+                lazy: true,
+            }],
+            Vec::new(),
+        ));
+        let router = Router::new_with_proxy_groups(
+            routing_cfg,
+            outbounds,
+            None,
+            Some(dns_cfg),
+            Vec::new(),
+            Some(pg),
+        )
+        .unwrap();
+        let backend = Arc::new(Backend::Native(router));
+
+        let state = Arc::new(ClashApiState::new(None));
+        state.attach_backend(&backend);
+
+        // Outbounds, rules, and proxy groups are populated.
+        {
+            let proxies = state.proxies.read().unwrap();
+            assert_eq!(proxies["direct"].kind, "Direct");
+            assert_eq!(proxies["block-out"].kind, "Reject");
+            assert_eq!(proxies["OldGroup"].kind, "Selector");
+        }
+        {
+            let rules = state.rules.read().unwrap();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].payload, "r-block");
+            assert_eq!(rules[0].proxy, "block-out");
+        }
+
+        // Clearing proxy_groups prunes OldGroup from self.proxies.
+        state.set_proxy_groups(None);
+        assert!(!state.proxies.read().unwrap().contains_key("OldGroup"));
+        assert!(state.proxies.read().unwrap().contains_key("direct"));
+
+        // GET /dns/query resolves via Router's configured DNS hosts!
+        let (addr, stop_tx, server) =
+            spawn_test_server(ClashApiConfig::default(), state.clone()).await;
+        let (status, _, body) = send_raw_http(
+            addr,
+            "GET /dns/query?name=clash-dns.test&type=A HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200, "body: {body}");
+        let dns_json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(dns_json["Status"], 0);
+        assert_eq!(dns_json["Answer"][0]["data"], "203.0.113.42");
+
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn connections_websocket_streams_snapshots_and_external_ui_serves_safely() {
+        let ui_dir = std::env::temp_dir().join(format!("xrust-ui-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html>clash-ui</html>").unwrap();
+
+        let state = Arc::new(ClashApiState::new(None));
+        let cfg = ClashApiConfig {
+            secret: "topsecret".to_owned(),
+            external_ui: Some(ui_dir.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let (addr, stop_tx, server) = spawn_test_server(cfg, state.clone()).await;
+
+        // 1. GET /ui -> 302 redirect to /ui/
+        let (status, head, _) = send_raw_http(
+            addr,
+            "GET /ui HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 302);
+        assert!(head.to_ascii_lowercase().contains("location: /ui/"));
+
+        // 2. GET /ui/ serves index.html
+        let (status, head, body) = send_raw_http(
+            addr,
+            "GET /ui/ HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(head.to_ascii_lowercase().contains("text/html"));
+        assert_eq!(body, "<html>clash-ui</html>");
+
+        // 3. Path traversal is blocked with 403
+        let (status, _, _) = send_raw_http(
+            addr,
+            "GET /ui/..%2F..%2Fetc/passwd HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(status, 403);
+
+        // 4. WebSocket /connections?interval=100&token=topsecret upgrades and emits JSON frame
+        let mut ws_client = TcpStream::connect(addr).await.unwrap();
+        ws_client
+            .write_all(
+                b"GET /connections?interval=100&token=topsecret HTTP/1.1\r\n\
+                  Host: localhost\r\n\
+                  Upgrade: websocket\r\n\
+                  Connection: Upgrade\r\n\
+                  Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                  Sec-WebSocket-Version: 13\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let (status, _, _) = read_http_response_no_eof(&mut ws_client).await;
+        assert_eq!(status, 101);
+        let mut ws = WebSocketStream::from_raw_socket(ws_client, Role::Client, None).await;
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .expect("WS /connections frame timeout")
+            .unwrap()
+            .unwrap();
+        let Message::Text(text) = msg else {
+            panic!("expected text frame on WS /connections");
+        };
+        let snap: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(snap["connections"].is_array());
+        assert!(snap["uploadTotal"].is_u64());
+        assert!(snap["downloadTotal"].is_u64());
+
+        drop(ws);
+        let _ = stop_tx.send(true);
+        server.await.unwrap().unwrap();
+        let _ = std::fs::remove_dir_all(&ui_dir);
     }
 }

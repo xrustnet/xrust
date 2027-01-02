@@ -98,6 +98,175 @@ impl Transport {
             Self::HttpUpgradeTls { .. } => "httpupgrade-tls",
         }
     }
+
+    /// Returns any server-side ECH configuration associated with this TLS transport.
+    pub fn ech(&self) -> Option<Arc<crate::ech_server::EchServerConfig>> {
+        match self {
+            Self::Tls { tls, .. }
+            | Self::WebSocketTls { tls, .. }
+            | Self::HttpUpgradeTls { tls, .. } => ech_for_acceptor(tls),
+            _ => None,
+        }
+    }
+
+    /// Returns a comparable key for the compiled HTTP/3 UDP `finalmask` (if any).
+    pub(crate) fn h3_mask_key(&self) -> String {
+        match self {
+            Self::Http3 { xhttp, .. } => h3_udp_mask_key(xhttp),
+            _ => String::new(),
+        }
+    }
+}
+
+type EchRegistryEntry = (
+    std::sync::Weak<crate::cert_reload::ReloadableTlsAcceptor>,
+    Arc<crate::ech_server::EchServerConfig>,
+);
+
+static ECH_ACCEPTOR_REGISTRY: std::sync::LazyLock<RwLock<HashMap<usize, EchRegistryEntry>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn register_ech_for_acceptor(
+    tls: &Arc<crate::cert_reload::ReloadableTlsAcceptor>,
+    ech: Option<Arc<crate::ech_server::EchServerConfig>>,
+) {
+    let Some(ech) = ech else {
+        return;
+    };
+    let key = Arc::as_ptr(tls) as usize;
+    let mut map = ECH_ACCEPTOR_REGISTRY
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (weak, _)| weak.strong_count() > 0);
+    map.insert(key, (Arc::downgrade(tls), ech));
+}
+
+/// Looks up the server-side ECH configuration attached to `tls`, if any.
+pub fn ech_for_acceptor(
+    tls: &Arc<crate::cert_reload::ReloadableTlsAcceptor>,
+) -> Option<Arc<crate::ech_server::EchServerConfig>> {
+    let key = Arc::as_ptr(tls) as usize;
+    let map = ECH_ACCEPTOR_REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    let (weak, ech) = map.get(&key)?;
+    weak.upgrade()
+        .filter(|live| Arc::ptr_eq(live, tls))
+        .map(|_| Arc::clone(ech))
+}
+
+type H3UdpMaskEntry = (std::sync::Weak<crate::xhttp::Settings>, String);
+
+static H3_UDP_MASK_REGISTRY: std::sync::LazyLock<RwLock<HashMap<usize, H3UdpMaskEntry>>> =
+    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
+
+fn register_h3_udp_mask(xhttp: &Arc<crate::xhttp::Settings>, mask_key: String) {
+    if mask_key.is_empty() {
+        return;
+    }
+    let key = Arc::as_ptr(xhttp) as usize;
+    let mut map = H3_UDP_MASK_REGISTRY
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (weak, _)| weak.strong_count() > 0);
+    map.insert(key, (Arc::downgrade(xhttp), mask_key));
+}
+
+fn h3_udp_mask_key(xhttp: &Arc<crate::xhttp::Settings>) -> String {
+    let key = Arc::as_ptr(xhttp) as usize;
+    let map = H3_UDP_MASK_REGISTRY
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(&key)
+        .and_then(|(weak, mask_key)| {
+            weak.upgrade()
+                .filter(|live| Arc::ptr_eq(live, xhttp))
+                .map(|_| mask_key.clone())
+        })
+        .unwrap_or_default()
+}
+
+type PendingAcmeEntry = (
+    crate::acme::AcmeConfig,
+    PathBuf,
+    PathBuf,
+    std::sync::Weak<crate::cert_reload::ReloadableTlsAcceptor>,
+);
+
+static PENDING_ACME_RENEWALS: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<usize, PendingAcmeEntry>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+fn defer_acme_for_acceptor(
+    acme: crate::acme::AcmeConfig,
+    cert_path: PathBuf,
+    key_path: PathBuf,
+    acceptor: &Arc<crate::cert_reload::ReloadableTlsAcceptor>,
+) {
+    let key = Arc::as_ptr(acceptor) as usize;
+    let mut map = PENDING_ACME_RENEWALS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, _, _, weak)| weak.strong_count() > 0);
+    map.insert(key, (acme, cert_path, key_path, Arc::downgrade(acceptor)));
+}
+
+/// Spawns any deferred ACME renewal task registered for `tls`.
+/// Called only in Phase 2 once an inbound actually starts serving.
+pub(crate) fn activate_acme_for_acceptor(tls: &Arc<crate::cert_reload::ReloadableTlsAcceptor>) {
+    let key = Arc::as_ptr(tls) as usize;
+    let entry = {
+        let mut map = PENDING_ACME_RENEWALS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, (_, _, _, weak)| weak.strong_count() > 0);
+        map.remove(&key)
+    };
+    if let Some((acme, cert_path, key_path, weak)) = entry
+        && weak.upgrade().is_some_and(|live| Arc::ptr_eq(&live, tls))
+        && tokio::runtime::Handle::try_current().is_ok()
+    {
+        crate::acme::spawn_renewal_task(acme, cert_path, key_path, weak);
+    }
+}
+
+/// Returns true when two listening socket addresses on the same transport
+/// protocol would overlap at bind time (accounting for `0.0.0.0` dual-stack
+/// upgrade and `[::]` with `!v6only`).
+pub(crate) fn socket_addrs_overlap(
+    a: SocketAddr,
+    a_v6only: bool,
+    b: SocketAddr,
+    b_v6only: bool,
+) -> bool {
+    if a.port() == 0 || b.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    if a.ip() == b.ip() {
+        return true;
+    }
+    let a_covers_v4 = match a.ip() {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_unspecified() && !a_v6only,
+    };
+    let a_covers_v6 = match a.ip() {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_unspecified(),
+    };
+    let b_covers_v4 = match b.ip() {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_unspecified() && !b_v6only,
+    };
+    let b_covers_v6 = match b.ip() {
+        IpAddr::V4(v4) => v4.is_unspecified(),
+        IpAddr::V6(v6) => v6.is_unspecified(),
+    };
+    let a_is_v4 = a.is_ipv4();
+    let b_is_v4 = b.is_ipv4();
+    (a_covers_v4 && (b_is_v4 || b_covers_v4))
+        || (a_covers_v6 && (!b_is_v4 || b_covers_v6))
+        || (b_covers_v4 && a_is_v4)
+        || (b_covers_v6 && !a_is_v4)
 }
 
 /// A "/path,0666" listen address.
@@ -320,10 +489,13 @@ pub struct Config {
     pub hysteria: Vec<crate::hysteria::Inbound>,
     pub wireguard: Vec<crate::wireguard::Inbound>,
     pub anytls: Vec<crate::anytls::AnyTlsInboundConfig>,
+    pub(crate) anytls_tags: Vec<String>,
     pub tuic: Vec<crate::tuic::TuicInbound>,
     pub shadowtls: Vec<crate::shadowtls::ShadowTlsInboundConfig>,
+    pub(crate) shadowtls_tags: Vec<String>,
     pub naive: Vec<crate::naive::NaiveInboundConfig>,
     pub mieru: Vec<crate::mieru::MieruInboundConfig>,
+    pub(crate) mieru_tags: Vec<String>,
     pub shadowquic: Vec<crate::shadowquic::ShadowQuicInbound>,
     pub masque: Vec<crate::masque::MasqueInbound>,
     /// Client side: local proxies for applications on this host.
@@ -630,6 +802,7 @@ const PROFILE_FIELDS: &[&str] = &[
     "reverse",
     "hints",
     "stats",
+    "env",
     "autoRedirect",
     "auto_redirect",
     "ioUring",
@@ -952,6 +1125,8 @@ struct StreamSettings {
 const TLS_SETTINGS_FIELDS: &[&str] = &[
     "allowInsecure",
     "certificates",
+    "acme",
+    "ktls",
     "serverName",
     "alpn",
     "enableSessionResumption",
@@ -1056,6 +1231,10 @@ impl InboundTlsSettings {
     /// The listener of XHTTP/3, with quic-go's defaults as Xray leaves them.
     fn compile_h3(mut self, params: &crate::quic::Params) -> Result<quinn::ServerConfig> {
         use crate::quic::{self, Congestion};
+        ensure!(
+            !self.allow_insecure,
+            "allowInsecure has been removed; use pinnedPeerCertSha256 and verifyPeerCertByName"
+        );
         self.keep_server_certificates();
         ensure!(
             !self.certificates.is_empty(),
@@ -1121,6 +1300,7 @@ impl InboundTlsSettings {
         self.keep_server_certificates();
 
         let acme_cfg = self.acme.take().filter(|a| a.enabled);
+        let mut acme_uses_inline_fallback = false;
         let acme_paths = if let Some(ref acme) = acme_cfg {
             let existing_paths =
                 self.certificates
@@ -1142,6 +1322,8 @@ impl InboundTlsSettings {
                         _usage: String::new(),
                         _build_chain: false,
                     });
+                } else {
+                    acme_uses_inline_fallback = true;
                 }
                 (c, k)
             });
@@ -1177,13 +1359,65 @@ impl InboundTlsSettings {
                 reload_paths.push(key.clone());
             }
         }
+        if let (Some(_), Some((cert_path, key_path))) = (&acme_cfg, &acme_paths) {
+            if !reload_paths.contains(cert_path) {
+                reload_paths.push(cert_path.clone());
+            }
+            if !reload_paths.contains(key_path) {
+                reload_paths.push(key_path.clone());
+            }
+        }
         let fallback_provider = provider.clone();
         let fallback_alpn = alpn.clone();
+        let extra_acme_files = if acme_uses_inline_fallback {
+            acme_paths.clone()
+        } else {
+            None
+        };
         let source = CertificateSource {
             certificates,
             provider,
         };
         let build = move || {
+            if let Some((ref cert_path, ref key_path)) = extra_acme_files
+                && cert_path.is_file()
+                && key_path.is_file()
+            {
+                let mut combined = Vec::with_capacity(source.certificates.len() + 1);
+                combined.push(InboundTlsCertificate {
+                    certificate: None,
+                    certificate_file: Some(cert_path.clone()),
+                    key: None,
+                    key_file: Some(key_path.clone()),
+                    ocsp_stapling: 0,
+                    one_time_loading: false,
+                    _usage: String::new(),
+                    _build_chain: false,
+                });
+                for cert in &source.certificates {
+                    combined.push(InboundTlsCertificate {
+                        certificate: cert.certificate.clone(),
+                        certificate_file: cert.certificate_file.clone(),
+                        key: cert.key.clone(),
+                        key_file: cert.key_file.clone(),
+                        ocsp_stapling: cert.ocsp_stapling,
+                        one_time_loading: cert.one_time_loading,
+                        _usage: cert._usage.clone(),
+                        _build_chain: cert._build_chain,
+                    });
+                }
+                let dynamic_source = CertificateSource {
+                    certificates: combined,
+                    provider: source.provider.clone(),
+                };
+                return build_inbound_tls_config(
+                    &dynamic_source,
+                    &alpn,
+                    reject_unknown_sni,
+                    enable_session_resumption,
+                    enable_ktls,
+                );
+            }
             build_inbound_tls_config(
                 &source,
                 &alpn,
@@ -1209,10 +1443,8 @@ impl InboundTlsSettings {
             crate::cert_reload::ReloadableTlsAcceptor::from_file_paths(reload_paths, build)?
         };
         let acceptor = Arc::new(acceptor);
-        if let (Some(acme), Some((cert_path, key_path))) = (acme_cfg, acme_paths)
-            && tokio::runtime::Handle::try_current().is_ok()
-        {
-            crate::acme::spawn_renewal_task(acme, cert_path, key_path, Arc::downgrade(&acceptor));
+        if let (Some(acme), Some((cert_path, key_path))) = (acme_cfg, acme_paths) {
+            defer_acme_for_acceptor(acme, cert_path, key_path, &acceptor);
         }
         Ok(ResolvedInboundTls { acceptor, ech })
     }
@@ -1232,10 +1464,6 @@ impl InboundTlsSettings {
                 .context("failed to parse inbound tlsSettings.echServerKeys")?
         };
         Ok(Some(Arc::new(cfg)))
-    }
-
-    fn compile(self) -> Result<Arc<crate::cert_reload::ReloadableTlsAcceptor>> {
-        Ok(self.compile_resolved()?.acceptor)
     }
 }
 
@@ -1627,6 +1855,7 @@ pub(crate) const SOCKOPT_FIELDS: &[&str] = &[
     "tcpKeepAliveInterval",
     "tcpKeepAliveIdle",
     "tcpCongestion",
+    "tcpcongestion",
     "tcpWindowClamp",
     "tcpMaxSeg",
     "penetrate",
@@ -1634,6 +1863,7 @@ pub(crate) const SOCKOPT_FIELDS: &[&str] = &[
     "v6only",
     "interface",
     "tcpMptcp",
+    "ktls",
     "customSockopt",
     "addressPortStrategy",
     "happyEyeballs",
@@ -2823,6 +3053,12 @@ pub(crate) struct ReloadConfig {
     pub local: Vec<crate::client::Inbound>,
     pub dokodemo: Vec<crate::dokodemo::Inbound>,
     pub tun: Vec<crate::tun::Inbound>,
+    pub tuic: Vec<crate::tuic::TuicInbound>,
+    pub shadowquic: Vec<crate::shadowquic::ShadowQuicInbound>,
+    pub anytls: Vec<(String, crate::anytls::AnyTlsInboundConfig)>,
+    pub shadowtls: Vec<(String, crate::shadowtls::ShadowTlsInboundConfig)>,
+    pub naive: Vec<crate::naive::NaiveInboundConfig>,
+    pub mieru: Vec<(String, crate::mieru::MieruInboundConfig)>,
     pub masque: Vec<crate::masque::MasqueInbound>,
     pub reverse_bridges: Vec<crate::reverse::Bridge>,
     pub reverse_portals: Vec<Arc<crate::reverse::Portal>>,
@@ -2834,6 +3070,10 @@ pub(crate) struct ReloadConfig {
     pub fakedns: Option<crate::fakedns::FakeDnsConfig>,
     pub observatory: Option<crate::balancer::ObservatoryConfig>,
     pub burst_observatory: Option<crate::balancer::BurstObservatoryConfig>,
+    pub proxy_groups: Option<Arc<crate::proxy_groups::ProxyGroupManager>>,
+    pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
+    pub io_uring: crate::io_uring_copy::IoUringConfig,
+    pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
     pub metrics_listen: Option<SocketAddr>,
     /// Built here so an invalid `hints` section fails before anything changes.
     pub hints: crate::hints::NodeLoadSampler,
@@ -2849,6 +3089,13 @@ pub(crate) enum ParsedInbound {
     Local(crate::client::Inbound),
     Dokodemo(crate::dokodemo::Inbound),
     Tun(crate::tun::Inbound),
+    Tuic(crate::tuic::TuicInbound),
+    ShadowQuic(crate::shadowquic::ShadowQuicInbound),
+    AnyTls(String, crate::anytls::AnyTlsInboundConfig),
+    ShadowTls(String, crate::shadowtls::ShadowTlsInboundConfig),
+    Naive(crate::naive::NaiveInboundConfig),
+    Mieru(String, crate::mieru::MieruInboundConfig),
+    Masque(crate::masque::MasqueInbound),
 }
 
 impl ParsedInbound {
@@ -2861,6 +3108,13 @@ impl ParsedInbound {
             Self::Local(inbound) => &inbound.tag,
             Self::Dokodemo(inbound) => &inbound.tag,
             Self::Tun(inbound) => &inbound.tag,
+            Self::Tuic(inbound) => &inbound.tag,
+            Self::ShadowQuic(inbound) => &inbound.tag,
+            Self::AnyTls(tag, _) => tag,
+            Self::ShadowTls(tag, _) => tag,
+            Self::Naive(inbound) => &inbound.tag,
+            Self::Mieru(tag, _) => tag,
+            Self::Masque(inbound) => &inbound.config.tag,
         }
     }
 }
@@ -2892,6 +3146,25 @@ pub(crate) fn parse_inbound(
             crate::dokodemo::Inbound::parse(value)?,
         )),
         Some("tun") => Ok(ParsedInbound::Tun(crate::tun::Inbound::parse(value)?)),
+        Some("tuic" | "tuic5") => Ok(ParsedInbound::Tuic(parse_tuic_inbound(value)?)),
+        Some("shadowquic") => Ok(ParsedInbound::ShadowQuic(parse_shadowquic_inbound(value)?)),
+        Some("anytls") => {
+            let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+            Ok(ParsedInbound::AnyTls(tag, parse_anytls_inbound(value)?))
+        }
+        Some("shadowtls") => {
+            let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+            Ok(ParsedInbound::ShadowTls(
+                tag,
+                parse_shadowtls_inbound(value)?,
+            ))
+        }
+        Some("naive") => Ok(ParsedInbound::Naive(parse_naive_inbound(value)?)),
+        Some("mieru") => {
+            let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+            Ok(ParsedInbound::Mieru(tag, parse_mieru_inbound(value)?))
+        }
+        Some("masque") => Ok(ParsedInbound::Masque(parse_masque_inbound(value)?)),
         Some(other) => match crate::retired::named(other) {
             Some(name) => bail!("{}", crate::retired::message(name)),
             None => bail!("unsupported inbound protocol {other}"),
@@ -2970,6 +3243,13 @@ enum RawInboundKind {
     Local,
     Dokodemo,
     Tun,
+    Tuic,
+    ShadowQuic,
+    AnyTls,
+    ShadowTls,
+    Naive,
+    Mieru,
+    Masque,
 }
 
 /// The profile's own JSON for every inbound, keyed by the tag the runtime
@@ -2985,6 +3265,13 @@ fn configured_inbound_views(
     local: &[crate::client::Inbound],
     dokodemo: &[crate::dokodemo::Inbound],
     tun: &[crate::tun::Inbound],
+    tuic: &[crate::tuic::TuicInbound],
+    shadowquic: &[crate::shadowquic::ShadowQuicInbound],
+    anytls_tags: &[String],
+    shadowtls_tags: &[String],
+    naive: &[crate::naive::NaiveInboundConfig],
+    mieru_tags: &[String],
+    masque: &[crate::masque::MasqueInbound],
 ) -> Result<HashMap<String, crate::state::InboundView>> {
     let mut next: HashMap<RawInboundKind, usize> = HashMap::new();
     let mut views = HashMap::new();
@@ -2998,6 +3285,13 @@ fn configured_inbound_views(
             RawInboundKind::Local => &local[*index].tag,
             RawInboundKind::Dokodemo => &dokodemo[*index].tag,
             RawInboundKind::Tun => &tun[*index].tag,
+            RawInboundKind::Tuic => &tuic[*index].tag,
+            RawInboundKind::ShadowQuic => &shadowquic[*index].tag,
+            RawInboundKind::AnyTls => &anytls_tags[*index],
+            RawInboundKind::ShadowTls => &shadowtls_tags[*index],
+            RawInboundKind::Naive => &naive[*index].tag,
+            RawInboundKind::Mieru => &mieru_tags[*index],
+            RawInboundKind::Masque => &masque[*index].config.tag,
         };
         *index += 1;
         if let Some(object) = value.as_object_mut() {
@@ -3016,6 +3310,69 @@ fn configured_inbound_views(
         );
     }
     Ok(views)
+}
+
+fn build_proxy_groups(
+    proxy_groups: Vec<crate::proxy_groups::ProxyGroupConfig>,
+    proxy_providers: Vec<crate::proxy_groups::ProxyProviderConfig>,
+) -> Option<Arc<crate::proxy_groups::ProxyGroupManager>> {
+    if proxy_groups.is_empty() && proxy_providers.is_empty() {
+        return None;
+    }
+    let file_providers: Vec<(String, String)> = proxy_providers
+        .iter()
+        .filter(|p| p.kind == crate::proxy_groups::ProxyProviderKind::File)
+        .filter_map(|p| p.path.as_ref().map(|path| (p.name.clone(), path.clone())))
+        .collect();
+    let manager = Arc::new(crate::proxy_groups::ProxyGroupManager::new(
+        proxy_groups,
+        proxy_providers,
+    ));
+    for (name, path) in file_providers {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match crate::proxy_groups::parse_subscription(&raw) {
+                Ok(nodes) => {
+                    if let Err(err) = manager.update_provider_nodes(&name, nodes) {
+                        crate::log::warn(
+                            "app/router",
+                            &format!("proxy provider {name:?} update failed: {err}"),
+                        );
+                    }
+                }
+                Err(err) => {
+                    crate::log::warn(
+                        "app/router",
+                        &format!("proxy provider {name:?} parse failed ({path}): {err}"),
+                    );
+                }
+            },
+            Err(err) => {
+                crate::log::warn(
+                    "app/router",
+                    &format!("proxy provider {name:?} read failed ({path}): {err}"),
+                );
+            }
+        }
+    }
+    Some(manager)
+}
+
+fn validate_optional_subsystems(
+    auto_redirect: Option<&crate::tproxy::AutoRedirectConfig>,
+    io_uring: &crate::io_uring_copy::IoUringConfig,
+) -> Result<()> {
+    if let Some(cfg) = auto_redirect
+        && cfg.enabled
+    {
+        cfg.validate()
+            .context("invalid autoRedirect configuration")?;
+    }
+    if io_uring.enabled {
+        io_uring
+            .validate()
+            .context("invalid ioUring configuration")?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3049,15 +3406,16 @@ pub(crate) fn parse_reload_parts_allowing(
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
+    validate_optional_subsystems(profile.auto_redirect.as_ref(), &profile.io_uring)?;
     let mut inbounds = Vec::new();
     let mut shadowsocks = Vec::new();
     let mut hysteria = Vec::new();
     let mut wireguard = Vec::new();
-    let mut anytls = Vec::new();
+    let mut anytls: Vec<(String, crate::anytls::AnyTlsInboundConfig)> = Vec::new();
     let mut tuic = Vec::new();
-    let mut shadowtls = Vec::new();
+    let mut shadowtls: Vec<(String, crate::shadowtls::ShadowTlsInboundConfig)> = Vec::new();
     let mut naive = Vec::new();
-    let mut mieru = Vec::new();
+    let mut mieru: Vec<(String, crate::mieru::MieruInboundConfig)> = Vec::new();
     let mut shadowquic = Vec::new();
     let mut masque = Vec::new();
     let mut local = Vec::new();
@@ -3108,24 +3466,34 @@ pub(crate) fn parse_reload_parts_allowing(
                 tun.push(crate::tun::Inbound::parse(value)?)
             }
             Some("anytls") => {
-                anytls.push(parse_anytls_inbound(value)?);
+                raw_kinds.push((value.clone(), RawInboundKind::AnyTls));
+                let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+                anytls.push((tag, parse_anytls_inbound(value)?));
             }
             Some("tuic" | "tuic5") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Tuic));
                 tuic.push(parse_tuic_inbound(value)?);
             }
             Some("shadowtls") => {
-                shadowtls.push(parse_shadowtls_inbound(value)?);
+                raw_kinds.push((value.clone(), RawInboundKind::ShadowTls));
+                let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+                shadowtls.push((tag, parse_shadowtls_inbound(value)?));
             }
             Some("naive") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Naive));
                 naive.push(parse_naive_inbound(value)?);
             }
             Some("mieru") => {
-                mieru.push(parse_mieru_inbound(value)?);
+                raw_kinds.push((value.clone(), RawInboundKind::Mieru));
+                let tag = value["tag"].as_str().unwrap_or_default().to_owned();
+                mieru.push((tag, parse_mieru_inbound(value)?));
             }
             Some("shadowquic") => {
+                raw_kinds.push((value.clone(), RawInboundKind::ShadowQuic));
                 shadowquic.push(parse_shadowquic_inbound(value)?);
             }
             Some("masque") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Masque));
                 masque.push(parse_masque_inbound(value)?);
             }
             Some(other) => match crate::retired::named(other) {
@@ -3167,12 +3535,21 @@ pub(crate) fn parse_reload_parts_allowing(
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(tuic.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(shadowquic.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(anytls.iter_mut().map(|(tag, _)| tag))
+            .chain(shadowtls.iter_mut().map(|(tag, _)| tag))
+            .chain(naive.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(mieru.iter_mut().map(|(tag, _)| tag))
             .chain(masque.iter_mut().map(|inbound| &mut inbound.config.tag)),
         allowed_internal,
     )?;
     for bridge in &reverse_bridges {
         ensure!(tags.insert(bridge.tag.clone()), "duplicate inbound tag");
     }
+    let anytls_tags: Vec<String> = anytls.iter().map(|(tag, _)| tag.clone()).collect();
+    let shadowtls_tags: Vec<String> = shadowtls.iter().map(|(tag, _)| tag.clone()).collect();
+    let mieru_tags: Vec<String> = mieru.iter().map(|(tag, _)| tag.clone()).collect();
     let inbound_views = configured_inbound_views(
         raw_kinds,
         &inbounds,
@@ -3182,6 +3559,13 @@ pub(crate) fn parse_reload_parts_allowing(
         &local,
         &dokodemo,
         &tun,
+        &tuic,
+        &shadowquic,
+        &anytls_tags,
+        &shadowtls_tags,
+        &naive,
+        &mieru_tags,
+        &masque,
     )?;
     let policy = compile_policy(profile.policy.as_ref())?;
     let mut routing_val = profile.routing;
@@ -3201,6 +3585,7 @@ pub(crate) fn parse_reload_parts_allowing(
         .map(serde_json::from_value)
         .transpose()
         .context("unsupported native DNS settings")?;
+    let proxy_groups = build_proxy_groups(profile.proxy_groups, profile.proxy_providers);
     let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
     Ok(ReloadConfig {
         log: profile.log,
@@ -3212,6 +3597,12 @@ pub(crate) fn parse_reload_parts_allowing(
         local,
         dokodemo,
         tun,
+        tuic,
+        shadowquic,
+        anytls,
+        shadowtls,
+        naive,
+        mieru,
         masque,
         reverse_bridges,
         reverse_portals,
@@ -3222,6 +3613,10 @@ pub(crate) fn parse_reload_parts_allowing(
         fakedns: profile.fakedns,
         observatory: profile.observatory,
         burst_observatory: profile.burst_observatory,
+        proxy_groups,
+        auto_redirect: profile.auto_redirect,
+        io_uring: profile.io_uring,
+        probe_defense: profile.probe_defense,
         metrics_listen,
         client_hints: crate::hints::client_enabled(profile.hints.as_ref()),
         hints: crate::hints::NodeLoadSampler::new(&profile.hints.unwrap_or_default())?,
@@ -3256,6 +3651,10 @@ fn lowercase_protocol(value: &mut serde_json::Value) {
 
 fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Result<Inbound> {
     warn_vless_inbound_fields(&value);
+    let finalmask_udp_key = value
+        .pointer("/streamSettings/finalmask/udp")
+        .map(|v| v.to_string())
+        .unwrap_or_default();
     let smux = match value.get("smux").filter(|v| !v.is_null()) {
         Some(raw) => Some(
             serde_json::from_value::<crate::smux::InboundSettings>(raw.clone())
@@ -3297,6 +3696,9 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
     let (addresses, unix) = listen_addresses(config.listen.as_deref(), &config.port)?;
     let mut stream = config.stream_settings;
     let transport = stream.transport(&addresses)?;
+    if let Transport::Http3 { ref xhttp, .. } = transport {
+        register_h3_udp_mask(xhttp, finalmask_udp_key);
+    }
     let mut users = HashMap::new();
     let mut emails = std::collections::HashSet::new();
     // Xray: `clients` takes the place of `users` when both are present.
@@ -3385,15 +3787,23 @@ fn parse_vless_inbound(mut value: serde_json::Value, existing: &[Inbound]) -> Re
     ensure!(
         !existing.iter().any(|old: &Inbound| {
             (!config.tag.is_empty() && old.tag == config.tag)
+                || (unix.is_some()
+                    && old.unix.as_ref().map(|u| &u.path) == unix.as_ref().map(|u| &u.path))
                 || (unix.is_none()
                     && old.unix.is_none()
-                    && old
-                        .addresses
-                        .iter()
-                        .any(|address| addresses.contains(address))
                     // One port may serve TCP and QUIC at once.
                     && matches!(old.transport, Transport::Http3 { .. })
-                        == matches!(transport, Transport::Http3 { .. }))
+                        == matches!(transport, Transport::Http3 { .. })
+                    && old.addresses.iter().any(|old_addr| {
+                        addresses.iter().any(|new_addr| {
+                            socket_addrs_overlap(
+                                *old_addr,
+                                old.socket_options.v6only,
+                                *new_addr,
+                                stream.sockopt.v6only,
+                            )
+                        })
+                    }))
         }),
         "duplicate or invalid inbound"
     );
@@ -3542,6 +3952,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     if let Some(version) = &profile.version {
         version.check(env!("CARGO_PKG_VERSION"))?;
     }
+    validate_optional_subsystems(profile.auto_redirect.as_ref(), &profile.io_uring)?;
     if let Some(log) = &profile.log {
         #[cfg(test)]
         let _log = crate::log::test_log_guard();
@@ -3552,10 +3963,13 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
     let mut hysteria = Vec::new();
     let mut wireguard = Vec::new();
     let mut anytls = Vec::new();
+    let mut anytls_tags = Vec::new();
     let mut tuic = Vec::new();
     let mut shadowtls = Vec::new();
+    let mut shadowtls_tags = Vec::new();
     let mut naive = Vec::new();
     let mut mieru = Vec::new();
+    let mut mieru_tags = Vec::new();
     let mut shadowquic = Vec::new();
     let mut masque = Vec::new();
     let mut local = Vec::new();
@@ -3650,24 +4064,34 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
                 tun.push(crate::tun::Inbound::parse(value)?)
             }
             Some("anytls") => {
+                raw_kinds.push((value.clone(), RawInboundKind::AnyTls));
+                anytls_tags.push(value["tag"].as_str().unwrap_or_default().to_owned());
                 anytls.push(parse_anytls_inbound(value)?);
             }
             Some("tuic" | "tuic5") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Tuic));
                 tuic.push(parse_tuic_inbound(value)?);
             }
             Some("shadowtls") => {
+                raw_kinds.push((value.clone(), RawInboundKind::ShadowTls));
+                shadowtls_tags.push(value["tag"].as_str().unwrap_or_default().to_owned());
                 shadowtls.push(parse_shadowtls_inbound(value)?);
             }
             Some("naive") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Naive));
                 naive.push(parse_naive_inbound(value)?);
             }
             Some("mieru") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Mieru));
+                mieru_tags.push(value["tag"].as_str().unwrap_or_default().to_owned());
                 mieru.push(parse_mieru_inbound(value)?);
             }
             Some("shadowquic") => {
+                raw_kinds.push((value.clone(), RawInboundKind::ShadowQuic));
                 shadowquic.push(parse_shadowquic_inbound(value)?);
             }
             Some("masque") => {
+                raw_kinds.push((value.clone(), RawInboundKind::Masque));
                 masque.push(parse_masque_inbound(value)?);
             }
             Some(other) => match crate::retired::named(other) {
@@ -3709,6 +4133,12 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
             .chain(tun.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(hysteria.iter_mut().map(|inbound| &mut inbound.tag))
             .chain(wireguard.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(tuic.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(shadowquic.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(anytls_tags.iter_mut())
+            .chain(shadowtls_tags.iter_mut())
+            .chain(naive.iter_mut().map(|inbound| &mut inbound.tag))
+            .chain(mieru_tags.iter_mut())
             .chain(masque.iter_mut().map(|inbound| &mut inbound.config.tag)),
         &std::collections::HashSet::new(),
     )?;
@@ -3724,6 +4154,13 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         &local,
         &dokodemo,
         &tun,
+        &tuic,
+        &shadowquic,
+        &anytls_tags,
+        &shadowtls_tags,
+        &naive,
+        &mieru_tags,
+        &masque,
     )?;
     let metrics_listen = resolve_metrics_listen(profile.metrics.as_ref())?;
     let compiled_policy = compile_policy(profile.policy.as_ref())?;
@@ -3737,6 +4174,13 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         ensure!(hysteria.is_empty(), "Hysteria requires native routing");
         ensure!(wireguard.is_empty(), "WireGuard requires native routing");
         ensure!(tun.is_empty(), "TUN requires native routing");
+        ensure!(tuic.is_empty(), "TUIC requires native routing");
+        ensure!(shadowquic.is_empty(), "ShadowQUIC requires native routing");
+        ensure!(anytls.is_empty(), "AnyTLS requires native routing");
+        ensure!(shadowtls.is_empty(), "ShadowTLS requires native routing");
+        ensure!(naive.is_empty(), "Naive requires native routing");
+        ensure!(mieru.is_empty(), "Mieru requires native routing");
+        ensure!(masque.is_empty(), "MASQUE requires native routing");
         ensure!(
             reverse_bridges.is_empty() && reverse_portals.is_empty(),
             "reverse proxy requires native routing"
@@ -3776,49 +4220,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         let client_hints = crate::hints::client_enabled(profile.hints.as_ref());
         let hints_cfg = profile.hints.unwrap_or_default();
         let load_sampler = Arc::new(crate::hints::NodeLoadSampler::new(&hints_cfg)?);
-        let proxy_groups = if !profile.proxy_groups.is_empty()
-            || !profile.proxy_providers.is_empty()
-        {
-            let file_providers: Vec<(String, String)> = profile
-                .proxy_providers
-                .iter()
-                .filter(|p| p.kind == crate::proxy_groups::ProxyProviderKind::File)
-                .filter_map(|p| p.path.as_ref().map(|path| (p.name.clone(), path.clone())))
-                .collect();
-            let manager = Arc::new(crate::proxy_groups::ProxyGroupManager::new(
-                profile.proxy_groups,
-                profile.proxy_providers,
-            ));
-            for (name, path) in file_providers {
-                match std::fs::read_to_string(&path) {
-                    Ok(raw) => match crate::proxy_groups::parse_subscription(&raw) {
-                        Ok(nodes) => {
-                            if let Err(err) = manager.update_provider_nodes(&name, nodes) {
-                                crate::log::warn(
-                                    "app/router",
-                                    &format!("proxy provider {name:?} update failed: {err}"),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            crate::log::warn(
-                                "app/router",
-                                &format!("proxy provider {name:?} parse failed ({path}): {err}"),
-                            );
-                        }
-                    },
-                    Err(err) => {
-                        crate::log::warn(
-                            "app/router",
-                            &format!("proxy provider {name:?} read failed ({path}): {err}"),
-                        );
-                    }
-                }
-            }
-            Some(manager)
-        } else {
-            None
-        };
+        let proxy_groups = build_proxy_groups(profile.proxy_groups, profile.proxy_providers);
         let mut router = Router::new_with_proxy_groups(
             routing,
             outbounds,
@@ -3877,10 +4279,13 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         config.io_uring = profile.io_uring;
         config.probe_defense = profile.probe_defense;
         config.anytls = anytls;
+        config.anytls_tags = anytls_tags;
         config.tuic = tuic;
         config.shadowtls = shadowtls;
+        config.shadowtls_tags = shadowtls_tags;
         config.naive = naive;
         config.mieru = mieru;
+        config.mieru_tags = mieru_tags;
         config.shadowquic = shadowquic;
         config.masque = masque;
         config.metrics_listen = metrics_listen;
@@ -3987,11 +4392,12 @@ impl StreamSettings {
         let all_loopback = addresses
             .iter()
             .all(|address| address.port() == 0 || address.ip().is_loopback());
-        // Xray lower-cases network and security, lets `method` replace `network`,
+        // Xray lower-cases network and security, lets non-empty `method` replace `network`,
         // and reads only the settings block of the chosen network.
         let network = self
             .method
             .as_deref()
+            .filter(|s| !s.is_empty())
             .or(self.network.as_deref())
             .unwrap_or("raw")
             .to_ascii_lowercase();
@@ -4056,8 +4462,12 @@ impl StreamSettings {
                     let mut tls_settings = self.take_tls_settings()?;
                     tls_settings.ktls |= self.sockopt.ktls;
                     self.sockopt.ktls |= tls_settings.ktls;
-                    let tls = tls_settings.compile()?;
-                    Ok(Transport::HttpUpgradeTls { tls, settings })
+                    let resolved = tls_settings.compile_resolved()?;
+                    register_ech_for_acceptor(&resolved.acceptor, resolved.ech);
+                    Ok(Transport::HttpUpgradeTls {
+                        tls: resolved.acceptor,
+                        settings,
+                    })
                 }
                 _ => bail!("unsupported HTTPUpgrade security"),
             };
@@ -4109,8 +4519,12 @@ impl StreamSettings {
                 let mut tls_settings = self.take_tls_settings()?;
                 tls_settings.ktls |= self.sockopt.ktls;
                 self.sockopt.ktls |= tls_settings.ktls;
-                let tls = tls_settings.compile()?;
-                Ok(Transport::WebSocketTls { tls, settings })
+                let resolved = tls_settings.compile_resolved()?;
+                register_ech_for_acceptor(&resolved.acceptor, resolved.ech);
+                Ok(Transport::WebSocketTls {
+                    tls: resolved.acceptor,
+                    settings,
+                })
             }
             ("grpc", "" | "none") => {
                 ensure!(
@@ -4224,8 +4638,10 @@ impl StreamSettings {
                 }
                 tls.ktls |= self.sockopt.ktls;
                 self.sockopt.ktls |= tls.ktls;
+                let resolved = tls.compile_resolved()?;
+                register_ech_for_acceptor(&resolved.acceptor, resolved.ech);
                 Ok(Transport::Tls {
-                    tls: tls.compile()?,
+                    tls: resolved.acceptor,
                     xhttp,
                     grpc,
                 })
@@ -4593,12 +5009,48 @@ fn reject_unsupported_inbound_stream_security(
     Ok(())
 }
 
+fn parse_single_port(value: &serde_json::Value, protocol: &str) -> Result<u16> {
+    let port = match value {
+        serde_json::Value::Number(n) => {
+            let p = n
+                .as_u64()
+                .with_context(|| format!("{protocol} inbound: invalid port {value}"))?;
+            u16::try_from(p)
+                .with_context(|| format!("{protocol} inbound: port out of range: {p}"))?
+        }
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            ensure!(!s.is_empty(), "{protocol} inbound: port must not be empty");
+            s.parse::<u16>()
+                .with_context(|| format!("{protocol} inbound: invalid port {s:?}"))?
+        }
+        other => bail!("{protocol} inbound: expected integer or string port, got {other}"),
+    };
+    ensure!(
+        port != 0,
+        "{protocol} inbound: port must be between 1 and 65535"
+    );
+    Ok(port)
+}
+
+fn normalize_string_port(obj: &mut serde_json::Value, protocol: &str) -> Result<()> {
+    if let Some(map) = obj.as_object_mut()
+        && let Some(port_val) = map.get("port")
+        && port_val.is_string()
+    {
+        let port = parse_single_port(port_val, protocol)?;
+        map.insert("port".to_owned(), serde_json::Value::from(port));
+    }
+    Ok(())
+}
+
 fn parse_anytls_inbound(value: serde_json::Value) -> Result<crate::anytls::AnyTlsInboundConfig> {
     reject_unsupported_inbound_stream_security("anytls", &value)?;
-    let settings = value
+    let mut settings = value
         .get("settings")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    normalize_string_port(&mut settings, "anytls")?;
     let mut cfg: crate::anytls::AnyTlsInboundConfig =
         serde_json::from_value(settings).context("invalid anytls inbound settings")?;
     if cfg.listen.is_none() {
@@ -4607,32 +5059,40 @@ fn parse_anytls_inbound(value: serde_json::Value) -> Result<crate::anytls::AnyTl
             .and_then(|v| v.as_str())
             .map(str::to_owned);
     }
-    if cfg.port == 0 {
-        cfg.port = value
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(0);
+    if cfg.port == 0
+        && let Some(port_val) = value.get("port")
+    {
+        cfg.port = parse_single_port(port_val, "anytls")?;
     }
+    ensure!(cfg.port != 0, "anytls inbound requires a non-zero port");
     Ok(cfg)
 }
 
 fn parse_tuic_inbound(value: serde_json::Value) -> Result<crate::tuic::TuicInbound> {
-    let cfg: crate::tuic::TuicInboundConfig = if let Some(settings) = value.get("settings") {
+    let top_tag = value
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let mut cfg: crate::tuic::TuicInboundConfig = if let Some(settings) = value.get("settings") {
         serde_json::from_value(settings.clone()).context("invalid tuic inbound settings")?
     } else {
         serde_json::from_value(value).context("invalid tuic inbound configuration")?
     };
+    if cfg.tag.is_empty() && !top_tag.is_empty() {
+        cfg.tag = top_tag;
+    }
     crate::tuic::TuicInbound::new(cfg)
 }
 
 fn parse_shadowtls_inbound(
     value: serde_json::Value,
 ) -> Result<crate::shadowtls::ShadowTlsInboundConfig> {
-    let settings = value
+    let mut settings = value
         .get("settings")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    normalize_string_port(&mut settings, "shadowtls")?;
     let mut cfg: crate::shadowtls::ShadowTlsInboundConfig =
         serde_json::from_value(settings).context("invalid shadowtls inbound settings")?;
     if cfg.listen.is_none() {
@@ -4641,22 +5101,22 @@ fn parse_shadowtls_inbound(
             .and_then(|v| v.as_str())
             .map(str::to_owned);
     }
-    if cfg.port == 0 {
-        cfg.port = value
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(0);
+    if cfg.port == 0
+        && let Some(port_val) = value.get("port")
+    {
+        cfg.port = parse_single_port(port_val, "shadowtls")?;
     }
+    ensure!(cfg.port != 0, "shadowtls inbound requires a non-zero port");
     Ok(cfg)
 }
 
 fn parse_naive_inbound(value: serde_json::Value) -> Result<crate::naive::NaiveInboundConfig> {
     reject_unsupported_inbound_stream_security("naive", &value)?;
-    let settings = value
+    let mut settings = value
         .get("settings")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    normalize_string_port(&mut settings, "naive")?;
     let mut cfg: crate::naive::NaiveInboundConfig =
         serde_json::from_value(settings).context("invalid naive inbound settings")?;
     if cfg.users.is_empty() && !cfg.allow_anonymous {
@@ -4676,21 +5136,21 @@ fn parse_naive_inbound(value: serde_json::Value) -> Result<crate::naive::NaiveIn
             .and_then(|v| v.as_str())
             .map(str::to_owned);
     }
-    if cfg.port == 0 {
-        cfg.port = value
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(0);
+    if cfg.port == 0
+        && let Some(port_val) = value.get("port")
+    {
+        cfg.port = parse_single_port(port_val, "naive")?;
     }
+    ensure!(cfg.port != 0, "naive inbound requires a non-zero port");
     Ok(cfg)
 }
 
 fn parse_mieru_inbound(value: serde_json::Value) -> Result<crate::mieru::MieruInboundConfig> {
-    let settings = value
+    let mut settings = value
         .get("settings")
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    normalize_string_port(&mut settings, "mieru")?;
     let mut cfg: crate::mieru::MieruInboundConfig =
         serde_json::from_value(settings).context("invalid mieru inbound settings")?;
     if cfg.listen.is_none() {
@@ -4699,36 +5159,64 @@ fn parse_mieru_inbound(value: serde_json::Value) -> Result<crate::mieru::MieruIn
             .and_then(|v| v.as_str())
             .map(str::to_owned);
     }
-    if cfg.port == 0 {
-        cfg.port = value
-            .get("port")
-            .and_then(|v| v.as_u64())
-            .and_then(|p| u16::try_from(p).ok())
-            .unwrap_or(0);
+    if cfg.port == 0
+        && let Some(port_val) = value.get("port")
+    {
+        cfg.port = parse_single_port(port_val, "mieru")?;
     }
+    ensure!(cfg.port != 0, "mieru inbound requires a non-zero port");
     Ok(cfg)
 }
 
 fn parse_shadowquic_inbound(
     value: serde_json::Value,
 ) -> Result<crate::shadowquic::ShadowQuicInbound> {
-    let cfg: crate::shadowquic::ShadowQuicInboundConfig = if let Some(settings) =
+    let top_tag = value
+        .get("tag")
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let mut cfg: crate::shadowquic::ShadowQuicInboundConfig = if let Some(settings) =
         value.get("settings")
     {
         serde_json::from_value(settings.clone()).context("invalid shadowquic inbound settings")?
     } else {
         serde_json::from_value(value).context("invalid shadowquic inbound configuration")?
     };
+    if cfg.tag.is_empty() && !top_tag.is_empty() {
+        cfg.tag = top_tag;
+    }
     crate::shadowquic::ShadowQuicInbound::new(cfg)
 }
 
 fn parse_masque_inbound(value: serde_json::Value) -> Result<crate::masque::MasqueInbound> {
-    let mut cfg: crate::masque::MasqueInboundConfig = if let Some(settings) = value.get("settings")
-    {
-        serde_json::from_value(settings.clone()).context("invalid masque inbound settings")?
+    let mut raw = if let Some(settings) = value.get("settings") {
+        let mut s = settings.clone();
+        if let Some(obj) = s.as_object_mut() {
+            if !obj.contains_key("listen")
+                && let Some(listen) = value.get("listen")
+            {
+                obj.insert("listen".to_owned(), listen.clone());
+            }
+            if !obj.contains_key("port")
+                && let Some(port) = value.get("port")
+            {
+                obj.insert("port".to_owned(), port.clone());
+            }
+            if !obj.contains_key("tag")
+                && let Some(tag) = value.get("tag")
+            {
+                obj.insert("tag".to_owned(), tag.clone());
+            }
+        }
+        s
     } else {
-        serde_json::from_value(value.clone()).context("invalid masque inbound configuration")?
+        value.clone()
     };
+    normalize_string_port(&mut raw, "masque")?;
+    let mut cfg: crate::masque::MasqueInboundConfig =
+        serde_json::from_value(raw).context("invalid masque inbound configuration")?;
+    ensure!(cfg.port != 0, "masque inbound requires a non-zero port");
     if cfg.tag.is_empty()
         && let Some(tag) = value.get("tag").and_then(|v| v.as_str())
     {
@@ -4745,16 +5233,6 @@ fn assemble(
     companion: Option<Child>,
 ) -> Config {
     let cert_reloader = Arc::new(crate::cert_reload::CertReloader::new());
-    for inbound in &inbounds {
-        match &inbound.transport {
-            Transport::Tls { tls, .. }
-            | Transport::WebSocketTls { tls, .. }
-            | Transport::HttpUpgradeTls { tls, .. } => {
-                cert_reloader.register(tls);
-            }
-            _ => {}
-        }
-    }
     let state = State {
         ss2022: RwLock::new(
             shadowsocks
@@ -4795,10 +5273,13 @@ fn assemble(
         hysteria: Vec::new(),
         wireguard: Vec::new(),
         anytls: Vec::new(),
+        anytls_tags: Vec::new(),
         tuic: Vec::new(),
         shadowtls: Vec::new(),
+        shadowtls_tags: Vec::new(),
         naive: Vec::new(),
         mieru: Vec::new(),
+        mieru_tags: Vec::new(),
         shadowquic: Vec::new(),
         masque: Vec::new(),
         local: Vec::new(),
@@ -6140,5 +6621,413 @@ mod sockopt_null_tests {
                 .0,
             "node-2"
         );
+    }
+
+    fn make_self_signed_inline_cert(cn: &str) -> (Vec<String>, Vec<String>) {
+        let mut params = rcgen::CertificateParams::new(vec![cn.to_owned()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        (
+            cert.pem().lines().map(str::to_owned).collect(),
+            key.serialize_pem().lines().map(str::to_owned).collect(),
+        )
+    }
+
+    fn make_ech_server_keys_b64(public_name: &str) -> String {
+        use aws_lc_rs::agreement::{PrivateKey, X25519};
+        let sk = [0x42u8; 32];
+        let priv_key = PrivateKey::from_private_key(&X25519, &sk).unwrap();
+        let pk_bytes = priv_key.compute_public_key().unwrap();
+        let pk = pk_bytes.as_ref();
+
+        let mut contents = Vec::new();
+        contents.push(7u8); // config_id
+        contents.extend_from_slice(&0x0020u16.to_be_bytes()); // KEM_X25519_HKDF_SHA256
+        contents.extend_from_slice(&(pk.len() as u16).to_be_bytes());
+        contents.extend_from_slice(pk);
+        contents.extend_from_slice(&4u16.to_be_bytes()); // 1 cipher suite
+        contents.extend_from_slice(&0x0001u16.to_be_bytes()); // HKDF-SHA256
+        contents.extend_from_slice(&0x0001u16.to_be_bytes()); // AES-128-GCM
+        contents.push(64);
+        contents.push(public_name.len() as u8);
+        contents.extend_from_slice(public_name.as_bytes());
+        contents.extend_from_slice(&0u16.to_be_bytes());
+
+        let mut ech_cfg = Vec::with_capacity(4 + contents.len());
+        ech_cfg.extend_from_slice(&0xfe0du16.to_be_bytes()); // ECH_VERSION
+        ech_cfg.extend_from_slice(&(contents.len() as u16).to_be_bytes());
+        ech_cfg.extend_from_slice(&contents);
+
+        let mut bundle = Vec::new();
+        bundle.extend_from_slice(&(sk.len() as u16).to_be_bytes());
+        bundle.extend_from_slice(&sk);
+        bundle.extend_from_slice(&(ech_cfg.len() as u16).to_be_bytes());
+        bundle.extend_from_slice(&ech_cfg);
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bundle)
+    }
+
+    #[tokio::test]
+    async fn crit1_transport_ech_preserved_across_tls_transports() {
+        let (cert, key) = make_self_signed_inline_cert("ech.example.test");
+        let ech_keys = make_ech_server_keys_b64("public.example.test");
+
+        for (idx, (network, extra)) in [
+            ("tcp", serde_json::json!({})),
+            ("ws", serde_json::json!({"wsSettings": {"path": "/ws"}})),
+            (
+                "httpupgrade",
+                serde_json::json!({"httpupgradeSettings": {"path": "/hu"}}),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut stream = serde_json::json!({
+                "network": network,
+                "security": "tls",
+                "tlsSettings": {
+                    "certificates": [{
+                        "certificate": cert,
+                        "key": key,
+                    }],
+                    "echServerKeys": ech_keys,
+                }
+            });
+            if let Some(obj) = extra.as_object() {
+                for (k, v) in obj {
+                    stream[k] = v.clone();
+                }
+            }
+            let profile = serde_json::json!({
+                "inbounds": [{
+                    "tag": format!("ech-{idx}"),
+                    "listen": "127.0.0.1",
+                    "port": 18500 + idx as u16,
+                    "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": stream,
+                }],
+                "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+            });
+            let loaded = load_json(&profile.to_string()).await.unwrap();
+            let ech = loaded.inbounds[0]
+                .transport
+                .ech()
+                .expect("server-side ECH config must be preserved on TLS transport");
+            assert_eq!(ech.public_name(), "public.example.test");
+            match &loaded.inbounds[0].transport {
+                Transport::Tls { tls, .. }
+                | Transport::WebSocketTls { tls, .. }
+                | Transport::HttpUpgradeTls { tls, .. } => {
+                    assert!(ech_for_acceptor(tls).is_some());
+                }
+                other => panic!("unexpected transport {}", other.label()),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn high19_newer_inbound_parsers_string_ports_zero_rejection_and_tag_inheritance() {
+        let (cert, key) = make_self_signed_inline_cert("quic.example.test");
+        let uuid = "11111111-2222-3333-4444-555555555555";
+
+        // String port "8443" accepted on anytls, shadowtls, naive, mieru, masque.
+        let profile = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "anytls-in",
+                    "listen": "127.0.0.1",
+                    "port": "18601",
+                    "protocol": "anytls",
+                    "settings": {"users": [{"name": "u1", "password": "pw"}]}
+                },
+                {
+                    "tag": "stls-in",
+                    "listen": "127.0.0.1",
+                    "port": "18602",
+                    "protocol": "shadowtls",
+                    "settings": {
+                        "users": [{"name": "u1", "password": "pw"}],
+                        "handshake": {"server": "example.com", "port": 443}
+                    }
+                },
+                {
+                    "tag": "naive-in",
+                    "listen": "127.0.0.1",
+                    "port": "18603",
+                    "protocol": "naive",
+                    "settings": {"users": [{"username": "u1", "password": "pw"}]}
+                },
+                {
+                    "tag": "mieru-in",
+                    "listen": "127.0.0.1",
+                    "port": "18604",
+                    "protocol": "mieru",
+                    "settings": {"users": [{"name": "u1", "password": "pw"}]}
+                },
+                {
+                    "tag": "tuic-top-tag",
+                    "protocol": "tuic",
+                    "settings": {
+                        "addresses": ["127.0.0.1:18605"],
+                        "users": [{"uuid": uuid, "password": "pw"}],
+                        "certificates": [{"certificate": cert, "key": key}]
+                    }
+                },
+                {
+                    "tag": "sq-top-tag",
+                    "protocol": "shadowquic",
+                    "settings": {
+                        "addresses": ["127.0.0.1:18606"],
+                        "users": [{"username": "u1", "password": "pw"}],
+                        "certificates": [{"certificate": cert, "key": key}]
+                    }
+                },
+                {
+                    "tag": "masque-top",
+                    "listen": "127.0.0.1",
+                    "port": "18607",
+                    "protocol": "masque",
+                    "settings": {"mode": "udp"}
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let loaded = load_json(&profile.to_string()).await.unwrap();
+        assert_eq!(loaded.anytls[0].port, 18601);
+        assert_eq!(loaded.anytls_tags[0], "anytls-in");
+        assert_eq!(loaded.shadowtls[0].port, 18602);
+        assert_eq!(loaded.shadowtls_tags[0], "stls-in");
+        assert_eq!(loaded.naive[0].port, 18603);
+        assert_eq!(loaded.naive[0].tag, "naive-in");
+        assert_eq!(loaded.mieru[0].port, 18604);
+        assert_eq!(loaded.mieru_tags[0], "mieru-in");
+        assert_eq!(loaded.tuic[0].tag, "tuic-top-tag");
+        assert_eq!(loaded.shadowquic[0].tag, "sq-top-tag");
+        assert_eq!(loaded.masque[0].config.tag, "masque-top");
+        assert_eq!(loaded.masque[0].config.listen, "127.0.0.1");
+        assert_eq!(loaded.masque[0].config.port, 18607);
+
+        // Missing or zero port rejected on anytls, shadowtls, naive, mieru, masque.
+        for (proto, settings) in [
+            (
+                "anytls",
+                serde_json::json!({"users": [{"name": "u1", "password": "pw"}]}),
+            ),
+            (
+                "shadowtls",
+                serde_json::json!({
+                    "users": [{"name": "u1", "password": "pw"}],
+                    "handshake": {"server": "example.com", "port": 443}
+                }),
+            ),
+            (
+                "naive",
+                serde_json::json!({"users": [{"username": "u1", "password": "pw"}]}),
+            ),
+            (
+                "mieru",
+                serde_json::json!({"users": [{"name": "u1", "password": "pw"}]}),
+            ),
+            ("masque", serde_json::json!({"mode": "udp"})),
+        ] {
+            for bad_port in [serde_json::json!(0), serde_json::Value::Null] {
+                let mut entry = serde_json::json!({
+                    "tag": "bad",
+                    "listen": "127.0.0.1",
+                    "protocol": proto,
+                    "settings": settings,
+                });
+                if !bad_port.is_null() {
+                    entry["port"] = bad_port;
+                }
+                let p = serde_json::json!({
+                    "inbounds": [entry],
+                    "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+                });
+                assert!(
+                    load_json(&p.to_string()).await.is_err(),
+                    "{proto} must reject missing/zero port"
+                );
+            }
+        }
+
+        // compile_h3 rejects allowInsecure: true.
+        let h3_insecure = serde_json::json!({
+            "inbounds": [{
+                "tag": "h3-bad",
+                "listen": "127.0.0.1",
+                "port": 18608,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "network": "xhttp",
+                    "security": "tls",
+                    "xhttpSettings": {"path": "/h3"},
+                    "tlsSettings": {
+                        "allowInsecure": true,
+                        "alpn": ["h3"],
+                        "certificates": [{"certificate": cert, "key": key}]
+                    }
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(
+            load_json(&h3_insecure.to_string()).await.is_err(),
+            "HTTP/3 inbound TLS must reject allowInsecure: true"
+        );
+    }
+
+    #[tokio::test]
+    async fn med8_empty_method_does_not_override_ws_and_overlap_validation() {
+        let profile = serde_json::json!({
+            "inbounds": [{
+                "tag": "ws-in",
+                "listen": "127.0.0.1",
+                "port": 18610,
+                "protocol": "vless",
+                "settings": {"decryption": "none", "clients": []},
+                "streamSettings": {
+                    "method": "",
+                    "network": "ws",
+                    "security": "none",
+                    "wsSettings": {"path": "/ws"}
+                }
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let loaded = load_json(&profile.to_string()).await.unwrap();
+        assert_eq!(loaded.inbounds[0].transport.label(), "ws");
+
+        // Wildcard 0.0.0.0:P vs specific 127.0.0.1:P rejected in parse_vless_inbound.
+        let overlap = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "v1", "listen": "0.0.0.0", "port": 18611, "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []}
+                },
+                {
+                    "tag": "v2", "listen": "127.0.0.1", "port": 18611, "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []}
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&overlap.to_string()).await.is_err());
+
+        // Duplicate Unix socket path rejected in parse_vless_inbound.
+        let dup_unix = serde_json::json!({
+            "inbounds": [
+                {
+                    "tag": "u1", "listen": "/tmp/xrust-dup-test.sock", "port": 0, "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {"network": "ws", "security": "none", "wsSettings": {"path": "/a"}}
+                },
+                {
+                    "tag": "u2", "listen": "/tmp/xrust-dup-test.sock", "port": 0, "protocol": "vless",
+                    "settings": {"decryption": "none", "clients": []},
+                    "streamSettings": {"network": "ws", "security": "none", "wsSettings": {"path": "/b"}}
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&dup_unix.to_string()).await.is_err());
+
+        // Invalid enabled autoRedirect and ioUring rejected during load & reload parse.
+        let bad_redirect = serde_json::json!({
+            "autoRedirect": {"enabled": true, "tproxyPort": 0},
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&bad_redirect.to_string()).await.is_err());
+        assert!(parse_reload_parts(bad_redirect).is_err());
+
+        let bad_uring = serde_json::json!({
+            "ioUring": {"enabled": true, "ring_entries": 3},
+            "inbounds": [],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        assert!(load_json(&bad_uring.to_string()).await.is_err());
+        assert!(parse_reload_parts(bad_uring).is_err());
+    }
+
+    #[test]
+    fn crit2_high1_high6_high7_reload_config_preserves_new_protocols_and_subsystems() {
+        let (cert, key) = make_self_signed_inline_cert("reload.example.test");
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let profile = serde_json::json!({
+            "autoRedirect": {"enabled": true, "tproxyPort": 12345},
+            "probeDefense": {"enabled": false, "maxFailures": 7},
+            "proxyGroups": [{
+                "name": "G1",
+                "type": "select",
+                "proxies": ["direct"]
+            }],
+            "inbounds": [
+                {
+                    "tag": "anytls-r", "listen": "127.0.0.1", "port": 18621, "protocol": "anytls",
+                    "settings": {"users": [{"name": "u", "password": "pw"}]}
+                },
+                {
+                    "tag": "stls-r", "listen": "127.0.0.1", "port": 18622, "protocol": "shadowtls",
+                    "settings": {
+                        "users": [{"name": "u", "password": "pw"}],
+                        "handshake": {"server": "example.com", "port": 443}
+                    }
+                },
+                {
+                    "tag": "naive-r", "listen": "127.0.0.1", "port": 18623, "protocol": "naive",
+                    "settings": {"users": [{"username": "u", "password": "pw"}]}
+                },
+                {
+                    "tag": "mieru-r", "listen": "127.0.0.1", "port": 18624, "protocol": "mieru",
+                    "settings": {"users": [{"name": "u", "password": "pw"}]}
+                },
+                {
+                    "tag": "tuic-r", "protocol": "tuic",
+                    "settings": {
+                        "addresses": ["127.0.0.1:18625"],
+                        "users": [{"uuid": uuid, "password": "pw"}],
+                        "certificates": [{"certificate": cert, "key": key}]
+                    }
+                },
+                {
+                    "tag": "sq-r", "protocol": "shadowquic",
+                    "settings": {
+                        "addresses": ["127.0.0.1:18626"],
+                        "users": [{"username": "u", "password": "pw"}],
+                        "certificates": [{"certificate": cert, "key": key}]
+                    }
+                }
+            ],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}]
+        });
+        let parsed = parse_reload_parts(profile).unwrap();
+        assert_eq!(parsed.anytls.len(), 1);
+        assert_eq!(parsed.shadowtls.len(), 1);
+        assert_eq!(parsed.naive.len(), 1);
+        assert_eq!(parsed.mieru.len(), 1);
+        assert_eq!(parsed.tuic.len(), 1);
+        assert_eq!(parsed.shadowquic.len(), 1);
+        assert!(parsed.inbound_views.contains_key("anytls-r"));
+        assert!(parsed.inbound_views.contains_key("tuic-r"));
+        assert!(parsed.inbound_views.contains_key("sq-r"));
+        assert!(
+            parsed
+                .proxy_groups
+                .as_ref()
+                .is_some_and(|pg| pg.contains_group("G1"))
+        );
+        assert_eq!(
+            parsed.auto_redirect.as_ref().map(|a| a.tproxy_port),
+            Some(12345)
+        );
+        assert!(!parsed.probe_defense.enabled);
+        assert_eq!(parsed.probe_defense.max_failures, 7);
     }
 }
