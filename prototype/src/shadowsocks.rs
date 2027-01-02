@@ -104,6 +104,9 @@ pub struct Inbound {
     /// The configured method/cipher string, used to decide whether API-added
     /// users still have usable credentials after a reload.
     pub(crate) method: String,
+    /// Default legacy cipher configured at inbound level, used when dynamic
+    /// accounts request `cipher_type == 0` ("use inbound cipher").
+    default_cipher: Option<Cipher>,
     /// Every listener, in ascending port order.
     pub addresses: Vec<SocketAddr>,
     pub users: Arc<Users>,
@@ -249,7 +252,7 @@ pub struct Account {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, prost::Enumeration)]
 #[repr(i32)]
-enum Cipher {
+pub enum Cipher {
     Aes128Gcm = 5,
     Aes256Gcm = 6,
     Chacha20Poly1305 = 7,
@@ -257,7 +260,7 @@ enum Cipher {
 }
 
 impl Cipher {
-    fn parse_method(name: &str) -> Option<Self> {
+    pub fn parse_method(name: &str) -> Option<Self> {
         match name.to_ascii_lowercase().as_str() {
             "aes-128-gcm" | "aead_aes_128_gcm" => Some(Self::Aes128Gcm),
             "aes-256-gcm" | "aead_aes_256_gcm" => Some(Self::Aes256Gcm),
@@ -377,10 +380,25 @@ impl Client {
     }
 
     pub fn from_account(email: String, account: Account) -> Result<Self> {
+        Self::from_account_with_default(email, account, None)
+    }
+
+    pub fn from_account_with_default(
+        email: String,
+        account: Account,
+        default_cipher: Option<Cipher>,
+    ) -> Result<Self> {
         // Remnanode's batch API uses 0 to request the inbound cipher.
         let cipher = match account.cipher_type {
-            0 | 7 => Cipher::Chacha20Poly1305,
+            0 => match default_cipher {
+                Some(
+                    c @ (Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm | Cipher::XChacha20Poly1305),
+                ) => c,
+                Some(_) => anyhow::bail!("unsupported Shadowsocks cipher"),
+                None => Cipher::Chacha20Poly1305,
+            },
             6 => Cipher::Aes256Gcm,
+            7 => Cipher::Chacha20Poly1305,
             8 => Cipher::XChacha20Poly1305,
             // aes-128-gcm uses a 16 byte salt; the wire code here reads 32.
             _ => anyhow::bail!("unsupported Shadowsocks cipher"),
@@ -409,7 +427,10 @@ impl Client {
         use subtle::ConstantTimeEq;
         match (&self.psk, &other.psk) {
             (Some((a, _)), Some((b, _))) => a.ct_eq(b).into(),
-            _ => self.master.ct_eq(&other.master).into(),
+            (None, None) => {
+                self.cipher == other.cipher && bool::from(self.master.ct_eq(&other.master))
+            }
+            (Some(_), None) | (None, Some(_)) => false,
         }
     }
 }
@@ -689,7 +710,12 @@ impl Inbound {
                     client
                 }
                 None => {
-                    let cipher = Cipher::parse_method(&config.method)
+                    let effective_method = if config.method.is_empty() {
+                        method_name.as_str()
+                    } else {
+                        config.method.as_str()
+                    };
+                    let cipher = Cipher::parse_method(effective_method)
                         .filter(|c| {
                             matches!(
                                 c,
@@ -699,13 +725,14 @@ impl Inbound {
                             )
                         })
                         .context("unsupported Shadowsocks client cipher")?;
-                    Client::from_account(
+                    Client::from_account_with_default(
                         config.email,
                         Account {
                             password: config.password,
                             cipher_type: cipher as i32,
                             iv_check: true,
                         },
+                        Some(cipher),
                     )?
                 }
             };
@@ -737,6 +764,16 @@ impl Inbound {
                 "duplicate Shadowsocks user ID"
             );
         }
+        let default_cipher = if method.is_none() {
+            Cipher::parse_method(&method_name).filter(|c| {
+                matches!(
+                    c,
+                    Cipher::Chacha20Poly1305 | Cipher::Aes256Gcm | Cipher::XChacha20Poly1305
+                )
+            })
+        } else {
+            None
+        };
         let listen =
             crate::config::listen_ip(profile.listen.as_deref(), IpAddr::V4(Ipv4Addr::UNSPECIFIED))?;
         let addresses = profile
@@ -750,6 +787,7 @@ impl Inbound {
         Ok(Self {
             tag: profile.tag,
             method: method_name,
+            default_cipher,
             addresses,
             socket_options,
             users: Arc::new(RwLock::new(users.into())),
@@ -766,6 +804,17 @@ impl Inbound {
             auth_budget: Mutex::new(AuthBudget::default()),
             legacy_snapshot: Mutex::new(LegacySnapshot::default()),
         })
+    }
+
+    /// Returns the inbound's configured default legacy cipher, if any.
+    pub fn default_legacy_cipher(&self) -> Option<Cipher> {
+        self.default_cipher
+    }
+
+    /// Constructs a legacy Shadowsocks [`Client`] from an API [`Account`],
+    /// resolving `cipher_type == 0` against this inbound's configured cipher.
+    pub fn client_from_account(&self, email: String, account: Account) -> Result<Client> {
+        Client::from_account_with_default(email, account, self.default_cipher)
     }
 
     pub(crate) fn bind_key(&self) -> BindKey {
@@ -815,6 +864,11 @@ impl Inbound {
 #[derive(Default)]
 struct SaltShard {
     seen: HashSet<([u8; 16], Salt)>,
+    /// FIFO eviction queue for non-expiring salts (legacy AEAD TCP has no
+    /// timestamp, so entries MUST NOT expire on a 120s TTL).
+    fifo: VecDeque<([u8; 16], Salt)>,
+    /// Time-ordered expiry queue for TTL-expiring salts (SS2022 TCP, whose
+    /// ±30s timestamp bounds replay validity).
     expiry: VecDeque<(Instant, ([u8; 16], Salt))>,
 }
 
@@ -831,19 +885,37 @@ impl SaltShard {
         }
     }
 
-    fn accept(&mut self, key_scope: [u8; 16], salt: Salt) -> Result<()> {
-        let now = Instant::now();
+    fn accept_at(
+        &mut self,
+        key_scope: [u8; 16],
+        salt: Salt,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) -> Result<()> {
         self.prune(now);
         let entry = (key_scope, salt);
         ensure!(self.seen.insert(entry), "duplicate Shadowsocks salt");
         // A full cache forgets its oldest salts rather than refusing new ones.
         while self.seen.len() > MAX_SALTS_PER_SHARD {
-            let Some((_, oldest)) = self.expiry.pop_front() else {
+            let evicted = if ttl.is_some() {
+                self.expiry
+                    .pop_front()
+                    .map(|(_, e)| e)
+                    .or_else(|| self.fifo.pop_front())
+            } else {
+                self.fifo
+                    .pop_front()
+                    .or_else(|| self.expiry.pop_front().map(|(_, e)| e))
+            };
+            let Some(oldest) = evicted else {
                 break;
             };
             self.seen.remove(&oldest);
         }
-        self.expiry.push_back((now + UDP_IDLE, entry));
+        match ttl {
+            Some(ttl) => self.expiry.push_back((now + ttl, entry)),
+            None => self.fifo.push_back(entry),
+        }
         Ok(())
     }
 }
@@ -877,11 +949,21 @@ impl Salts {
         }
     }
 
-    fn accept(&self, key_scope: [u8; 16], salt: Salt) -> Result<()> {
+    fn accept_at(
+        &self,
+        key_scope: [u8; 16],
+        salt: Salt,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) -> Result<()> {
         self.shards[salt_shard(&salt)]
             .lock()
             .unwrap()
-            .accept(key_scope, salt)
+            .accept_at(key_scope, salt, ttl, now)
+    }
+
+    fn accept(&self, key_scope: [u8; 16], salt: Salt, ttl: Option<Duration>) -> Result<()> {
+        self.accept_at(key_scope, salt, ttl, Instant::now())
     }
 
     #[cfg(test)]
@@ -1480,7 +1562,9 @@ fn authenticate_into(
         anyhow::bail!("Shadowsocks authentication failed");
     };
     if replay {
-        inbound.salts.accept(client.salt_scope, salt)?;
+        // Legacy AEAD TCP has no timestamp, so retain salts by capacity without
+        // time-based TTL expiry.
+        inbound.salts.accept(client.salt_scope, salt, None)?;
     }
     Ok((client, key, key_len, plain_len))
 }
@@ -2806,7 +2890,11 @@ async fn accept_modern(
     let (target, rel_range) =
         ss2022::parse_request_body_evp_range(&key, &mut wire.0[prefix_len..body_end])?;
     // Only an authentic request may take a place in the replay cache.
-    inbound.salts.accept(client.salt_scope, salt)?;
+    // SS2022 TCP validates a ±30s timestamp, so expiring salts after UDP_IDLE
+    // (120s) is safe and bounds memory.
+    inbound
+        .salts
+        .accept(client.salt_scope, salt, Some(UDP_IDLE))?;
     let payload_range = if rel_range.is_empty() {
         0..0
     } else {
@@ -2956,7 +3044,11 @@ async fn serve_udp(
             unsafe {
                 scratch.set_len(plain_len);
             }
-            let fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
+            if known.len() >= MAX_UDP_SESSIONS && !known.contains_key(&peer) {
+                sessions.retain(|_, uplink| !uplink.is_closed());
+                known.retain(|p, (id, _)| sessions.contains_key(&(*p, *id)));
+            }
+            let mut fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
             if fits {
                 known.insert(peer, (client.id, None));
             }
@@ -2968,7 +3060,12 @@ async fn serve_udp(
                 sessions.remove(&key);
             }
             if sessions.len() >= MAX_UDP_SESSIONS && !sessions.contains_key(&key) {
-                continue;
+                sessions.retain(|_, uplink| !uplink.is_closed());
+                known.retain(|p, (id, _)| sessions.contains_key(&(*p, *id)));
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    continue;
+                }
+                fits = known.len() < MAX_UDP_SESSIONS || known.contains_key(&peer);
             }
             let sender = sessions.entry(key).or_insert_with(|| {
                 let (uplink, input, activity, direct) = Uplink::new();
@@ -3340,7 +3437,10 @@ async fn serve_modern_udp(
                 }
                 sessions.remove(&key);
                 if sessions.len() >= MAX_UDP_SESSIONS {
-                    continue;
+                    sessions.retain(|_, session| !session.sender.is_closed());
+                    if sessions.len() >= MAX_UDP_SESSIONS {
+                        continue;
+                    }
                 }
                 let Ok(owner) = inbound.client_by_id(user_id) else {
                     continue;
@@ -3510,7 +3610,10 @@ async fn serve_modern_udp(
             let key = (user_id, id);
             sessions.remove(&key);
             if sessions.len() >= MAX_UDP_SESSIONS {
-                continue;
+                sessions.retain(|_, session| !session.sender.is_closed());
+                if sessions.len() >= MAX_UDP_SESSIONS {
+                    continue;
+                }
             }
             let Ok(owner) = inbound.client_by_id(user_id) else {
                 continue;
@@ -3740,6 +3843,8 @@ struct RemoteUdpSession {
     packet: AtomicU64,
     tx_key: Option<ss2022::EvpAead>,
     rx_key: Mutex<Option<(u64, Arc<ss2022::EvpAead>)>>,
+    /// Per-`server_session_id` sliding replay windows for client UDP RX.
+    rx_windows: Mutex<Vec<(u64, ss2022::Window)>>,
 }
 
 /// The client side: a Shadowsocks server used as an outbound.
@@ -3927,9 +4032,10 @@ impl Remote {
     /// Decrypts a datagram from the server in place, returning the payload slice.
     pub(crate) fn open_datagram_in_place<'a>(&self, packet: &'a mut [u8]) -> Result<&'a [u8]> {
         if let Some(keys) = &self.modern {
-            return keys.open_datagram_in_place_with_cache(
+            return keys.open_datagram_in_place_with_replay(
                 self.session.id,
                 &self.session.rx_key,
+                Some(&self.session.rx_windows),
                 packet,
             );
         }
@@ -3976,6 +4082,7 @@ fn new_session(modern: Option<&Keys>) -> Arc<RemoteUdpSession> {
         packet: AtomicU64::new(0),
         tx_key,
         rx_key: Mutex::new(None),
+        rx_windows: Mutex::new(Vec::new()),
     })
 }
 
@@ -4765,16 +4872,16 @@ mod audit_fix_tests {
             salt
         };
         for n in 0..MAX_SALTS_PER_SHARD + 5 {
-            salts.accept([0; 16], salt(n)).unwrap();
+            salts.accept([0; 16], salt(n), None).unwrap();
         }
         assert_eq!(salts.len(), MAX_SALTS_PER_SHARD);
         // The newest are still remembered, the oldest are gone.
         assert!(
             salts
-                .accept([0; 16], salt(MAX_SALTS_PER_SHARD + 4))
+                .accept([0; 16], salt(MAX_SALTS_PER_SHARD + 4), None)
                 .is_err()
         );
-        assert!(salts.accept([0; 16], salt(0)).is_ok());
+        assert!(salts.accept([0; 16], salt(0), None).is_ok());
 
         // Distinct `salt[..8]` values distribute across multiple shards.
         let mut touched = HashSet::new();
@@ -5056,6 +5163,7 @@ mod audit_fix_tests {
         let inbound = Inbound {
             tag: "ss".into(),
             method: METHOD.to_owned(),
+            default_cipher: Some(Cipher::Chacha20Poly1305),
             addresses: Vec::new(),
             users: Arc::new(RwLock::new(users.into())),
             sniffing: Sniffing::default(),
@@ -5111,6 +5219,7 @@ mod audit_fix_tests {
         let inbound = Inbound {
             tag: "ss".into(),
             method: METHOD.to_owned(),
+            default_cipher: Some(Cipher::Chacha20Poly1305),
             addresses: Vec::new(),
             users: Arc::new(RwLock::new(users.into())),
             sniffing: Sniffing::default(),
@@ -6025,6 +6134,204 @@ mod relay_tests {
             0,
             "flush must return wire buffer to SS_WIRE_POOL"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_tcp_salt_is_still_rejected_as_replay_after_udp_idle() {
+        let salts = Salts::default();
+        let t0 = Instant::now();
+        let legacy_salt = [0x42u8; SALT_SIZE];
+        let modern_salt = [0x43u8; SALT_SIZE];
+
+        salts.accept_at([1; 16], legacy_salt, None, t0).unwrap();
+        salts
+            .accept_at([2; 16], modern_salt, Some(UDP_IDLE), t0)
+            .unwrap();
+
+        // Advance well past UDP_IDLE (120s) and prune.
+        let after_idle = t0 + UDP_IDLE + Duration::from_secs(60);
+        salts.prune(after_idle);
+
+        // Legacy AEAD TCP salt MUST still be rejected as a replay.
+        assert!(
+            salts
+                .accept_at([1; 16], legacy_salt, None, after_idle)
+                .is_err(),
+            "legacy AEAD TCP salt must not expire after UDP_IDLE"
+        );
+        // SS2022 TCP salt (protected by ±30s timestamp) expires cleanly after UDP_IDLE.
+        assert!(
+            salts
+                .accept_at([2; 16], modern_salt, Some(UDP_IDLE), after_idle)
+                .is_ok(),
+            "SS2022 TCP salt should expire after UDP_IDLE"
+        );
+    }
+
+    #[test]
+    fn inbound_parse_inherits_settings_method_and_from_account_with_default_resolves_zero() {
+        // Legacy multi-client inbound where per-client `method` is omitted/empty.
+        let inbound = Inbound::parse(serde_json::json!({
+            "protocol": "shadowsocks",
+            "tag": "ss-aes",
+            "port": 8388,
+            "settings": {
+                "method": "aes-256-gcm",
+                "network": "tcp,udp",
+                "clients": [
+                    { "email": "inherit@test", "password": "pw1" },
+                    { "email": "override@test", "password": "pw2", "method": "xchacha20-ietf-poly1305" }
+                ]
+            }
+        }))
+        .unwrap();
+        assert_eq!(inbound.default_legacy_cipher(), Some(Cipher::Aes256Gcm));
+        let users = inbound.users.read().unwrap();
+        let inherited = users
+            .values()
+            .find(|c| c.user.email == "inherit@test")
+            .unwrap();
+        assert_eq!(inherited.cipher, Cipher::Aes256Gcm);
+        let overridden = users
+            .values()
+            .find(|c| c.user.email == "override@test")
+            .unwrap();
+        assert_eq!(overridden.cipher, Cipher::XChacha20Poly1305);
+
+        // `cipher_type == 0` resolves to the inbound's default cipher via
+        // `from_account_with_default` / `Inbound::client_from_account`.
+        let dyn_user = inbound
+            .client_from_account(
+                "dyn@test".into(),
+                Account {
+                    password: "pw3".into(),
+                    cipher_type: 0,
+                    iv_check: true,
+                },
+            )
+            .unwrap();
+        assert_eq!(dyn_user.cipher, Cipher::Aes256Gcm);
+
+        let xchacha_user = Client::from_account_with_default(
+            "x@test".into(),
+            Account {
+                password: "pw4".into(),
+                cipher_type: 0,
+                iv_check: true,
+            },
+            Some(Cipher::XChacha20Poly1305),
+        )
+        .unwrap();
+        assert_eq!(xchacha_user.cipher, Cipher::XChacha20Poly1305);
+
+        // Explicit `cipher_type` still overrides `default_cipher`.
+        let explicit_user = Client::from_account_with_default(
+            "e@test".into(),
+            Account {
+                password: "pw5".into(),
+                cipher_type: Cipher::Chacha20Poly1305 as i32,
+                iv_check: true,
+            },
+            Some(Cipher::Aes256Gcm),
+        )
+        .unwrap();
+        assert_eq!(explicit_user.cipher, Cipher::Chacha20Poly1305);
+
+        // Unsupported default cipher (Aes128Gcm) is rejected for cipher_type == 0.
+        assert!(
+            Client::from_account_with_default(
+                "bad@test".into(),
+                Account {
+                    password: "pw6".into(),
+                    cipher_type: 0,
+                    iv_check: true,
+                },
+                Some(Cipher::Aes128Gcm),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn client_same_key_checks_legacy_cipher_and_rejects_mixed_modes() {
+        let a_chacha = Client::with_cipher(
+            Uuid::new_v4(),
+            "u@test".into(),
+            "shared-pass".into(),
+            Cipher::Chacha20Poly1305,
+        )
+        .unwrap();
+        let b_chacha = Client::with_cipher(
+            Uuid::new_v4(),
+            "u@test".into(),
+            "shared-pass".into(),
+            Cipher::Chacha20Poly1305,
+        )
+        .unwrap();
+        let a_aes = Client::with_cipher(
+            Uuid::new_v4(),
+            "u@test".into(),
+            "shared-pass".into(),
+            Cipher::Aes256Gcm,
+        )
+        .unwrap();
+        let psk = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [7u8; 32]);
+        let modern = Client::modern(Method::Aes256, "u@test".into(), psk).unwrap();
+
+        assert!(a_chacha.same_key(&b_chacha));
+        assert!(
+            !a_chacha.same_key(&a_aes),
+            "different legacy cipher with same password must not be considered same_key"
+        );
+        assert!(!a_chacha.same_key(&modern));
+        assert!(!modern.same_key(&a_chacha));
+        assert!(modern.same_key(&modern));
+    }
+
+    #[test]
+    fn remote_ss2022_udp_rejects_replayed_server_packets_per_server_session() -> Result<()> {
+        for (method_name, key_len) in [
+            ("2022-blake3-aes-256-gcm", 32),
+            ("2022-blake3-chacha20-poly1305", 32),
+        ] {
+            let method = Method::parse(method_name).unwrap();
+            let psk = vec![0x51u8; key_len];
+            let psk_b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &psk);
+            let remote = Remote::parse(serde_json::json!({
+                "address": "192.0.2.1",
+                "port": 8388,
+                "method": method_name,
+                "password": psk_b64,
+            }))?
+            .flow();
+            let target = Target::socket("1.1.1.1:53".parse().unwrap());
+            let replies_a = ss2022::Replies::new(method, &psk, remote.session.id)?;
+            let replies_b = ss2022::Replies::new(method, &psk, remote.session.id)?;
+
+            let pkt_a0 = replies_a.seal(&target, b"a0")?;
+            let pkt_a1 = replies_a.seal(&target, b"a1")?;
+            let pkt_b0 = replies_b.seal(&target, b"b0")?;
+
+            // Out-of-order delivery works; duplicate replay is rejected per server_session_id.
+            assert_eq!(remote.open_datagram_in_place(&mut pkt_a1.clone())?, b"a1");
+            assert_eq!(remote.open_datagram_in_place(&mut pkt_a0.clone())?, b"a0");
+            assert!(
+                remote.open_datagram_in_place(&mut pkt_a0.clone()).is_err(),
+                "replay of packet 0 in session A must fail ({method_name})"
+            );
+            assert!(
+                remote.open_datagram_in_place(&mut pkt_a1.clone()).is_err(),
+                "replay of packet 1 in session A must fail ({method_name})"
+            );
+
+            // A second server session (e.g. server restart) has its own replay window.
+            assert_eq!(remote.open_datagram_in_place(&mut pkt_b0.clone())?, b"b0");
+            assert!(
+                remote.open_datagram_in_place(&mut pkt_b0.clone()).is_err(),
+                "replay of packet 0 in session B must fail ({method_name})"
+            );
+        }
         Ok(())
     }
 }

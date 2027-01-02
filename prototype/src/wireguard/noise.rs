@@ -701,6 +701,9 @@ pub struct PeerCrypto {
     pub last_rx: Option<Instant>,
     /// Last time a non-empty data packet was sent or received (drives timer rekeys).
     last_data: Option<Instant>,
+    /// Timestamp of the first outgoing data packet since the last authenticated RX packet
+    /// (drives the 15s `KEEPALIVE_TIMEOUT + REKEY_TIMEOUT` dead-peer re-handshake trigger).
+    unanswered_tx_since: Option<Instant>,
     pub keepalive: Option<Duration>,
 }
 
@@ -747,6 +750,7 @@ impl PeerCrypto {
             last_tx: None,
             last_rx: None,
             last_data: None,
+            unanswered_tx_since: None,
             keepalive,
         })
     }
@@ -798,6 +802,11 @@ impl PeerCrypto {
         self.current.as_ref().is_some_and(|s| !s.is_expired(now))
     }
 
+    pub fn unanswered_tx_timed_out(&self, now: Instant) -> bool {
+        self.unanswered_tx_since
+            .is_some_and(|t| now.saturating_duration_since(t) >= KEEPALIVE_TIMEOUT + REKEY_TIMEOUT)
+    }
+
     pub fn needs_handshake(&self, now: Instant) -> bool {
         if self.attempt_expired(now) {
             return false;
@@ -809,7 +818,7 @@ impl PeerCrypto {
         }
         match &self.current {
             None => true,
-            Some(s) => s.is_expired(now) || s.needs_rekey(now),
+            Some(s) => s.is_expired(now) || s.needs_rekey(now) || self.unanswered_tx_timed_out(now),
         }
     }
 
@@ -819,6 +828,9 @@ impl PeerCrypto {
         let Some(s) = &self.current else {
             return false;
         };
+        if self.unanswered_tx_timed_out(now) {
+            return true;
+        }
         if !s.needs_rekey(now) {
             return false;
         }
@@ -949,6 +961,7 @@ impl PeerCrypto {
         self.current = Some(session);
         self.pending = None;
         self.attempt_started = None;
+        self.unanswered_tx_since = None;
         self.last_rx = Some(now);
         self.last_tx = Some(now);
         Ok((local_index, keepalive))
@@ -1029,6 +1042,7 @@ impl PeerCrypto {
         let session = Session::new(local_index, parsed.sender_index, t_send, t_recv, false)?;
         self.next = Some(session);
         let now = Instant::now();
+        self.unanswered_tx_since = None;
         self.last_rx = Some(now);
         self.last_tx = Some(now);
         Ok((resp, local_index))
@@ -1049,6 +1063,7 @@ impl PeerCrypto {
         self.last_tx = Some(now);
         if !ip_packet.is_empty() {
             self.last_data = Some(now);
+            self.unanswered_tx_since.get_or_insert(now);
         }
         Ok(())
     }
@@ -1070,6 +1085,7 @@ impl PeerCrypto {
         self.last_tx = Some(now);
         if ip_len > 0 {
             self.last_data = Some(now);
+            self.unanswered_tx_since.get_or_insert(now);
         }
         Ok(total_len)
     }
@@ -1125,6 +1141,8 @@ impl PeerCrypto {
         } else {
             bail!("unknown WireGuard receiver_index {receiver_index}");
         };
+        // Any authenticated transport packet (data or keepalive) proves peer liveness.
+        self.unanswered_tx_since = None;
         // Only data packets arm the passive keepalive; empty keepalives must not
         // (otherwise two idle peers ping-pong keepalives forever).
         if res.is_some() {

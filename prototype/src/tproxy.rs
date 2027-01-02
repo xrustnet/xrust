@@ -213,10 +213,19 @@ impl NftablesRedirect {
         self.applied
     }
 
+    fn table_family(&self) -> &'static str {
+        if self.config.enable_ipv6 {
+            "inet"
+        } else {
+            "ip"
+        }
+    }
+
     /// Generates an idempotent `nft -f -` ruleset for the configured mode.
     pub fn render_ruleset(&self) -> String {
         let cfg = &self.config;
         let table = &cfg.table_name;
+        let family = self.table_family();
         let cidrs = cfg.effective_bypass_cidrs();
         let v4_cidrs: Vec<String> = cidrs
             .iter()
@@ -230,9 +239,9 @@ impl NftablesRedirect {
             .collect();
 
         let mut out = String::new();
-        out.push_str(&format!("table inet {table}\n"));
-        out.push_str(&format!("flush table inet {table}\n"));
-        out.push_str(&format!("table inet {table} {{\n"));
+        out.push_str(&format!("table {family} {table}\n"));
+        out.push_str(&format!("flush table {family} {table}\n"));
+        out.push_str(&format!("table {family} {table} {{\n"));
 
         if !v4_cidrs.is_empty() {
             out.push_str("    set bypass_v4 {\n");
@@ -261,9 +270,33 @@ impl NftablesRedirect {
             let quoted: Vec<String> = cfg.interfaces.iter().map(|i| format!("\"{i}\"")).collect();
             format!("iifname {{ {} }} ", quoted.join(", "))
         };
+        let need_lo_mark_rule =
+            !cfg.interfaces.is_empty() && !cfg.interfaces.iter().any(|i| i == "lo");
+
+        let emit_tproxy_rules =
+            |out: &mut String, prefix: &str, match_expr: &str, port: u16, set_mark: bool| {
+                let verdict = if set_mark {
+                    format!("meta mark set 0x{:x} accept", cfg.fwmark)
+                } else {
+                    "accept".to_owned()
+                };
+                if cfg.enable_ipv6 {
+                    out.push_str(&format!(
+                        "        {prefix}{match_expr} tproxy ip to :{port} {verdict}\n"
+                    ));
+                    out.push_str(&format!(
+                        "        {prefix}{match_expr} tproxy ip6 to :{port} {verdict}\n"
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "        {prefix}{match_expr} tproxy to :{port} {verdict}\n"
+                    ));
+                }
+            };
 
         match cfg.mode {
             RedirectMode::Tproxy => {
+                let lo_mark_prefix = format!("iifname \"lo\" meta mark 0x{:x} ", cfg.fwmark);
                 // Prerouting chain for TPROXY.
                 out.push_str("    chain prerouting {\n");
                 out.push_str(
@@ -276,10 +309,22 @@ impl NftablesRedirect {
                     ));
                 }
                 if let Some(dns_port) = cfg.dns_hijack_port {
-                    out.push_str(&format!(
-                        "        {iif_prefix}meta l4proto {{ tcp, udp }} th dport 53 tproxy to :{dns_port} meta mark set 0x{:x} accept\n",
-                        cfg.fwmark
-                    ));
+                    emit_tproxy_rules(
+                        &mut out,
+                        &iif_prefix,
+                        "meta l4proto { tcp, udp } th dport 53",
+                        dns_port,
+                        true,
+                    );
+                    if need_lo_mark_rule {
+                        emit_tproxy_rules(
+                            &mut out,
+                            &lo_mark_prefix,
+                            "meta l4proto { tcp, udp } th dport 53",
+                            dns_port,
+                            false,
+                        );
+                    }
                 }
                 if !v4_cidrs.is_empty() {
                     out.push_str("        ip daddr @bypass_v4 return\n");
@@ -292,15 +337,10 @@ impl NftablesRedirect {
                 } else {
                     "tcp"
                 };
-                out.push_str(&format!(
-                    "        {iif_prefix}meta l4proto {l4} tproxy ip to :{} meta mark set 0x{:x} accept\n",
-                    cfg.tproxy_port, cfg.fwmark
-                ));
-                if cfg.enable_ipv6 {
-                    out.push_str(&format!(
-                        "        {iif_prefix}meta l4proto {l4} tproxy ip6 to :{} meta mark set 0x{:x} accept\n",
-                        cfg.tproxy_port, cfg.fwmark
-                    ));
+                let l4_match = format!("meta l4proto {l4}");
+                emit_tproxy_rules(&mut out, &iif_prefix, &l4_match, cfg.tproxy_port, true);
+                if need_lo_mark_rule {
+                    emit_tproxy_rules(&mut out, &lo_mark_prefix, &l4_match, cfg.tproxy_port, false);
                 }
                 out.push_str("    }\n\n");
 
@@ -397,85 +437,210 @@ impl NftablesRedirect {
 
     /// Generates an `nft` script that deletes the managed table.
     pub fn render_cleanup_ruleset(&self) -> String {
-        format!("delete table inet {}\n", self.config.table_name)
+        format!(
+            "delete table {} {}\n",
+            self.table_family(),
+            self.config.table_name
+        )
     }
 
     /// Returns the `ip` policy-routing commands required for TPROXY mode.
     /// Returns an empty list for [`RedirectMode::Redirect`].
     pub fn render_ip_rules(&self, remove: bool) -> Vec<Vec<String>> {
+        self.plan_ip_steps()
+            .into_iter()
+            .map(|step| if remove { step.rollback } else { step.apply })
+            .collect()
+    }
+
+    fn plan_ip_steps(&self) -> Vec<IpRuleStep> {
         if self.config.mode != RedirectMode::Tproxy {
             return Vec::new();
         }
-        let op = if remove { "del" } else { "add" };
-        let route_op = if remove { "del" } else { "replace" };
         let fwmark = format!("0x{:x}", self.config.fwmark);
         let table = self.config.route_table.to_string();
 
-        let mut cmds = vec![
-            vec![
+        let v4_rule_del = vec![
+            "ip".into(),
+            "-4".into(),
+            "rule".into(),
+            "del".into(),
+            "fwmark".into(),
+            fwmark.clone(),
+            "lookup".into(),
+            table.clone(),
+        ];
+        let mut steps = vec![
+            IpRuleStep {
+                pre_clean: Some(v4_rule_del.clone()),
+                apply: vec![
+                    "ip".into(),
+                    "-4".into(),
+                    "rule".into(),
+                    "add".into(),
+                    "fwmark".into(),
+                    fwmark.clone(),
+                    "lookup".into(),
+                    table.clone(),
+                ],
+                rollback: v4_rule_del,
+            },
+            IpRuleStep {
+                pre_clean: None,
+                apply: vec![
+                    "ip".into(),
+                    "-4".into(),
+                    "route".into(),
+                    "replace".into(),
+                    "local".into(),
+                    "0.0.0.0/0".into(),
+                    "dev".into(),
+                    "lo".into(),
+                    "table".into(),
+                    table.clone(),
+                ],
+                rollback: vec![
+                    "ip".into(),
+                    "-4".into(),
+                    "route".into(),
+                    "del".into(),
+                    "local".into(),
+                    "0.0.0.0/0".into(),
+                    "dev".into(),
+                    "lo".into(),
+                    "table".into(),
+                    table.clone(),
+                ],
+            },
+        ];
+        if self.config.enable_ipv6 {
+            let v6_rule_del = vec![
                 "ip".into(),
-                "-4".into(),
+                "-6".into(),
                 "rule".into(),
-                op.into(),
+                "del".into(),
                 "fwmark".into(),
                 fwmark.clone(),
                 "lookup".into(),
                 table.clone(),
-            ],
-            vec![
-                "ip".into(),
-                "-4".into(),
-                "route".into(),
-                route_op.into(),
-                "local".into(),
-                "0.0.0.0/0".into(),
-                "dev".into(),
-                "lo".into(),
-                "table".into(),
-                table.clone(),
-            ],
-        ];
-        if self.config.enable_ipv6 {
-            cmds.push(vec![
-                "ip".into(),
-                "-6".into(),
-                "rule".into(),
-                op.into(),
-                "fwmark".into(),
-                fwmark,
-                "lookup".into(),
-                table.clone(),
-            ]);
-            cmds.push(vec![
-                "ip".into(),
-                "-6".into(),
-                "route".into(),
-                route_op.into(),
-                "local".into(),
-                "::/0".into(),
-                "dev".into(),
-                "lo".into(),
-                "table".into(),
-                table,
-            ]);
+            ];
+            steps.push(IpRuleStep {
+                pre_clean: Some(v6_rule_del.clone()),
+                apply: vec![
+                    "ip".into(),
+                    "-6".into(),
+                    "rule".into(),
+                    "add".into(),
+                    "fwmark".into(),
+                    fwmark,
+                    "lookup".into(),
+                    table.clone(),
+                ],
+                rollback: v6_rule_del,
+            });
+            steps.push(IpRuleStep {
+                pre_clean: None,
+                apply: vec![
+                    "ip".into(),
+                    "-6".into(),
+                    "route".into(),
+                    "replace".into(),
+                    "local".into(),
+                    "::/0".into(),
+                    "dev".into(),
+                    "lo".into(),
+                    "table".into(),
+                    table.clone(),
+                ],
+                rollback: vec![
+                    "ip".into(),
+                    "-6".into(),
+                    "route".into(),
+                    "del".into(),
+                    "local".into(),
+                    "::/0".into(),
+                    "dev".into(),
+                    "lo".into(),
+                    "table".into(),
+                    table,
+                ],
+            });
         }
-        cmds
+        steps
+    }
+
+    /// Executes policy-routing and `nftables` installation with stale-rule
+    /// deduplication and reverse-order rollback on any partial failure.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn apply_with<F, N>(&mut self, mut run_ip: F, mut run_nft: N) -> Result<()>
+    where
+        F: FnMut(&[String]) -> Result<()>,
+        N: FnMut(&str) -> Result<()>,
+    {
+        if !self.config.enabled {
+            return Ok(());
+        }
+        self.config.validate()?;
+        let steps = self.plan_ip_steps();
+        let mut applied_rollbacks: Vec<Vec<String>> = Vec::with_capacity(steps.len());
+        for step in steps {
+            if let Some(clean_cmd) = &step.pre_clean {
+                // Purge any stale duplicate `ip rule` entries left behind by a prior crash.
+                for _ in 0..MAX_STALE_RULE_DELETES {
+                    if run_ip(clean_cmd).is_err() {
+                        break;
+                    }
+                }
+            }
+            if let Err(err) = run_ip(&step.apply) {
+                for rb in applied_rollbacks.into_iter().rev() {
+                    let _ = run_ip(&rb);
+                }
+                return Err(err);
+            }
+            applied_rollbacks.push(step.rollback);
+        }
+        let ruleset = self.render_ruleset();
+        if let Err(err) = run_nft(&ruleset) {
+            for rb in applied_rollbacks.into_iter().rev() {
+                let _ = run_ip(&rb);
+            }
+            return Err(err);
+        }
+        self.applied = true;
+        Ok(())
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn cleanup_with<F, N>(&mut self, mut run_ip: F, mut run_nft: N) -> Result<()>
+    where
+        F: FnMut(&[String]) -> Result<()>,
+        N: FnMut(&str) -> Result<()>,
+    {
+        if !self.applied {
+            return Ok(());
+        }
+        let cleanup_script = self.render_cleanup_ruleset();
+        let nft_res = run_nft(&cleanup_script);
+        for step in self.plan_ip_steps().into_iter().rev() {
+            if step.pre_clean.is_some() {
+                for _ in 0..MAX_STALE_RULE_DELETES {
+                    if run_ip(&step.rollback).is_err() {
+                        break;
+                    }
+                }
+            } else {
+                let _ = run_ip(&step.rollback);
+            }
+        }
+        self.applied = false;
+        nft_res
     }
 
     /// Applies the `nftables` ruleset and (in TPROXY mode) Linux policy routes.
     #[cfg(target_os = "linux")]
     pub fn apply(&mut self) -> Result<()> {
-        if !self.config.enabled {
-            return Ok(());
-        }
-        self.config.validate()?;
-        for cmd in self.render_ip_rules(false) {
-            run_command_checked(&cmd)?;
-        }
-        let ruleset = self.render_ruleset();
-        run_nft_stdin(&ruleset)?;
-        self.applied = true;
-        Ok(())
+        self.apply_with(run_command_checked, run_nft_stdin)
     }
 
     /// Non-Linux stub for [`Self::apply`].
@@ -490,16 +655,7 @@ impl NftablesRedirect {
     /// Removes the `nftables` table and policy routes if previously applied.
     #[cfg(target_os = "linux")]
     pub fn cleanup(&mut self) -> Result<()> {
-        if !self.applied {
-            return Ok(());
-        }
-        let cleanup_script = self.render_cleanup_ruleset();
-        let nft_res = run_nft_stdin(&cleanup_script);
-        for cmd in self.render_ip_rules(true) {
-            let _ = run_command_checked(&cmd);
-        }
-        self.applied = false;
-        nft_res
+        self.cleanup_with(run_command_checked, run_nft_stdin)
     }
 
     /// Non-Linux stub for [`Self::cleanup`].
@@ -508,6 +664,15 @@ impl NftablesRedirect {
         self.applied = false;
         Ok(())
     }
+}
+
+const MAX_STALE_RULE_DELETES: usize = 64;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct IpRuleStep {
+    pre_clean: Option<Vec<String>>,
+    apply: Vec<String>,
+    rollback: Vec<String>,
 }
 
 impl Drop for NftablesRedirect {
@@ -680,6 +845,7 @@ pub fn bind_tproxy_tcp_listener_with_options(
 ) -> Result<TcpListener> {
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_reuse_address(true)?;
+    let _ = sock.set_tcp_nodelay(true);
     if addr.is_ipv6() {
         sock.set_only_v6(v6only)?;
     }
@@ -710,6 +876,17 @@ pub fn bind_tproxy_udp_socket(
     v6only: bool,
     mark: Option<u32>,
 ) -> Result<UdpSocket> {
+    bind_tproxy_udp_socket_with_options(addr, v6only, mark, None)
+}
+
+/// Binds a UDP socket configured with `IP_TRANSPARENT`, `IP_RECVORIGDSTADDR`,
+/// optional `SO_MARK`, and optional inbound `SocketOptions`.
+pub fn bind_tproxy_udp_socket_with_options(
+    addr: SocketAddr,
+    v6only: bool,
+    mark: Option<u32>,
+    options: Option<&crate::config::SocketOptions>,
+) -> Result<UdpSocket> {
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     if addr.is_ipv6() {
@@ -722,6 +899,9 @@ pub fn bind_tproxy_udp_socket(
         set_ip_transparent(&sock, false)?;
         set_recv_orig_dst_addr(&sock, false)?;
     }
+    if let Some(opts) = options {
+        crate::address::apply_udp_socket_options(&sock, opts)?;
+    }
     if let Some(m) = mark
         && m != 0
     {
@@ -730,6 +910,36 @@ pub fn bind_tproxy_udp_socket(
     sock.set_nonblocking(true)?;
     sock.bind(&addr.into())
         .with_context(|| format!("bind TPROXY UDP socket on {addr}"))?;
+    Ok(UdpSocket::from_std(sock.into())?)
+}
+
+/// Binds a transparent UDP reply socket to `orig_dst` (setting `IP_TRANSPARENT`
+/// / `IPV6_TRANSPARENT`, `SO_REUSEADDR`, and optional outbound bypass `SO_MARK`)
+/// so TPROXY UDP replies originate from the client's original destination.
+pub fn bind_tproxy_udp_reply_socket(orig_dst: SocketAddr, mark: Option<u32>) -> Result<UdpSocket> {
+    let orig_dst = SocketAddr::new(orig_dst.ip().to_canonical(), orig_dst.port());
+    let sock = Socket::new(
+        Domain::for_address(orig_dst),
+        Type::DGRAM,
+        Some(Protocol::UDP),
+    )?;
+    sock.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    {
+        let _ = sock.set_reuse_port(true);
+    }
+    if orig_dst.is_ipv6() {
+        sock.set_only_v6(true)?;
+    }
+    set_ip_transparent(&sock, orig_dst.is_ipv6())?;
+    if let Some(m) = mark
+        && m != 0
+    {
+        set_so_mark(&sock, m)?;
+    }
+    sock.set_nonblocking(true)?;
+    sock.bind(&orig_dst.into())
+        .with_context(|| format!("bind TPROXY UDP reply socket on {orig_dst}"))?;
     Ok(UdpSocket::from_std(sock.into())?)
 }
 
@@ -846,6 +1056,7 @@ pub fn parse_orig_dst_v4(data: &[u8]) -> Option<SocketAddr> {
 /// - bytes 2..4: `sin6_port` (big-endian)
 /// - bytes 4..8: `sin6_flowinfo`
 /// - bytes 8..24: `sin6_addr` (16 bytes IPv6)
+/// - bytes 24..28: `sin6_scope_id` (optional when buffer is 24 bytes)
 pub fn parse_orig_dst_v6(data: &[u8]) -> Option<SocketAddr> {
     if data.len() < 24 {
         return None;
@@ -857,7 +1068,18 @@ pub fn parse_orig_dst_v6(data: &[u8]) -> Option<SocketAddr> {
     let mut octets = [0u8; 16];
     octets.copy_from_slice(&data[8..24]);
     let ip = Ipv6Addr::from(octets);
-    Some(SocketAddr::V6(SocketAddrV6::new(ip, port, 0, 0)))
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return Some(SocketAddr::V4(SocketAddrV4::new(v4, port)));
+    }
+    let flowinfo = u32::from_ne_bytes([data[4], data[5], data[6], data[7]]);
+    let scope_id = if data.len() >= 28 {
+        u32::from_ne_bytes([data[24], data[25], data[26], data[27]])
+    } else {
+        0
+    };
+    Some(SocketAddr::V6(SocketAddrV6::new(
+        ip, port, flowinfo, scope_id,
+    )))
 }
 
 /// Dispatches an ancillary control message `(cmsg_level, cmsg_type, data)` to
@@ -1550,9 +1772,19 @@ mod tests {
         assert!(script.contains("meta mark 0xff return"));
         assert!(script.contains("meta skuid 0 return"));
         assert!(script.contains("meta skuid 1000 return"));
-        assert!(script.contains("th dport 53 tproxy to :1053 meta mark set 0x1 accept"));
+        assert!(!script.contains(" tproxy to :"));
+        assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } th dport 53 tproxy ip to :1053 meta mark set 0x1 accept"));
+        assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } th dport 53 tproxy ip6 to :1053 meta mark set 0x1 accept"));
+        assert!(script.contains("iifname \"lo\" meta mark 0x1 meta l4proto { tcp, udp } th dport 53 tproxy ip to :1053 accept"));
+        assert!(script.contains("iifname \"lo\" meta mark 0x1 meta l4proto { tcp, udp } th dport 53 tproxy ip6 to :1053 accept"));
         assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } tproxy ip to :12345 meta mark set 0x1 accept"));
-        assert!(script.contains("tproxy ip6 to :12345 meta mark set 0x1 accept"));
+        assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } tproxy ip6 to :12345 meta mark set 0x1 accept"));
+        assert!(script.contains(
+            "iifname \"lo\" meta mark 0x1 meta l4proto { tcp, udp } tproxy ip to :12345 accept"
+        ));
+        assert!(script.contains(
+            "iifname \"lo\" meta mark 0x1 meta l4proto { tcp, udp } tproxy ip6 to :12345 accept"
+        ));
         assert_eq!(
             mgr.render_cleanup_ruleset(),
             "delete table inet xrust_tproxy\n"
@@ -1571,6 +1803,57 @@ mod tests {
     }
 
     #[test]
+    fn renders_ipv4_only_tproxy_ruleset_with_table_ip() {
+        let cfg = AutoRedirectConfig {
+            enabled: true,
+            mode: RedirectMode::Tproxy,
+            tproxy_port: 12345,
+            fwmark: 0x1,
+            route_table: 100,
+            bypass_mark: 0xff,
+            table_name: "xrust_v4".into(),
+            enable_ipv6: false,
+            enable_udp: true,
+            dns_hijack_port: Some(1053),
+            interfaces: vec!["eth0".into()],
+            ..Default::default()
+        };
+        let mgr = NftablesRedirect::new(cfg).unwrap();
+        let script = mgr.render_ruleset();
+
+        assert!(script.starts_with("table ip xrust_v4\nflush table ip xrust_v4\n"));
+        assert!(!script.contains("table inet"));
+        assert!(!script.contains("bypass_v6"));
+        assert!(!script.contains("ip6"));
+        assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } th dport 53 tproxy to :1053 meta mark set 0x1 accept"));
+        assert!(script.contains("iifname \"lo\" meta mark 0x1 meta l4proto { tcp, udp } th dport 53 tproxy to :1053 accept"));
+        assert!(script.contains("iifname { \"eth0\" } meta l4proto { tcp, udp } tproxy to :12345 meta mark set 0x1 accept"));
+        assert!(script.contains(
+            "iifname \"lo\" meta mark 0x1 meta l4proto { tcp, udp } tproxy to :12345 accept"
+        ));
+        assert_eq!(mgr.render_cleanup_ruleset(), "delete table ip xrust_v4\n");
+        assert_eq!(mgr.render_ip_rules(false).len(), 2);
+    }
+
+    #[test]
+    fn renders_tproxy_interfaces_including_lo_without_duplicate_lo_rule() {
+        let cfg = AutoRedirectConfig {
+            enabled: true,
+            mode: RedirectMode::Tproxy,
+            tproxy_port: 12345,
+            enable_ipv6: true,
+            dns_hijack_port: Some(5353),
+            interfaces: vec!["eth0".into(), "lo".into()],
+            ..Default::default()
+        };
+        let mgr = NftablesRedirect::new(cfg).unwrap();
+        let script = mgr.render_ruleset();
+
+        assert!(script.contains("iifname { \"eth0\", \"lo\" }"));
+        assert!(!script.contains("iifname \"lo\" meta mark"));
+    }
+
+    #[test]
     fn renders_redirect_nftables_ruleset() {
         let cfg = AutoRedirectConfig {
             enabled: true,
@@ -1583,11 +1866,191 @@ mod tests {
         let mgr = NftablesRedirect::new(cfg).unwrap();
         let script = mgr.render_ruleset();
 
+        assert!(script.starts_with("table ip xrust_tproxy\nflush table ip xrust_tproxy\n"));
+        assert!(!script.contains("table inet"));
+        assert!(!script.contains("ip6"));
+        assert_eq!(
+            mgr.render_cleanup_ruleset(),
+            "delete table ip xrust_tproxy\n"
+        );
         assert!(script.contains("type nat hook prerouting priority dstnat;"));
         assert!(script.contains("meta l4proto tcp redirect to :12346"));
         assert!(script.contains("th dport 53 redirect to :5353"));
         assert!(!script.contains(" tproxy "));
         assert!(mgr.render_ip_rules(false).is_empty());
+    }
+
+    #[test]
+    fn apply_with_dedups_stale_ip_rules_and_rolls_back_on_partial_failure() {
+        let cfg = AutoRedirectConfig {
+            enabled: true,
+            mode: RedirectMode::Tproxy,
+            enable_ipv6: true,
+            ..Default::default()
+        };
+
+        // 1. Stale IPv4 rules are drained before add; IPv6 rule add fails ->
+        //    only IPv4 route and IPv4 rule are rolled back in reverse order.
+        let mut mgr = NftablesRedirect::new(cfg.clone()).unwrap();
+        let mut log: Vec<Vec<String>> = Vec::new();
+        let mut stale_v4_remaining = 2usize;
+        let err = mgr
+            .apply_with(
+                |cmd| {
+                    log.push(cmd.to_vec());
+                    if cmd[1] == "-4" && cmd[2] == "rule" && cmd[3] == "del" {
+                        if stale_v4_remaining > 0 {
+                            stale_v4_remaining -= 1;
+                            return Ok(());
+                        }
+                        if log.iter().any(|c| c[1] == "-4" && c[3] == "add") {
+                            return Ok(());
+                        }
+                        bail!("no such rule");
+                    }
+                    if cmd[1] == "-6" && cmd[2] == "rule" && cmd[3] == "del" {
+                        bail!("no such rule");
+                    }
+                    if cmd[1] == "-6" && cmd[2] == "rule" && cmd[3] == "add" {
+                        bail!("ipv6 disabled");
+                    }
+                    Ok(())
+                },
+                |_| panic!("nft must not run after ip failure"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("ipv6 disabled"));
+        assert!(!mgr.is_applied());
+        assert_eq!(stale_v4_remaining, 0);
+        // The last two commands must be reverse-order rollback of step 2 then step 1.
+        let n = log.len();
+        assert_eq!(log[n - 2][..4], ["ip", "-4", "route", "del"]);
+        assert_eq!(log[n - 1][..4], ["ip", "-4", "rule", "del"]);
+
+        // 2. All ip steps succeed, nft fails -> all 4 ip steps rolled back in reverse order.
+        let mut mgr = NftablesRedirect::new(cfg.clone()).unwrap();
+        let mut log: Vec<Vec<String>> = Vec::new();
+        let err = mgr
+            .apply_with(
+                |cmd| {
+                    log.push(cmd.to_vec());
+                    if cmd[2] == "rule" && cmd[3] == "del" {
+                        // Fail pre-clean (no stale rules) before any add; succeed during rollback.
+                        if !log.iter().any(|c| c[1] == cmd[1] && c[3] == "add") {
+                            bail!("no such rule");
+                        }
+                    }
+                    Ok(())
+                },
+                |_| bail!("nft syntax error"),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("nft syntax error"));
+        assert!(!mgr.is_applied());
+        let n = log.len();
+        assert_eq!(log[n - 4][..4], ["ip", "-6", "route", "del"]);
+        assert_eq!(log[n - 3][..4], ["ip", "-6", "rule", "del"]);
+        assert_eq!(log[n - 2][..4], ["ip", "-4", "route", "del"]);
+        assert_eq!(log[n - 1][..4], ["ip", "-4", "rule", "del"]);
+
+        // 3. Full success + cleanup_with deletes nft table and removes rules in reverse.
+        let mut mgr = NftablesRedirect::new(cfg).unwrap();
+        let mut nft_scripts = Vec::new();
+        mgr.apply_with(
+            |cmd| {
+                if cmd[2] == "rule" && cmd[3] == "del" {
+                    bail!("no stale rule");
+                }
+                Ok(())
+            },
+            |script| {
+                nft_scripts.push(script.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(mgr.is_applied());
+        let mut cleanup_log: Vec<Vec<String>> = Vec::new();
+        let mut v4_rules = 1usize;
+        let mut v6_rules = 1usize;
+        mgr.cleanup_with(
+            |cmd| {
+                cleanup_log.push(cmd.to_vec());
+                if cmd[1] == "-4" && cmd[2] == "rule" && cmd[3] == "del" {
+                    if v4_rules > 0 {
+                        v4_rules -= 1;
+                        return Ok(());
+                    }
+                    bail!("done");
+                }
+                if cmd[1] == "-6" && cmd[2] == "rule" && cmd[3] == "del" {
+                    if v6_rules > 0 {
+                        v6_rules -= 1;
+                        return Ok(());
+                    }
+                    bail!("done");
+                }
+                Ok(())
+            },
+            |script| {
+                nft_scripts.push(script.to_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!mgr.is_applied());
+        assert_eq!(
+            nft_scripts.last().unwrap(),
+            "delete table inet xrust_tproxy\n"
+        );
+        assert_eq!(cleanup_log[0][..4], ["ip", "-6", "route", "del"]);
+        assert_eq!(cleanup_log[1][..4], ["ip", "-6", "rule", "del"]);
+        assert!(
+            cleanup_log
+                .iter()
+                .any(|c| c[..4] == ["ip", "-4", "route", "del"])
+        );
+        assert!(
+            cleanup_log
+                .iter()
+                .any(|c| c[..4] == ["ip", "-4", "rule", "del"])
+        );
+    }
+
+    #[test]
+    fn parses_orig_dst_v6_canonicalizes_ipv4_mapped_and_preserves_flowinfo_scope() {
+        // IPv4-mapped IPv6 (::ffff:192.0.2.10:5353) canonicalizes to SocketAddr::V4.
+        let mut mapped = [0u8; 28];
+        mapped[2..4].copy_from_slice(&5353u16.to_be_bytes());
+        let mapped_ip: Ipv6Addr = "::ffff:192.0.2.10".parse().unwrap();
+        mapped[8..24].copy_from_slice(&mapped_ip.octets());
+        assert_eq!(
+            parse_orig_dst_v6(&mapped),
+            Some(SocketAddr::V4("192.0.2.10:5353".parse().unwrap()))
+        );
+
+        // Link-local IPv6 with non-zero flowinfo and scope_id (28-byte sockaddr_in6).
+        let mut ll = [0u8; 28];
+        ll[2..4].copy_from_slice(&443u16.to_be_bytes());
+        ll[4..8].copy_from_slice(&0x12345u32.to_ne_bytes());
+        let ll_ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        ll[8..24].copy_from_slice(&ll_ip.octets());
+        ll[24..28].copy_from_slice(&7u32.to_ne_bytes());
+        assert_eq!(
+            parse_orig_dst_v6(&ll),
+            Some(SocketAddr::V6(SocketAddrV6::new(ll_ip, 443, 0x12345, 7)))
+        );
+
+        // 24-byte buffer omits scope_id (defaults to 0) while preserving flowinfo.
+        assert_eq!(
+            parse_orig_dst_v6(&ll[..24]),
+            Some(SocketAddr::V6(SocketAddrV6::new(ll_ip, 443, 0x12345, 0)))
+        );
+
+        // Port 0 is rejected.
+        let mut zero_port = ll;
+        zero_port[2..4].copy_from_slice(&0u16.to_be_bytes());
+        assert_eq!(parse_orig_dst_v6(&zero_port), None);
     }
 
     #[test]

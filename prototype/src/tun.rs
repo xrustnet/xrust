@@ -60,6 +60,41 @@ pub struct Inbound {
     pub max_tcp_sessions: usize,
     pub max_udp_sessions: usize,
     pub sniffing: Sniffing,
+    sniffing_key: String,
+}
+
+#[derive(Default, Deserialize, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SniffingKey {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    dest_override: Vec<String>,
+    #[serde(default, alias = "excludedDomains")]
+    domains_excluded: Vec<String>,
+    #[serde(default)]
+    ips_excluded: Vec<String>,
+    #[serde(default)]
+    route_only: bool,
+    #[serde(default)]
+    metadata_only: bool,
+}
+
+fn resolve_packet_info(explicit: Option<bool>, has_tun_fd: bool, is_apple: bool) -> Result<bool> {
+    let default_pi = is_apple;
+    let packet_info = explicit.unwrap_or(default_pi);
+    if is_apple {
+        ensure!(
+            packet_info || has_tun_fd,
+            "macOS/iOS utun devices created by xrust always include a 4-byte packet-info header; packetInfo cannot be false without tunFd"
+        );
+    } else {
+        ensure!(
+            !packet_info || has_tun_fd,
+            "tun packetInfo requires tunFd (the device xrust creates has no packet-info header)"
+        );
+    }
+    Ok(packet_info)
 }
 
 #[derive(Deserialize)]
@@ -120,6 +155,13 @@ struct Settings {
 
 impl Inbound {
     pub fn parse(value: serde_json::Value) -> Result<Self> {
+        let sniffing_key = match value.get("sniffing") {
+            Some(v) if !v.is_null() => serde_json::from_value::<SniffingKey>(v.clone())
+                .ok()
+                .and_then(|k| serde_json::to_string(&k).ok())
+                .unwrap_or_default(),
+            _ => serde_json::to_string(&SniffingKey::default()).unwrap_or_default(),
+        };
         let profile: Profile =
             serde_json::from_value(value).context("invalid tun inbound configuration")?;
         let settings = profile.settings.unwrap_or_default();
@@ -174,14 +216,11 @@ impl Inbound {
             addresses.push(net);
         }
 
-        let default_pi = cfg!(any(target_os = "macos", target_os = "ios")) && tun_fd.is_some();
-        let packet_info = settings.packet_info.unwrap_or(default_pi);
-        // Without `tunFd` the device is created by xrust with IFF_NO_PI, so a 4-byte
-        // packet-info header would corrupt every packet.
-        ensure!(
-            !packet_info || tun_fd.is_some(),
-            "tun packetInfo requires tunFd (the device xrust creates has no packet-info header)"
-        );
+        let packet_info = resolve_packet_info(
+            settings.packet_info,
+            tun_fd.is_some(),
+            cfg!(any(target_os = "macos", target_os = "ios")),
+        )?;
         // SIOCSIFADDR keeps only one IPv4 address; refuse instead of silently dropping.
         ensure!(
             tun_fd.is_some() || addresses.iter().filter(|a| a.addr().is_ipv4()).count() <= 1,
@@ -237,6 +276,9 @@ impl Inbound {
                     {
                         cfg.interface_name = name.clone();
                     }
+                    if cfg.mtu == 0 {
+                        cfg.mtu = mtu;
+                    }
                     if cfg.inet4_address.is_none() && cfg.inet6_address.is_none() {
                         cfg.inet4_address = addresses.iter().find_map(|net| match net {
                             IpNet::V4(v4) => Some(*v4),
@@ -268,6 +310,7 @@ impl Inbound {
             max_tcp_sessions,
             max_udp_sessions,
             sniffing: profile.sniffing.unwrap_or_default(),
+            sniffing_key,
         })
     }
 
@@ -281,7 +324,7 @@ impl Inbound {
             .and_then(|c| serde_json::to_string(c).ok())
             .unwrap_or_default();
         let fingerprint = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             self.name,
             addresses.join(","),
             self.packet_info,
@@ -289,6 +332,7 @@ impl Inbound {
             self.max_tcp_sessions,
             self.max_udp_sessions,
             auto_route_key,
+            self.sniffing_key,
         );
         (fingerprint, self.mtu, self.tun_fd)
     }
@@ -443,15 +487,19 @@ mod unix {
 
     pub(crate) struct Device {
         io: AsyncFd<OwnedFd>,
+        actual_name: String,
         _claim: Claim,
     }
 
-    fn open_tun_fd(inbound: &Inbound) -> Result<OwnedFd> {
+    fn open_tun_fd(inbound: &Inbound) -> Result<(OwnedFd, String)> {
         if let Some(raw_fd) = inbound.tun_fd {
             ensure!(raw_fd >= 0, "invalid tunFd: {raw_fd}");
             set_nonblocking(raw_fd).context("set O_NONBLOCK on provided tunFd")?;
             // SAFETY: caller transferred ownership of `tunFd` (e.g. Android VpnService.detachFd()).
-            return Ok(unsafe { OwnedFd::from_raw_fd(raw_fd) });
+            return Ok((
+                unsafe { OwnedFd::from_raw_fd(raw_fd) },
+                inbound.name.clone(),
+            ));
         }
 
         #[cfg(target_os = "linux")]
@@ -542,7 +590,7 @@ mod unix {
 
     pub(super) fn prepare(inbound: &Inbound) -> Result<Device> {
         let supplied = inbound.tun_fd.map(Claim::acquire).transpose()?;
-        let fd = open_tun_fd(inbound)?;
+        let (fd, actual_name) = open_tun_fd(inbound)?;
         let claim = match supplied {
             Some(claim) => claim,
             None => Claim::acquire(fd.as_raw_fd())?,
@@ -551,7 +599,11 @@ mod unix {
         let io =
             unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
                 .context("register TUN fd with tokio reactor")?;
-        Ok(Device { io, _claim: claim })
+        Ok(Device {
+            io,
+            actual_name,
+            _claim: claim,
+        })
     }
 
     pub(super) async fn serve_tun(
@@ -623,7 +675,11 @@ mod unix {
             if !cfg.enabled {
                 return None;
             }
-            let mut manager = crate::tun_auto_route::AutoRouteManager::new(cfg.clone());
+            let mut cfg = cfg.clone();
+            if inbound.tun_fd.is_none() {
+                cfg.interface_name = tun.actual_name.clone();
+            }
+            let mut manager = crate::tun_auto_route::AutoRouteManager::new(cfg);
             match manager.apply() {
                 Ok(()) => {
                     crate::inbound_pipeline::log_inbound_event(
@@ -632,7 +688,7 @@ mod unix {
                         None,
                         "tun",
                         crate::log::Level::Info,
-                        &format!("autoRoute applied for interface {}", cfg.interface_name),
+                        &format!("autoRoute applied for interface {}", tun.actual_name),
                     );
                     Some(manager)
                 }
@@ -660,7 +716,7 @@ mod unix {
             crate::log::Level::Info,
             &format!(
                 "ready (name={}, mtu={}, fd_mode={})",
-                inbound.name,
+                tun.actual_name,
                 inbound.mtu,
                 inbound.tun_fd.is_some()
             ),
@@ -1077,6 +1133,33 @@ mod unix {
         }
     }
 
+    /// Defense-in-depth verification after immediate SYN ingress polling: ensures
+    /// the newly added listening socket transitioned out of `Listen` and bound to
+    /// the expected remote source endpoint. Otherwise removes and recycles it.
+    pub(super) fn verify_tun_syn_accepted(
+        handle: SocketHandle,
+        tuple: (SocketAddr, SocketAddr),
+        sockets: &mut SocketSet<'static>,
+        tcp_pool: &mut TcpSocketPool,
+        tcp_bridges: &mut FastIntMap<SocketHandle, ((SocketAddr, SocketAddr), TcpBridge)>,
+        active_tcp_tuples: &mut FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
+        pending_streams: &mut FastIntMap<(SocketAddr, SocketAddr), (WgTcpStream, Instant)>,
+    ) -> bool {
+        let sock = sockets.get::<smoltcp::socket::tcp::Socket>(handle);
+        if sock.state() != smoltcp::socket::tcp::State::Listen
+            && sock.remote_endpoint() == Some(to_smol_endpoint(tuple.0))
+        {
+            return true;
+        }
+        tcp_bridges.remove(&handle);
+        if active_tcp_tuples.get(&tuple) == Some(&handle) {
+            active_tcp_tuples.remove(&tuple);
+        }
+        pending_streams.remove(&tuple);
+        tcp_pool.remove_and_recycle(sockets, handle);
+        false
+    }
+
     /// Processes a single TUN RX packet whose L3 IP header starts at `offset`.
     /// Returns `true` if the packet was handed to `smoltcp` (marking TCP dirty).
     #[allow(clippy::too_many_arguments)]
@@ -1263,7 +1346,7 @@ mod unix {
             }
             // 2. TCP packet: SYN admission or O(dirty) bridge dispatch.
             6 => {
-                let mut syn_inserted = false;
+                let mut syn_inserted: Option<(SocketHandle, (SocketAddr, SocketAddr))> = None;
                 if let Some((src, dst)) = ip.tcp_tuple() {
                     if ip.is_valid_tcp_syn() {
                         if let Some(&h) = active_tcp_tuples.get(&(src, dst)) {
@@ -1291,7 +1374,7 @@ mod unix {
                                 // (see `spawn_established`), like Xray; until then the stream is parked
                                 // here, which also keeps the bridge's channels alive.
                                 pending_streams.insert((src, dst), (stream, now));
-                                syn_inserted = true;
+                                syn_inserted = Some((handle, (src, dst)));
                             } else {
                                 tcp_pool.recycle(tcp_sock);
                             }
@@ -1306,7 +1389,7 @@ mod unix {
                     }
                 }
                 device.push_rx_with_offset(pkt, offset);
-                if syn_inserted {
+                if let Some((handle, tuple)) = syn_inserted {
                     // Process ingress immediately only when a new listening socket was inserted so
                     // the SYN transitions it to SynReceived before any concurrent SYN to the same
                     // dst arrives.
@@ -1316,7 +1399,19 @@ mod unix {
                         iface.poll_ingress_single(syn_now, device, sockets),
                         smoltcp::iface::PollIngressSingleResult::None
                     ) {}
-                    *tcp_timer_due = true;
+                    if verify_tun_syn_accepted(
+                        handle,
+                        tuple,
+                        sockets,
+                        tcp_pool,
+                        tcp_bridges,
+                        active_tcp_tuples,
+                        pending_streams,
+                    ) {
+                        *tcp_timer_due = true;
+                    } else if local_dirty.last() == Some(&handle) {
+                        local_dirty.pop();
+                    }
                 }
                 true
             }
@@ -1445,7 +1540,7 @@ mod unix {
             arr
         }
 
-        pub(super) fn create_tun(inbound: &Inbound) -> Result<OwnedFd> {
+        pub(super) fn create_tun(inbound: &Inbound) -> Result<(OwnedFd, String)> {
             let path = CString::new("/dev/net/tun").unwrap();
             let raw_fd = unsafe {
                 libc::open(
@@ -1480,8 +1575,10 @@ mod unix {
                 String::from_utf8_lossy(&bytes).into_owned()
             };
 
-            configure_interface(&actual_name, inbound.mtu, &inbound.addresses)?;
-            Ok(fd)
+            if inbound.auto_route.as_ref().is_none_or(|c| !c.enabled) {
+                configure_interface(&actual_name, inbound.mtu, &inbound.addresses)?;
+            }
+            Ok((fd, actual_name))
         }
 
         fn configure_interface(name: &str, mtu: u16, addresses: &[IpNet]) -> Result<()> {
@@ -1600,6 +1697,7 @@ mod unix {
         use super::*;
 
         const UTUN_CONTROL_NAME: &str = "com.apple.net.utun_control";
+        const UTUN_OPT_IFNAME: libc::c_int = 2;
 
         /// Parse a macOS `utun` interface name into a `sockaddr_ctl::sc_unit` value:
         /// `"utun"` -> `0` (auto-assign), `"utunN"` -> `N + 1`.
@@ -1620,7 +1718,90 @@ mod unix {
                 .with_context(|| format!("macOS utun unit overflow in {name:?}"))
         }
 
-        pub(super) fn create_tun(inbound: &Inbound) -> Result<OwnedFd> {
+        fn query_utun_ifname(fd: i32, requested: &str) -> Result<String> {
+            let mut buf = [0u8; 32];
+            let mut len = buf.len() as libc::socklen_t;
+            if unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SYSPROTO_CONTROL,
+                    UTUN_OPT_IFNAME,
+                    buf.as_mut_ptr().cast(),
+                    &mut len,
+                )
+            } < 0
+            {
+                return Err(io::Error::last_os_error())
+                    .with_context(|| format!("getsockopt(UTUN_OPT_IFNAME) for {requested:?}"));
+            }
+            let valid_len = (len as usize).min(buf.len());
+            let nul_pos = buf[..valid_len]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(valid_len);
+            let actual = String::from_utf8_lossy(&buf[..nul_pos]).into_owned();
+            ensure!(
+                !actual.is_empty(),
+                "UTUN_OPT_IFNAME returned empty interface name"
+            );
+            Ok(actual)
+        }
+
+        fn run_ifconfig(args: &[String]) -> Result<()> {
+            let output = std::process::Command::new("ifconfig")
+                .args(args)
+                .output()
+                .with_context(|| format!("failed to execute ifconfig {args:?}"))?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                bail!(
+                    "ifconfig {:?} exited with {}: {}",
+                    args,
+                    output.status,
+                    stderr.trim()
+                );
+            }
+            Ok(())
+        }
+
+        fn configure_interface(name: &str, mtu: u16, addresses: &[IpNet]) -> Result<()> {
+            let mtu_s = mtu.to_string();
+            if addresses.is_empty() {
+                return run_ifconfig(&[name.to_owned(), "mtu".to_owned(), mtu_s, "up".to_owned()]);
+            }
+            for net in addresses {
+                match net {
+                    IpNet::V4(v4) => {
+                        let addr = v4.addr().to_string();
+                        let netmask = v4.netmask().to_string();
+                        run_ifconfig(&[
+                            name.to_owned(),
+                            "inet".to_owned(),
+                            addr.clone(),
+                            addr,
+                            "netmask".to_owned(),
+                            netmask,
+                            "mtu".to_owned(),
+                            mtu_s.clone(),
+                            "up".to_owned(),
+                        ])?;
+                    }
+                    IpNet::V6(v6) => {
+                        run_ifconfig(&[
+                            name.to_owned(),
+                            "inet6".to_owned(),
+                            v6.to_string(),
+                            "mtu".to_owned(),
+                            mtu_s.clone(),
+                            "up".to_owned(),
+                        ])?;
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        pub(super) fn create_tun(inbound: &Inbound) -> Result<(OwnedFd, String)> {
             let sc_unit = parse_utun_unit(&inbound.name)?;
             let raw_fd =
                 unsafe { libc::socket(libc::PF_SYSTEM, libc::SOCK_DGRAM, libc::SYSPROTO_CONTROL) };
@@ -1660,7 +1841,11 @@ mod unix {
             }
 
             set_nonblocking(fd.as_raw_fd()).context("set O_NONBLOCK on macOS utun fd")?;
-            Ok(fd)
+            let actual_name = query_utun_ifname(fd.as_raw_fd(), &inbound.name)?;
+            if inbound.auto_route.as_ref().is_none_or(|c| !c.enabled) {
+                configure_interface(&actual_name, inbound.mtu, &inbound.addresses)?;
+            }
+            Ok((fd, actual_name))
         }
     }
 }
@@ -2209,17 +2394,44 @@ mod tests {
             }))
             .is_err()
         );
-        // packetInfo only makes sense for an externally supplied fd.
-        assert!(
-            Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
-                .is_err()
-        );
-        assert!(
-            Inbound::parse(serde_json::json!({
-                "tag": "t", "settings": {"packetInfo": true, "tunFd": 5}
+        // packetInfo defaults and validation depend on Apple utun (always PI) vs non-Apple (IFF_NO_PI).
+        if cfg!(any(target_os = "macos", target_os = "ios")) {
+            let p_default = Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {}
             }))
-            .is_ok()
-        );
+            .unwrap();
+            assert!(p_default.packet_info);
+            assert!(
+                Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
+                    .is_ok()
+            );
+            assert!(
+                Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": false}}))
+                    .is_err()
+            );
+            assert!(
+                Inbound::parse(serde_json::json!({
+                    "tag": "t", "settings": {"packetInfo": false, "tunFd": 5}
+                }))
+                .is_ok()
+            );
+        } else {
+            let p_default = Inbound::parse(serde_json::json!({
+                "tag": "t", "settings": {}
+            }))
+            .unwrap();
+            assert!(!p_default.packet_info);
+            assert!(
+                Inbound::parse(serde_json::json!({"tag": "t", "settings": {"packetInfo": true}}))
+                    .is_err()
+            );
+            assert!(
+                Inbound::parse(serde_json::json!({
+                    "tag": "t", "settings": {"packetInfo": true, "tunFd": 5}
+                }))
+                .is_ok()
+            );
+        }
         // Several IPv4 addresses cannot be applied by SIOCSIFADDR.
         assert!(
             Inbound::parse(serde_json::json!({
@@ -2227,6 +2439,213 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn resolve_packet_info_apple_and_non_apple() {
+        // Apple (macOS/iOS): utun created by xrust always has 4-byte PI.
+        assert_eq!(resolve_packet_info(None, false, true).unwrap(), true);
+        assert_eq!(resolve_packet_info(None, true, true).unwrap(), true);
+        assert_eq!(resolve_packet_info(Some(true), false, true).unwrap(), true);
+        assert_eq!(resolve_packet_info(Some(true), true, true).unwrap(), true);
+        assert!(resolve_packet_info(Some(false), false, true).is_err());
+        assert_eq!(resolve_packet_info(Some(false), true, true).unwrap(), false);
+
+        // Non-Apple (Linux/etc.): device created by xrust uses IFF_NO_PI.
+        assert_eq!(resolve_packet_info(None, false, false).unwrap(), false);
+        assert_eq!(resolve_packet_info(None, true, false).unwrap(), false);
+        assert!(resolve_packet_info(Some(true), false, false).is_err());
+        assert_eq!(resolve_packet_info(Some(true), true, false).unwrap(), true);
+        assert_eq!(
+            resolve_packet_info(Some(false), false, false).unwrap(),
+            false
+        );
+        assert_eq!(
+            resolve_packet_info(Some(false), true, false).unwrap(),
+            false
+        );
+    }
+
+    #[test]
+    fn tun_bind_key_tracks_sniffing_changes() {
+        let key = |cfg: serde_json::Value| Inbound::parse(cfg).unwrap().bind_key();
+
+        let default_absent = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]}
+        }));
+        let default_null = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": null
+        }));
+        let default_empty = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": false}
+        }));
+        assert_eq!(default_absent, default_null);
+        assert_eq!(default_absent, default_empty);
+
+        let enabled = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true}
+        }));
+        assert_ne!(default_absent, enabled);
+
+        let with_override = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "destOverride": ["http", "tls"]}
+        }));
+        assert_ne!(enabled, with_override);
+
+        let with_route_only = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "routeOnly": true}
+        }));
+        assert_ne!(with_override, with_route_only);
+
+        let with_domains_excluded = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "domainsExcluded": ["example.com"]}
+        }));
+        let with_excluded_alias = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "excludedDomains": ["example.com"]}
+        }));
+        assert_ne!(enabled, with_domains_excluded);
+        assert_eq!(with_domains_excluded, with_excluded_alias);
+
+        let with_ips_excluded = key(serde_json::json!({
+            "tag": "t",
+            "settings": {"address": ["198.18.0.1/16"]},
+            "sniffing": {"enabled": true, "ipsExcluded": ["10.0.0.0/8"]}
+        }));
+        assert_ne!(enabled, with_ips_excluded);
+    }
+
+    #[test]
+    fn verify_tun_syn_accepted_recycles_stuck_or_mismatched_socket() {
+        let src: SocketAddr = "198.18.0.2:41000".parse().unwrap();
+        let other_src: SocketAddr = "198.18.0.2:41001".parse().unwrap();
+        let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+        let wake = Arc::new(Notify::new());
+        let dirty_queue = Arc::new(DirtyBridgeQueue::new(wake));
+
+        // 1. Socket still in Listen -> immediately removed and recycled.
+        let mut sockets = SocketSet::new(Vec::new());
+        let mut tcp_pool = TcpSocketPool::new();
+        let mut tcp_bridges = FastIntMap::default();
+        let mut active_tcp_tuples = FastIntMap::default();
+        let mut pending_streams = FastIntMap::default();
+
+        let mut sock = tcp_pool.take();
+        sock.listen(to_smol_endpoint(dst)).unwrap();
+        let handle = sockets.add(sock);
+        let (stream, bridge) = WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+        tcp_bridges.insert(handle, ((src, dst), bridge));
+        active_tcp_tuples.insert((src, dst), handle);
+        pending_streams.insert((src, dst), (stream, Instant::now()));
+
+        assert!(!unix::verify_tun_syn_accepted(
+            handle,
+            (src, dst),
+            &mut sockets,
+            &mut tcp_pool,
+            &mut tcp_bridges,
+            &mut active_tcp_tuples,
+            &mut pending_streams,
+        ));
+        assert!(tcp_bridges.is_empty());
+        assert!(active_tcp_tuples.is_empty());
+        assert!(pending_streams.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
+        assert_eq!(tcp_pool.len(), 1);
+
+        // 2. Socket accepted SYN from `other_src`, but expected `src` -> rejected & recycled.
+        let epoch = std::time::Instant::now();
+        let now = smol_instant(epoch, epoch);
+        let mut client_dev = ChannelDevice::new(1500);
+        let mut client_iface = build_interface(&mut client_dev, &[src.ip()], false, now);
+        let mut client_sockets = SocketSet::new(Vec::new());
+        let mut client_sock = new_tcp_socket();
+        client_sock
+            .connect(
+                client_iface.context(),
+                to_smol_endpoint(dst),
+                to_smol_endpoint(other_src),
+            )
+            .unwrap();
+        client_sockets.add(client_sock);
+        client_iface.poll(now, &mut client_dev, &mut client_sockets);
+        let syn_pkt = client_dev.pop_tx().expect("client SYN packet");
+
+        let mut server_dev = ChannelDevice::new(1500);
+        let mut server_iface = build_interface(
+            &mut server_dev,
+            &[IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1))],
+            true,
+            now,
+        );
+        let mut sock = tcp_pool.take();
+        sock.listen(to_smol_endpoint(dst)).unwrap();
+        let handle = sockets.add(sock);
+        let (stream, bridge) = WgTcpStream::pair_for_bridge(handle, dirty_queue.clone(), None);
+        tcp_bridges.insert(handle, ((src, dst), bridge));
+        active_tcp_tuples.insert((src, dst), handle);
+        pending_streams.insert((src, dst), (stream, Instant::now()));
+        server_dev.push_rx(syn_pkt.clone());
+        while !matches!(
+            server_iface.poll_ingress_single(now, &mut server_dev, &mut sockets),
+            smoltcp::iface::PollIngressSingleResult::None
+        ) {}
+        assert!(!unix::verify_tun_syn_accepted(
+            handle,
+            (src, dst),
+            &mut sockets,
+            &mut tcp_pool,
+            &mut tcp_bridges,
+            &mut active_tcp_tuples,
+            &mut pending_streams,
+        ));
+        assert!(tcp_bridges.is_empty());
+        assert!(active_tcp_tuples.is_empty());
+        assert!(pending_streams.is_empty());
+        assert_eq!(sockets.iter().count(), 0);
+        assert_eq!(tcp_pool.len(), 1);
+
+        // 3. Socket accepted SYN from matching `other_src` -> accepted and retained.
+        let mut sock = tcp_pool.take();
+        sock.listen(to_smol_endpoint(dst)).unwrap();
+        let handle = sockets.add(sock);
+        let (stream, bridge) = WgTcpStream::pair_for_bridge(handle, dirty_queue, None);
+        tcp_bridges.insert(handle, ((other_src, dst), bridge));
+        active_tcp_tuples.insert((other_src, dst), handle);
+        pending_streams.insert((other_src, dst), (stream, Instant::now()));
+        server_dev.push_rx(syn_pkt);
+        while !matches!(
+            server_iface.poll_ingress_single(now, &mut server_dev, &mut sockets),
+            smoltcp::iface::PollIngressSingleResult::None
+        ) {}
+        assert!(unix::verify_tun_syn_accepted(
+            handle,
+            (other_src, dst),
+            &mut sockets,
+            &mut tcp_pool,
+            &mut tcp_bridges,
+            &mut active_tcp_tuples,
+            &mut pending_streams,
+        ));
+        assert_eq!(tcp_bridges.len(), 1);
+        assert_eq!(active_tcp_tuples.len(), 1);
+        assert_eq!(pending_streams.len(), 1);
+        assert_eq!(tcp_pool.len(), 0);
     }
 
     #[test]
@@ -2530,5 +2949,39 @@ mod tests {
         }))
         .unwrap();
         assert!(inbound_disabled.auto_route.is_none());
+    }
+
+    #[test]
+    fn tun_auto_route_object_inherits_or_overrides_mtu() {
+        let inherited = Inbound::parse(serde_json::json!({
+            "tag": "tun-mtu-inherit",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun9",
+                "mtu": 1400,
+                "address": ["198.18.1.1/30"],
+                "autoRoute": {
+                    "enabled": true
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(inherited.auto_route.as_ref().unwrap().mtu, 1400);
+
+        let overridden = Inbound::parse(serde_json::json!({
+            "tag": "tun-mtu-override",
+            "protocol": "tun",
+            "settings": {
+                "name": "utun9",
+                "mtu": 1400,
+                "address": ["198.18.1.1/30"],
+                "autoRoute": {
+                    "enabled": true,
+                    "mtu": 1280
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(overridden.auto_route.as_ref().unwrap().mtu, 1280);
     }
 }

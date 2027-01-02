@@ -319,6 +319,11 @@ mod udp_batch {
             self.dirty_slots = n;
             let sockaddrs_ptr = self.sockaddrs.as_ptr();
             for i in 0..n {
+                if (self.msgs[i].msg_hdr.msg_flags & libc::MSG_TRUNC) != 0 {
+                    self.lens[i] = 0;
+                    self.addrs[i] = None;
+                    continue;
+                }
                 self.lens[i] = (self.msgs[i].msg_len as usize).min(self.bufs[i].len());
                 // SAFETY: `i < n <= WG_BATCH_SIZE`; kernel wrote `msg_namelen` bytes to slot `i`.
                 self.addrs[i] = sockaddr_to_std(
@@ -1148,11 +1153,25 @@ pub struct Outbound {
     runtime: Arc<OnceCell<OutboundHandle>>,
 }
 
+struct UdpPortGuard {
+    local_port: u16,
+    cmd_tx: mpsc::Sender<OutboundCmd>,
+}
+
+impl Drop for UdpPortGuard {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.try_send(OutboundCmd::CloseUdp {
+            local_port: self.local_port,
+        });
+    }
+}
+
 #[derive(Clone)]
 pub struct UdpSender {
     local_port: u16,
     cmd_tx: mpsc::Sender<OutboundCmd>,
     default_dst: SocketAddr,
+    _guard: Arc<UdpPortGuard>,
 }
 
 impl UdpSender {
@@ -1183,14 +1202,6 @@ impl UdpSender {
             .await
             .map_err(|_| anyhow::anyhow!("WireGuard outbound closed"))?;
         Ok(())
-    }
-}
-
-impl Drop for UdpSender {
-    fn drop(&mut self) {
-        let _ = self.cmd_tx.try_send(OutboundCmd::CloseUdp {
-            local_port: self.local_port,
-        });
     }
 }
 
@@ -1363,6 +1374,10 @@ impl Outbound {
             local_port,
             cmd_tx: handle.cmd_tx.clone(),
             default_dst: dst,
+            _guard: Arc::new(UdpPortGuard {
+                local_port,
+                cmd_tx: handle.cmd_tx.clone(),
+            }),
         };
         Ok((sender, pkt_rx))
     }
@@ -1436,6 +1451,36 @@ async fn drain_outbound_tx(
     }
 }
 
+pub(crate) fn alloc_udp_port(
+    next: &mut u16,
+    udp_ports: &FastIntMap<u16, mpsc::Sender<(SocketAddr, Bytes)>>,
+) -> Option<u16> {
+    for _ in 0..20_001 {
+        let p = *next;
+        *next = if *next >= 60_000 { 40_000 } else { *next + 1 };
+        if !udp_ports.contains_key(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(crate) fn alloc_tcp_port(
+    next: &mut u16,
+    tcp_tuples: &FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
+    dst: SocketAddr,
+    local_ip: IpAddr,
+) -> Option<u16> {
+    for _ in 0..20_001 {
+        let p = *next;
+        *next = if *next >= 60_000 { 40_000 } else { *next + 1 };
+        if !tcp_tuples.contains_key(&(dst, SocketAddr::new(local_ip, p))) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_outbound_actor(
     config: Arc<DeviceConfig>,
@@ -1448,6 +1493,7 @@ async fn run_outbound_actor(
 ) -> Result<()> {
     let epoch_tokio = tokio::time::Instant::now();
     let epoch = epoch_tokio.into_std();
+    let initiation_parser = InitiationParser::new(&config.secret_key, &config.public_key)?;
     let mut device =
         ChannelDevice::with_tx_padding(config.mtu, TRANSPORT_HEADER_LEN, WG_TX_TAILROOM);
     let mut iface = build_interface(
@@ -1467,12 +1513,15 @@ async fn run_outbound_actor(
     let mut dirty_work: Vec<SocketHandle> = Vec::with_capacity(64);
     let mut app_dirty_scratch: Vec<SocketHandle> = Vec::with_capacity(64);
     let mut udp_ports: FastIntMap<u16, mpsc::Sender<(SocketAddr, Bytes)>> = FastIntMap::default();
-    let mut next_ephemeral: u16 = 40_000;
+    let mut next_tcp_ephemeral: u16 = 40_000;
+    let mut next_udp_ephemeral: u16 = 40_000;
 
     let allowed = config.build_allowed_ips();
     let mut peers: Vec<OutboundPeer> = Vec::with_capacity(config.peers.len());
+    let mut pub_to_peer: FastIntMap<[u8; 32], usize> = FastIntMap::default();
     let mut index_to_peer: FastIntMap<u32, usize> = FastIntMap::default();
-    for (p, ep) in config.peers.iter().zip(endpoints.into_iter()) {
+    let mut handshake_limiter = HandshakeLimiter::new(epoch);
+    for (idx, (p, ep)) in config.peers.iter().zip(endpoints.into_iter()).enumerate() {
         let mut crypto = PeerCrypto::new(
             config.secret_key,
             p.public_key,
@@ -1481,6 +1530,7 @@ async fn run_outbound_actor(
             p.keepalive,
         )?;
         crypto.set_mtu(config.mtu);
+        pub_to_peer.insert(p.public_key, idx);
         peers.push(OutboundPeer {
             crypto,
             endpoint: ep,
@@ -1489,7 +1539,7 @@ async fn run_outbound_actor(
     }
 
     #[cfg(not(target_os = "linux"))]
-    let mut recv_buf = vec![0u8; config.mtu.saturating_add(256).clamp(2048, 65_536)];
+    let mut recv_buf = vec![0u8; 65_536];
     #[cfg(target_os = "linux")]
     let mut rx_batch = udp_batch::UdpRxBatch::new(config.mtu);
     let mut tx_batch = udp_batch::UdpTxBatch::new(config.mtu);
@@ -1503,18 +1553,6 @@ async fn run_outbound_actor(
     let mut tcp_egress_due = false;
     let sleep = tokio::time::sleep(Duration::from_millis(250));
     tokio::pin!(sleep);
-
-    // Helper closure to allocate a free ephemeral port.
-    let alloc_port = |next: &mut u16, udp_ports: &FastIntMap<u16, _>| -> Option<u16> {
-        for _ in 0..20_001 {
-            let p = *next;
-            *next = if *next >= 60_000 { 40_000 } else { *next + 1 };
-            if !udp_ports.contains_key(&p) {
-                return Some(p);
-            }
-        }
-        None
-    };
 
     loop {
         let now_tokio = tokio::time::Instant::now();
@@ -1717,8 +1755,8 @@ async fn run_outbound_actor(
                     &mut tcp_tuples,
                     &mut local_dirty,
                     &mut udp_ports,
-                    &mut next_ephemeral,
-                    &alloc_port,
+                    &mut next_tcp_ephemeral,
+                    &mut next_udp_ephemeral,
                     &allowed,
                     &mut peers,
                     &mut index_to_peer,
@@ -1746,8 +1784,8 @@ async fn run_outbound_actor(
                         &mut tcp_tuples,
                         &mut local_dirty,
                         &mut udp_ports,
-                        &mut next_ephemeral,
-                        &alloc_port,
+                        &mut next_tcp_ephemeral,
+                        &mut next_udp_ephemeral,
                         &allowed,
                         &mut peers,
                         &mut index_to_peer,
@@ -1778,6 +1816,9 @@ async fn run_outbound_actor(
                                 if let Some(ip_len) = handle_outbound_wire_packet(
                                     &mut rx_batch.bufs[i][..n],
                                     from,
+                                    &initiation_parser,
+                                    &pub_to_peer,
+                                    &mut handshake_limiter,
                                     &mut peers,
                                     &mut index_to_peer,
                                     &allowed,
@@ -1836,8 +1877,8 @@ async fn run_outbound_actor(
                     &mut tcp_tuples,
                     &mut local_dirty,
                     &mut udp_ports,
-                    &mut next_ephemeral,
-                    &alloc_port,
+                    &mut next_tcp_ephemeral,
+                    &mut next_udp_ephemeral,
                     &allowed,
                     &mut peers,
                     &mut index_to_peer,
@@ -1866,8 +1907,8 @@ async fn run_outbound_actor(
                         &mut tcp_tuples,
                         &mut local_dirty,
                         &mut udp_ports,
-                        &mut next_ephemeral,
-                        &alloc_port,
+                        &mut next_tcp_ephemeral,
+                        &mut next_udp_ephemeral,
                         &allowed,
                         &mut peers,
                         &mut index_to_peer,
@@ -1891,6 +1932,9 @@ async fn run_outbound_actor(
                     if let Some(ip_len) = handle_outbound_wire_packet(
                         &mut recv_buf[..n],
                         from,
+                        &initiation_parser,
+                        &pub_to_peer,
+                        &mut handshake_limiter,
                         &mut peers,
                         &mut index_to_peer,
                         &allowed,
@@ -1920,6 +1964,9 @@ async fn run_outbound_actor(
                                 if let Some(ip_len) = handle_outbound_wire_packet(
                                     &mut recv_buf[..n],
                                     from,
+                                    &initiation_parser,
+                                    &pub_to_peer,
+                                    &mut handshake_limiter,
                                     &mut peers,
                                     &mut index_to_peer,
                                     &allowed,
@@ -1972,8 +2019,8 @@ async fn handle_outbound_cmd(
     tcp_tuples: &mut FastIntMap<(SocketAddr, SocketAddr), SocketHandle>,
     local_dirty: &mut Vec<SocketHandle>,
     udp_ports: &mut FastIntMap<u16, mpsc::Sender<(SocketAddr, Bytes)>>,
-    next_ephemeral: &mut u16,
-    alloc_port: &impl Fn(&mut u16, &FastIntMap<u16, mpsc::Sender<(SocketAddr, Bytes)>>) -> Option<u16>,
+    next_tcp_ephemeral: &mut u16,
+    next_udp_ephemeral: &mut u16,
     allowed: &AllowedIpsTable,
     peers: &mut [OutboundPeer],
     index_to_peer: &mut FastIntMap<u32, usize>,
@@ -1997,9 +2044,10 @@ async fn handle_outbound_cmd(
                 )));
                 return false;
             };
-            let Some(local_port) = alloc_port(next_ephemeral, udp_ports) else {
+            let Some(local_port) = alloc_tcp_port(next_tcp_ephemeral, tcp_tuples, dst, local_ip)
+            else {
                 let _ = reply.send(Err(anyhow::anyhow!(
-                    "WireGuard outbound has no free local port"
+                    "WireGuard outbound has no free local TCP port"
                 )));
                 return false;
             };
@@ -2059,9 +2107,9 @@ async fn handle_outbound_cmd(
                 )));
                 return false;
             }
-            let Some(local_port) = alloc_port(next_ephemeral, udp_ports) else {
+            let Some(local_port) = alloc_udp_port(next_udp_ephemeral, udp_ports) else {
                 let _ = reply.send(Err(anyhow::anyhow!(
-                    "WireGuard outbound has no free local port"
+                    "WireGuard outbound has no free local UDP port"
                 )));
                 return false;
             };
@@ -2220,6 +2268,9 @@ async fn send_or_queue_to_peer(
 async fn handle_outbound_wire_packet(
     raw: &mut [u8],
     from: SocketAddr,
+    initiation_parser: &InitiationParser,
+    pub_to_peer: &FastIntMap<[u8; 32], usize>,
+    handshake_limiter: &mut HandshakeLimiter,
     peers: &mut [OutboundPeer],
     index_to_peer: &mut FastIntMap<u32, usize>,
     allowed: &AllowedIpsTable,
@@ -2237,6 +2288,24 @@ async fn handle_outbound_wire_packet(
         return None;
     }
     match raw[0] {
+        MSG_HANDSHAKE_INIT if raw.len() == HANDSHAKE_INIT_LEN => {
+            if !handshake_limiter.allow(now) {
+                return None;
+            }
+            let Ok(parsed) = initiation_parser.parse(raw) else {
+                return None;
+            };
+            let Some(&peer_idx) = pub_to_peer.get(&parsed.peer_pub) else {
+                return None;
+            };
+            let peer = &mut peers[peer_idx];
+            if let Ok((resp, local_idx)) = peer.crypto.accept_initiation(parsed) {
+                peer.endpoint = from;
+                index_to_peer.insert(local_idx, peer_idx);
+                send_udp_fast(socket, &resp, from).await;
+            }
+            None
+        }
         MSG_HANDSHAKE_RESP if raw.len() == HANDSHAKE_RESP_LEN => {
             let receiver_idx = u32::from_le_bytes(raw[8..12].try_into().unwrap());
             let Some(&peer_idx) = index_to_peer.get(&receiver_idx) else {
@@ -2283,7 +2352,23 @@ async fn handle_outbound_wire_packet(
                 return None;
             };
             peer.endpoint = from;
-            let ip_pkt = maybe_pkt?;
+            let ip_len_opt = maybe_pkt.map(|p| p.len());
+            if !peer.tx_queue.is_empty() && peer.crypto.has_active_session_at(now) {
+                while let Some((mut pkt, ip_len)) = peer.tx_queue.pop_front() {
+                    if let Ok(wire_len) = peer.crypto.seal_transport_in_place(&mut pkt, ip_len, now)
+                    {
+                        let old = tx_batch.push_swap(pkt, wire_len, peer.endpoint);
+                        device.recycle(old);
+                        if tx_batch.is_full() {
+                            tx_batch.flush(socket).await;
+                        }
+                    } else {
+                        device.recycle(pkt);
+                    }
+                }
+            }
+            let ip_len = ip_len_opt?;
+            let ip_pkt = &raw[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len];
             let ip = parse_ip_packet(ip_pkt)?;
             // Cryptokey routing verification
             if !allowed.allowed_for_peer(peer_idx, ip.src) {
@@ -2481,7 +2566,7 @@ fn bind_inbound_udp(
 /// Bookkeeping of inbound userspace TCP flows: tuple/handle maps, per-peer counts and
 /// streams parked until the in-tunnel 3-way handshake completes.
 #[derive(Default)]
-struct TcpFlows {
+pub(crate) struct TcpFlows {
     tuples: FastIntMap<(SocketAddr, SocketAddr), smoltcp::iface::SocketHandle>,
     owners: FastIntMap<smoltcp::iface::SocketHandle, ((SocketAddr, SocketAddr), usize)>,
     per_peer: FastIntMap<usize, usize>,
@@ -2643,7 +2728,7 @@ async fn run_inbound_actor(
     let mut pending_keys: Vec<(SocketAddr, SocketAddr)> = Vec::new();
 
     #[cfg(not(target_os = "linux"))]
-    let mut recv_buf = vec![0u8; inbound.config.mtu.saturating_add(256).clamp(2048, 65_536)];
+    let mut recv_buf = vec![0u8; 65_536];
     #[cfg(target_os = "linux")]
     let mut rx_batch = udp_batch::UdpRxBatch::new(inbound.config.mtu);
     let mut tx_batch = udp_batch::UdpTxBatch::new(inbound.config.mtu);
@@ -2903,7 +2988,7 @@ async fn run_inbound_actor(
                                         TRANSPORT_HEADER_LEN + ip_len,
                                     );
                                     tcp_dirty = true;
-                                    if syn_inserted {
+                                    if let Some((syn_handle, syn_src)) = syn_inserted {
                                         // Process ingress immediately only when a new SYN listening
                                         // socket was inserted so it transitions to SynReceived before
                                         // any concurrent SYN to the same dst arrives.
@@ -2913,6 +2998,14 @@ async fn run_inbound_actor(
                                             iface.poll_ingress_single(syn_now, &mut device, &mut sockets),
                                             smoltcp::iface::PollIngressSingleResult::None
                                         ) {}
+                                        verify_inbound_syn_accepted(
+                                            syn_handle,
+                                            syn_src,
+                                            &mut sockets,
+                                            &mut tcp_pool,
+                                            &mut tcp_bridges,
+                                            &mut flows,
+                                        );
                                         tcp_egress_due = true;
                                     }
                                 }
@@ -2993,13 +3086,21 @@ async fn run_inbound_actor(
                             TRANSPORT_HEADER_LEN + ip_len,
                         );
                         tcp_dirty = true;
-                        if syn_inserted {
+                        if let Some((syn_handle, syn_src)) = syn_inserted {
                             let syn_now = smol_instant(epoch, rx_now);
                             iface.poll_maintenance(syn_now);
                             while !matches!(
                                 iface.poll_ingress_single(syn_now, &mut device, &mut sockets),
                                 smoltcp::iface::PollIngressSingleResult::None
                             ) {}
+                            verify_inbound_syn_accepted(
+                                syn_handle,
+                                syn_src,
+                                &mut sockets,
+                                &mut tcp_pool,
+                                &mut tcp_bridges,
+                                &mut flows,
+                            );
                             tcp_egress_due = true;
                         }
                     }
@@ -3045,6 +3146,31 @@ async fn send_inbound_udp_reply(
     }
 }
 
+/// Defense in depth: after `smoltcp` processes the SYN that triggered inserting
+/// `handle`, verify the socket actually left `Listen` and bound to `src`. If `smoltcp`
+/// rejected the SYN (e.g. malformed IP/TCP options), immediately reclaim the stuck
+/// listener and recycle its buffers.
+pub(crate) fn verify_inbound_syn_accepted(
+    handle: SocketHandle,
+    src: SocketAddr,
+    sockets: &mut SocketSet<'static>,
+    tcp_pool: &mut TcpSocketPool,
+    tcp_bridges: &mut FastIntMap<SocketHandle, TcpBridge>,
+    flows: &mut TcpFlows,
+) -> bool {
+    let accepted = {
+        let sock = sockets.get::<smoltcp::socket::tcp::Socket>(handle);
+        sock.state() != smoltcp::socket::tcp::State::Listen
+            && sock.remote_endpoint() == Some(to_smol_endpoint(src))
+    };
+    if !accepted {
+        tcp_bridges.remove(&handle);
+        flows.remove(handle);
+        tcp_pool.remove_and_recycle(sockets, handle);
+    }
+    accepted
+}
+
 /// Processes one incoming WireGuard UDP datagram for the inbound actor.
 /// Returns `Some((ip_len, syn_inserted))` when the caller should hand off `raw`'s
 /// backing buffer zero-copy to `ChannelDevice` at `[TRANSPORT_HEADER_LEN..TRANSPORT_HEADER_LEN + ip_len]`.
@@ -3074,7 +3200,7 @@ async fn handle_inbound_wire_packet(
     socket: &UdpSocket,
     now: Instant,
     handshake: &InboundHandshakeState,
-) -> Option<(usize, bool)> {
+) -> Option<(usize, Option<(SocketHandle, SocketAddr)>)> {
     if raw.len() < 8 {
         return None;
     }
@@ -3115,7 +3241,7 @@ async fn handle_inbound_wire_packet(
                 return None;
             }
 
-            let mut syn_inserted = false;
+            let mut syn_inserted: Option<(SocketHandle, SocketAddr)> = None;
             match ip.proto {
                 // 1. UDP packet: dispatch into xrust's native UDP relay.
                 17 => {
@@ -3226,7 +3352,7 @@ async fn handle_inbound_wire_packet(
                                             peer_idx,
                                         },
                                     );
-                                    syn_inserted = true;
+                                    syn_inserted = Some((handle, src));
                                 } else {
                                     tcp_pool.recycle(tcp_sock);
                                 }

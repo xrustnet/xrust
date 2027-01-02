@@ -1170,24 +1170,36 @@ fn tcp_flows_bookkeeping_is_released_on_remove() {
     assert!(flows.can_admit(1));
 }
 
-fn tcp_syn_packet(corrupt: bool) -> Vec<u8> {
-    use smoltcp::wire::{IpAddress, Ipv4Address, TcpPacket};
+fn tcp_syn_packet_custom(
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    src_port: u16,
+    dst_port: u16,
+    flags: u8,
+) -> Vec<u8> {
+    use smoltcp::wire::{IpAddress, Ipv4Address, Ipv4Packet, TcpPacket};
     let mut pkt = vec![0u8; 40];
     pkt[0] = 0x45;
     pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
     pkt[8] = 64;
     pkt[9] = 6;
-    pkt[12..16].copy_from_slice(&[10, 0, 0, 2]);
-    pkt[16..20].copy_from_slice(&[1, 1, 1, 1]);
-    pkt[20..22].copy_from_slice(&5000u16.to_be_bytes());
-    pkt[22..24].copy_from_slice(&443u16.to_be_bytes());
+    pkt[12..16].copy_from_slice(&src_ip);
+    pkt[16..20].copy_from_slice(&dst_ip);
+    Ipv4Packet::new_unchecked(&mut pkt[..20]).fill_checksum();
+    pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
+    pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
     pkt[32] = 5 << 4;
-    pkt[33] = 0x02;
+    pkt[33] = flags;
     pkt[34..36].copy_from_slice(&1024u16.to_be_bytes());
     TcpPacket::new_unchecked(&mut pkt[20..]).fill_checksum(
-        &IpAddress::Ipv4(Ipv4Address::new(10, 0, 0, 2)),
-        &IpAddress::Ipv4(Ipv4Address::new(1, 1, 1, 1)),
+        &IpAddress::Ipv4(Ipv4Address::from(Ipv4Addr::from(src_ip))),
+        &IpAddress::Ipv4(Ipv4Address::from(Ipv4Addr::from(dst_ip))),
     );
+    pkt
+}
+
+fn tcp_syn_packet(corrupt: bool) -> Vec<u8> {
+    let mut pkt = tcp_syn_packet_custom([10, 0, 0, 2], [1, 1, 1, 1], 5000, 443, 0x02);
     if corrupt {
         pkt[36] ^= 0xff;
     }
@@ -1200,6 +1212,171 @@ fn tcp_syn_requires_valid_checksum() {
     assert_eq!(src, "10.0.0.2:5000".parse::<SocketAddr>().unwrap());
     assert_eq!(dst, "1.1.1.1:443".parse::<SocketAddr>().unwrap());
     assert!(parse_tcp_syn(&tcp_syn_packet(true)).is_none());
+}
+
+#[test]
+fn tcp_syn_rejects_malformed_flags_checksums_ports_and_multicast_broadcast() {
+    // SYN|RST and SYN|FIN with valid checksums must be rejected.
+    assert!(
+        parse_tcp_syn(&tcp_syn_packet_custom(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            5000,
+            443,
+            0x06
+        ))
+        .is_none()
+    );
+    assert!(
+        parse_tcp_syn(&tcp_syn_packet_custom(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            5000,
+            443,
+            0x03
+        ))
+        .is_none()
+    );
+
+    // Bad IPv4 header checksum (TCP checksum still valid) must be rejected.
+    let mut bad_ip_cksum = tcp_syn_packet(false);
+    bad_ip_cksum[10] ^= 0xff;
+    assert!(parse_tcp_syn(&bad_ip_cksum).is_none());
+
+    // Zero src_port or dst_port must be rejected.
+    assert!(
+        parse_tcp_syn(&tcp_syn_packet_custom(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            0,
+            443,
+            0x02
+        ))
+        .is_none()
+    );
+    assert!(
+        parse_tcp_syn(&tcp_syn_packet_custom(
+            [10, 0, 0, 2],
+            [1, 1, 1, 1],
+            5000,
+            0,
+            0x02
+        ))
+        .is_none()
+    );
+
+    // Multicast and limited broadcast destinations must be rejected.
+    assert!(
+        parse_tcp_syn(&tcp_syn_packet_custom(
+            [10, 0, 0, 2],
+            [224, 0, 0, 1],
+            5000,
+            443,
+            0x02
+        ))
+        .is_none()
+    );
+    assert!(
+        parse_tcp_syn(&tcp_syn_packet_custom(
+            [10, 0, 0, 2],
+            [255, 255, 255, 255],
+            5000,
+            443,
+            0x02
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+fn verify_inbound_syn_accepted_cleans_up_stuck_listen_and_mismatched_remote() {
+    use super::stack::{
+        ChannelDevice, DirtyBridgeQueue, TcpSocketPool, WgTcpStream, build_interface, smol_instant,
+        to_smol_endpoint,
+    };
+    use super::verify_inbound_syn_accepted;
+    use smoltcp::iface::SocketSet;
+
+    let mut sockets = SocketSet::new(vec![]);
+    let mut tcp_pool = TcpSocketPool::new();
+    let mut tcp_bridges = crate::quic::FastIntMap::default();
+    let mut flows = TcpFlows::default();
+    let dirty = Arc::new(DirtyBridgeQueue::new(Arc::new(tokio::sync::Notify::new())));
+
+    let src: SocketAddr = "10.0.0.2:5000".parse().unwrap();
+    let dst: SocketAddr = "1.1.1.1:443".parse().unwrap();
+
+    // 1. Stuck in TcpState::Listen -> must be removed and recycled.
+    let mut sock = tcp_pool.take();
+    sock.listen(to_smol_endpoint(dst)).unwrap();
+    let h = sockets.add(sock);
+    let (_stream, bridge) = WgTcpStream::pair_for_bridge(h, dirty.clone(), None);
+    tcp_bridges.insert(h, bridge);
+    flows.insert((src, dst), h, 0);
+
+    assert!(!verify_inbound_syn_accepted(
+        h,
+        src,
+        &mut sockets,
+        &mut tcp_pool,
+        &mut tcp_bridges,
+        &mut flows,
+    ));
+    assert!(tcp_bridges.is_empty());
+    assert!(flows.tuples.is_empty());
+    assert!(flows.owners.is_empty());
+    assert_eq!(flows.per_peer.get(&0).copied().unwrap_or(0), 0);
+    assert_eq!(tcp_pool.len(), 1);
+    assert_eq!(sockets.iter().count(), 0);
+
+    // 2. Real SYN transitions socket to SynReceived for `src`: matching `src` succeeds,
+    //    mismatched `other_src` fails and recycles the socket.
+    let epoch = Instant::now();
+    let mut device = ChannelDevice::new(1500);
+    let mut iface = build_interface(
+        &mut device,
+        &[IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))],
+        true,
+        smol_instant(epoch, epoch),
+    );
+    let mut sock2 = tcp_pool.take();
+    sock2.listen(to_smol_endpoint(dst)).unwrap();
+    let h2 = sockets.add(sock2);
+    let (_stream2, bridge2) = WgTcpStream::pair_for_bridge(h2, dirty.clone(), None);
+    tcp_bridges.insert(h2, bridge2);
+    flows.insert((src, dst), h2, 0);
+
+    device.push_rx(tcp_syn_packet(false));
+    let now = smol_instant(epoch, epoch);
+    iface.poll_maintenance(now);
+    while !matches!(
+        iface.poll_ingress_single(now, &mut device, &mut sockets),
+        smoltcp::iface::PollIngressSingleResult::None
+    ) {}
+
+    assert!(verify_inbound_syn_accepted(
+        h2,
+        src,
+        &mut sockets,
+        &mut tcp_pool,
+        &mut tcp_bridges,
+        &mut flows,
+    ));
+    assert!(tcp_bridges.contains_key(&h2));
+
+    let other_src: SocketAddr = "10.0.0.99:5000".parse().unwrap();
+    assert!(!verify_inbound_syn_accepted(
+        h2,
+        other_src,
+        &mut sockets,
+        &mut tcp_pool,
+        &mut tcp_bridges,
+        &mut flows,
+    ));
+    assert!(tcp_bridges.is_empty());
+    assert!(flows.tuples.is_empty());
+    assert_eq!(tcp_pool.len(), 1);
+    assert_eq!(sockets.iter().count(), 0);
 }
 
 #[test]
@@ -1234,4 +1411,246 @@ fn close_drains_unsent_data_instead_of_rst() {
     );
     assert!(!close_should_drain(State::Closed, true, 10, true));
     assert!(!close_should_drain(State::Listen, true, 10, true));
+
+    // FinWait1 / Closing / LastAck must keep draining for FIN-ACK even when send_queue == 0.
+    for state in [State::FinWait1, State::Closing, State::LastAck] {
+        assert!(
+            close_should_drain(state, false, 0, true),
+            "{state:?} must keep draining while deadline is live"
+        );
+        assert!(
+            !close_should_drain(state, false, 0, false),
+            "{state:?} must stop draining once deadline expires"
+        );
+    }
+}
+
+#[test]
+fn unanswered_tx_triggers_rehandshake_at_15s_and_clears_on_rx() {
+    use super::noise::{KEEPALIVE_TIMEOUT, REKEY_TIMEOUT};
+
+    let (mut client, mut server) = established();
+    let t0 = Instant::now();
+    let pkt = build_udp_packet(
+        "10.0.0.2:1234".parse().unwrap(),
+        "10.0.0.1:53".parse().unwrap(),
+        b"probe",
+    )
+    .unwrap();
+
+    // Empty keepalive TX must not arm unanswered_tx_since.
+    let mut ka_out = Vec::new();
+    client.seal_transport_into(&[], t0, &mut ka_out).unwrap();
+    assert!(!client.unanswered_tx_timed_out(t0 + KEEPALIVE_TIMEOUT + REKEY_TIMEOUT));
+
+    // Outgoing data arms unanswered_tx_since.
+    let mut wire = Vec::new();
+    client.seal_transport_into(&pkt, t0, &mut wire).unwrap();
+    let t14 = t0 + KEEPALIVE_TIMEOUT + REKEY_TIMEOUT - Duration::from_secs(1);
+    let t15 = t0 + KEEPALIVE_TIMEOUT + REKEY_TIMEOUT;
+    assert!(!client.unanswered_tx_timed_out(t14));
+    assert!(!client.needs_handshake(t14));
+    assert!(!client.rekey_wanted(t14));
+
+    assert!(client.unanswered_tx_timed_out(t15));
+    assert!(
+        client.needs_handshake(t15),
+        "young session (< 120s) must request handshake after 15s unanswered TX"
+    );
+    assert!(
+        client.rekey_wanted(t15),
+        "rekey_wanted must return true after 15s unanswered TX"
+    );
+
+    // Authenticated RX (even an empty keepalive) proves peer liveness and clears the timer.
+    let mut srv_ka = Vec::new();
+    server.seal_transport_into(&[], t15, &mut srv_ka).unwrap();
+    assert!(
+        client
+            .open_transport_in_place(&mut srv_ka, t15)
+            .unwrap()
+            .is_none()
+    );
+    assert!(!client.unanswered_tx_timed_out(t15));
+    assert!(!client.needs_handshake(t15));
+    assert!(!client.rekey_wanted(t15));
+
+    // Responder session (is_initiator == false) also triggers after 15s unanswered TX.
+    assert!(!server.current.as_ref().unwrap().is_initiator);
+    let mut srv_wire = Vec::new();
+    server.seal_transport_into(&pkt, t0, &mut srv_wire).unwrap();
+    assert!(!server.unanswered_tx_timed_out(t14));
+    assert!(server.unanswered_tx_timed_out(t15));
+    assert!(server.needs_handshake(t15));
+    assert!(server.rekey_wanted(t15));
+
+    // Authenticated data RX clears the responder's unanswered_tx_since as well.
+    let mut cli_wire = Vec::new();
+    client
+        .seal_transport_into(&pkt, t15, &mut cli_wire)
+        .unwrap();
+    assert!(
+        server
+            .open_transport_in_place(&mut cli_wire, t15)
+            .unwrap()
+            .is_some()
+    );
+    assert!(!server.unanswered_tx_timed_out(t15));
+    assert!(!server.needs_handshake(t15));
+    assert!(!server.rekey_wanted(t15));
+}
+
+#[tokio::test]
+async fn outbound_accepts_peer_initiated_handshake_and_exchanges_packets() {
+    use super::noise::{HANDSHAKE_RESP_LEN, MSG_HANDSHAKE_RESP, MSG_TRANSPORT_DATA};
+
+    let (client_priv, client_pub) = generate_keypair().unwrap();
+    let (peer_priv, peer_pub) = generate_keypair().unwrap();
+    let psk = [0x6bu8; 32];
+
+    let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let peer_addr = peer_sock.local_addr().unwrap();
+
+    let outbound = Outbound::parse(serde_json::json!({
+        "secretKey": b64(&client_priv),
+        "address": ["10.99.0.2/32"],
+        "mtu": 1420,
+        "peers": [{
+            "publicKey": b64(&peer_pub),
+            "preSharedKey": b64(&psk),
+            "allowedIPs": ["0.0.0.0/0"],
+            "endpoint": peer_addr.to_string()
+        }]
+    }))
+    .unwrap();
+
+    // Start the outbound actor by opening a UDP flow (no packets sent yet).
+    let udp_target = Target {
+        host: Host::Ip(IpAddr::V4(Ipv4Addr::new(10, 99, 0, 1))),
+        port: 5353,
+    };
+    let (udp_tx, mut udp_rx) = outbound
+        .open_udp(&direct_router(), &udp_target)
+        .await
+        .unwrap();
+    let outbound_port = outbound
+        .local_addr()
+        .expect("outbound UDP socket must be bound")
+        .port();
+    let outbound_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), outbound_port);
+
+    // Peer initiates a WireGuard Type 1 handshake directly to the Outbound actor.
+    let mut peer_crypto = PeerCrypto::new(peer_priv, client_pub, psk, [0; 3], None).unwrap();
+    let (init_pkt, _) = peer_crypto.initiate_handshake().unwrap();
+    peer_sock.send_to(&init_pkt, outbound_addr).await.unwrap();
+
+    // Outbound must reply with a valid Type 2 Handshake Response.
+    let mut buf = vec![0u8; 2048];
+    let (n, from) = timeout(Duration::from_secs(2), peer_sock.recv_from(&mut buf))
+        .await
+        .expect("outbound must reply to peer-initiated handshake")
+        .unwrap();
+    assert_eq!(from, outbound_addr);
+    assert_eq!(n, HANDSHAKE_RESP_LEN);
+    assert_eq!(buf[0], MSG_HANDSHAKE_RESP);
+
+    // Peer consumes response and sends confirmation keepalive to promote next -> current.
+    let (_idx, ka) = peer_crypto.consume_handshake_response(&buf[..n]).unwrap();
+    peer_sock.send_to(&ka, outbound_addr).await.unwrap();
+
+    // Send a UDP datagram from Outbound over the peer-initiated session.
+    udp_tx.send(b"hello-peer-initiated").await.unwrap();
+    let (client_src, client_dst) = timeout(Duration::from_secs(2), async {
+        loop {
+            let (n, _) = peer_sock.recv_from(&mut buf).await.unwrap();
+            if n > 0 && buf[0] == MSG_TRANSPORT_DATA {
+                if let Some(ip_pkt) = peer_crypto.open_transport(&buf[..n]).unwrap() {
+                    let (src, dst, payload) = parse_udp_packet(&ip_pkt).unwrap();
+                    assert_eq!(payload, b"hello-peer-initiated");
+                    return (src, dst);
+                }
+            }
+        }
+    })
+    .await
+    .expect("peer must receive encrypted UDP payload over peer-initiated session");
+
+    // Send an encrypted reply from peer back to Outbound over the same session.
+    let reply_ip = build_udp_packet(client_dst, client_src, b"reply-over-peer-session").unwrap();
+    let reply_wire = peer_crypto.seal_transport(&reply_ip).unwrap();
+    peer_sock.send_to(&reply_wire, outbound_addr).await.unwrap();
+
+    let (reply_from, reply_data) = timeout(Duration::from_secs(2), udp_rx.recv())
+        .await
+        .expect("outbound must deliver decrypted reply from peer-initiated session")
+        .unwrap();
+    assert_eq!(reply_from, client_dst);
+    assert_eq!(reply_data.as_ref(), b"reply-over-peer-session");
+}
+
+#[test]
+fn alloc_tcp_port_skips_occupied_tuples_and_detects_exhaustion() {
+    use super::alloc_tcp_port;
+    use smoltcp::iface::SocketSet;
+
+    let mut sockets = SocketSet::new(vec![]);
+    let h = sockets.add(super::new_tcp_socket());
+    let local_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let dst1: SocketAddr = "1.1.1.1:443".parse().unwrap();
+    let dst2: SocketAddr = "8.8.8.8:443".parse().unwrap();
+
+    let mut tcp_tuples = crate::quic::FastIntMap::default();
+    tcp_tuples.insert((dst1, SocketAddr::new(local_ip, 60_000)), h);
+    tcp_tuples.insert((dst1, SocketAddr::new(local_ip, 40_000)), h);
+
+    // Wraps around 60_000 -> 40_000, skipping both occupied tuples for dst1.
+    let mut next = 60_000u16;
+    assert_eq!(
+        alloc_tcp_port(&mut next, &tcp_tuples, dst1, local_ip),
+        Some(40_001)
+    );
+    assert_eq!(next, 40_002);
+
+    // Same port 40_000 is still free for a different dst2.
+    let mut next2 = 40_000u16;
+    assert_eq!(
+        alloc_tcp_port(&mut next2, &tcp_tuples, dst2, local_ip),
+        Some(40_000)
+    );
+
+    // Occupy all 20,001 ports (40_000..=60_000) for dst1 -> returns None.
+    for p in 40_000..=60_000 {
+        tcp_tuples.insert((dst1, SocketAddr::new(local_ip, p)), h);
+    }
+    let mut next3 = 45_000u16;
+    assert_eq!(
+        alloc_tcp_port(&mut next3, &tcp_tuples, dst1, local_ip),
+        None
+    );
+}
+
+#[test]
+fn udp_sender_clone_only_closes_port_on_final_drop() {
+    let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::channel(4);
+    let sender1 = super::UdpSender {
+        local_port: 41_234,
+        cmd_tx: cmd_tx.clone(),
+        default_dst: "1.1.1.1:53".parse().unwrap(),
+        _guard: Arc::new(super::UdpPortGuard {
+            local_port: 41_234,
+            cmd_tx,
+        }),
+    };
+    let sender2 = sender1.clone();
+    drop(sender1);
+    assert!(
+        cmd_rx.try_recv().is_err(),
+        "dropping a non-final UdpSender clone must not send CloseUdp"
+    );
+    drop(sender2);
+    match cmd_rx.try_recv() {
+        Ok(super::OutboundCmd::CloseUdp { local_port }) => assert_eq!(local_port, 41_234),
+        Ok(_) => panic!("expected OutboundCmd::CloseUdp on final drop"),
+        Err(err) => panic!("expected CloseUdp on final drop, got {err:?}"),
+    }
 }

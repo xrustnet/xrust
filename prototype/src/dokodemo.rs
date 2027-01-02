@@ -24,6 +24,8 @@ use crate::udp::{self, ContextInfo, Packet};
 const MAX_DATAGRAM: usize = 65_535;
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const MAX_UDP_SESSIONS: usize = 4096;
+const MAX_TPROXY_REPLY_SOCKETS: usize = 1024;
+const TPROXY_REPLY_IDLE: Duration = Duration::from_secs(120);
 
 pub struct Inbound {
     pub tag: String,
@@ -34,6 +36,7 @@ pub struct Inbound {
     tcp: bool,
     udp: bool,
     follow_redirect: bool,
+    user_level: u32,
     /// Local port -> (rewrite host, rewrite port), see Xray `portMap`.
     port_map: HashMap<u16, (Option<Host>, Option<u16>)>,
     socket_options: crate::config::SocketOptions,
@@ -126,7 +129,6 @@ impl Inbound {
             serde_json::from_value(value).context("invalid dokodemo-door/tunnel inbound")?;
         ensure!(!profile.port.is_empty(), "invalid dokodemo-door port");
         let settings = profile.settings.unwrap_or_default();
-        let _ = settings.user_level;
         let parts = match settings.network.as_ref() {
             Some(list) => list.parts(),
             None => vec!["tcp"],
@@ -175,7 +177,6 @@ impl Inbound {
             .map(|port| SocketAddr::new(listen, *port))
             .collect();
         let socket_options = profile.stream_settings.sockopt;
-        socket_options.warn_unimplemented_inbound("dokodemo-door inbound");
         Ok(Self {
             tag: profile.tag,
             addresses,
@@ -184,25 +185,55 @@ impl Inbound {
             tcp,
             udp,
             follow_redirect: settings.follow_redirect,
+            user_level: settings.user_level,
             port_map,
             socket_options,
             sniffing: profile.sniffing.unwrap_or_default(),
         })
     }
 
+    fn is_udp_tproxy(&self) -> bool {
+        self.follow_redirect && self.socket_options.tproxy == crate::config::TProxyMode::TProxy
+    }
+
     pub(crate) fn networks(&self) -> (bool, bool) {
         (
             self.tcp,
-            self.udp && !(self.follow_redirect && self.target_host.is_none()),
+            self.udp
+                && !(self.follow_redirect && self.target_host.is_none() && !self.is_udp_tproxy()),
         )
     }
 
     pub(crate) fn bind_tcp(&self, address: SocketAddr) -> Result<TcpListener> {
+        if self.socket_options.tproxy == crate::config::TProxyMode::TProxy {
+            let mark = u32::try_from(self.socket_options.mark)
+                .ok()
+                .filter(|&m| m != 0);
+            return crate::tproxy::bind_tproxy_tcp_listener_with_options(
+                address,
+                self.socket_options.v6only,
+                mark,
+                Some(&self.socket_options),
+            )
+            .with_context(|| format!("bind dokodemo-door TPROXY TCP {address}"));
+        }
         crate::bind_tcp_listener(address, &self.socket_options)
             .with_context(|| format!("bind dokodemo-door TCP {address}"))
     }
 
     pub(crate) fn bind_udp(&self, address: SocketAddr) -> Result<UdpSocket> {
+        if self.socket_options.tproxy == crate::config::TProxyMode::TProxy {
+            let mark = u32::try_from(self.socket_options.mark)
+                .ok()
+                .filter(|&m| m != 0);
+            return crate::tproxy::bind_tproxy_udp_socket_with_options(
+                address,
+                self.socket_options.v6only,
+                mark,
+                Some(&self.socket_options),
+            )
+            .with_context(|| format!("bind dokodemo-door TPROXY UDP {address}"));
+        }
         let sock = socket2::Socket::new(
             socket2::Domain::for_address(address),
             socket2::Type::DGRAM,
@@ -228,14 +259,14 @@ impl Inbound {
     ) -> Vec<tokio::task::JoinHandle<Result<()>>> {
         let inbound = self;
         if inbound.udp && !inbound.networks().1 {
-            // UDP has no TPROXY/original-destination support: without a fixed target
-            // the socket would swallow datagrams silently, so do not bind it at all.
+            // Non-TPROXY followRedirect has no UDP original-destination support:
+            // without a fixed target the socket would swallow datagrams silently.
             crate::log::emit_inbound(
                 &inbound.tag,
                 crate::log::Level::Warning,
                 "proxy/dokodemo",
                 &format!(
-                    "{}: followRedirect over UDP is not supported without address/port, UDP listener disabled",
+                    "{}: followRedirect over UDP requires sockopt.tproxy=\"tproxy\" or address/port, UDP listener disabled",
                     crate::state::display_tag(&inbound.tag)
                 ),
             );
@@ -294,15 +325,15 @@ impl Inbound {
     }
 
     fn resolve_target_with_local(&self, socket: &TcpStream, local: SocketAddr) -> Result<Target> {
+        let local = canonical_address(local);
         if self.follow_redirect {
             // Xray replaces `dest` with the original destination entirely;
             // rewriteAddress/rewritePort do not override it.
             // In explicit TPROXY mode the kernel already exposes the original
             // destination via `socket.local_addr()`, so skip the failing
             // `getsockopt(SO_ORIGINAL_DST)` syscall.
-            if self.socket_options.tproxy != crate::config::TProxyMode::TProxy
-                && let Some(orig) = original_dst(socket, local)
-            {
+            let is_tproxy = self.socket_options.tproxy == crate::config::TProxyMode::TProxy;
+            if !is_tproxy && let Some(orig) = original_dst(socket, local) {
                 let orig = canonical_address(orig);
                 return Ok(Target {
                     host: Host::Ip(orig.ip()),
@@ -310,8 +341,11 @@ impl Inbound {
                 });
             }
             let is_own_listener = self.addresses.iter().any(|address| {
-                *address == local
-                    || (address.ip().is_unspecified() && address.port() == local.port())
+                let address = canonical_address(*address);
+                address == local
+                    || (address.ip().is_unspecified()
+                        && address.port() == local.port()
+                        && (!is_tproxy || local.ip().is_loopback() || local.ip().is_unspecified()))
             });
             if !is_own_listener {
                 return Ok(Target {
@@ -475,31 +509,40 @@ async fn handle_tcp(
         peer,
         listener,
     };
-    if inbound.sniffing.enabled {
-        crate::relay_sniffed_tcp(
-            socket,
-            backend,
-            &target,
-            &inbound.sniffing,
-            flow,
-            traffic,
-            None,
-            None,
-            None,
-        )
+    let user_level = inbound.user_level;
+    udp::USER_LEVEL
+        .scope(user_level, async {
+            if inbound.sniffing.enabled {
+                crate::relay_sniffed_tcp_level(
+                    crate::box_tunnel(socket),
+                    backend,
+                    &target,
+                    &inbound.sniffing,
+                    flow,
+                    traffic,
+                    None,
+                    None,
+                    None,
+                    user_level,
+                    crate::ReplyHeader::Empty,
+                    Vec::new(),
+                )
+                .await
+            } else {
+                let origin = crate::open_metered_tcp_level(
+                    backend,
+                    &target,
+                    &inbound.sniffing,
+                    flow,
+                    traffic,
+                    &Detected::default(),
+                    user_level,
+                )
+                .await?;
+                crate::relay_plain_tcp(socket, origin).await
+            }
+        })
         .await
-    } else {
-        let origin = crate::open_metered_tcp(
-            backend,
-            &target,
-            &inbound.sniffing,
-            flow,
-            traffic,
-            &Detected::default(),
-        )
-        .await?;
-        crate::relay_plain_tcp(socket, origin).await
-    }
 }
 
 const LRU_TOUCH_INTERVAL: Duration = Duration::from_secs(1);
@@ -670,6 +713,64 @@ impl Drop for UdpSession {
     }
 }
 
+/// Bounded, idle-evicted cache of transparent UDP sockets bound to each
+/// `orig_dst` so TPROXY UDP replies originate from the client's original
+/// destination address without opening a fresh FD per datagram.
+struct TproxyReplySockets {
+    mark: Option<u32>,
+    cache: std::sync::Mutex<SessionTable<Arc<UdpSocket>>>,
+}
+
+impl TproxyReplySockets {
+    fn new(max_sockets: usize, idle_timeout: Duration, mark: Option<u32>) -> Self {
+        Self {
+            mark,
+            cache: std::sync::Mutex::new(SessionTable::new(max_sockets, idle_timeout)),
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn get_or_bind_with<F>(
+        &self,
+        orig_dst: SocketAddr,
+        now: Instant,
+        bind: F,
+    ) -> Result<Arc<UdpSocket>>
+    where
+        F: FnOnce(SocketAddr, Option<u32>) -> Result<UdpSocket>,
+    {
+        let orig_dst = canonical_address(orig_dst);
+        {
+            let mut cache = self.cache.lock().unwrap();
+            if let Some(sock) = cache.touch_if_live(orig_dst, now, |_| true) {
+                return Ok(sock.clone());
+            }
+        }
+        let bound = Arc::new(bind(orig_dst, self.mark)?);
+        let mut cache = self.cache.lock().unwrap();
+        if let Some(sock) = cache.touch_if_live(orig_dst, now, |_| true) {
+            return Ok(sock.clone());
+        }
+        cache.insert(orig_dst, bound.clone(), now, |_| true);
+        Ok(bound)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn get_or_bind(&self, orig_dst: SocketAddr, now: Instant) -> Result<Arc<UdpSocket>> {
+        self.get_or_bind_with(orig_dst, now, crate::tproxy::bind_tproxy_udp_reply_socket)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn get_or_bind(&self, orig_dst: SocketAddr, now: Instant) -> Result<Arc<UdpSocket>> {
+        let _ = (orig_dst, now);
+        bail!("TPROXY UDP reply sockets are only supported on Linux")
+    }
+
+    fn sweep(&self, now: Instant) {
+        self.cache.lock().unwrap().sweep(now, |_| true);
+    }
+}
+
 async fn serve_udp(
     socket: Arc<UdpSocket>,
     inbound: Arc<Inbound>,
@@ -677,17 +778,32 @@ async fn serve_udp(
     traffic: Arc<Traffic>,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
-    if inbound.follow_redirect && inbound.target_host.is_none() {
+    let tproxy_udp = inbound.is_udp_tproxy();
+    if inbound.follow_redirect && inbound.target_host.is_none() && !tproxy_udp {
         return Ok(());
     }
     let local_addr = socket.local_addr()?;
     let fixed_target = inbound.fixed_target(local_addr);
     let listener = canonical_address(local_addr);
     let mut sessions: SessionTable<UdpSession> = SessionTable::new(MAX_UDP_SESSIONS, UDP_IDLE);
-    let mut batch = crate::tproxy::UdpRecvBatch::new_without_orig_dst(
-        crate::tproxy::DEFAULT_RECV_BATCH_SIZE,
-        MAX_DATAGRAM,
-    );
+    let reply_sockets = tproxy_udp.then(|| {
+        let mark = u32::try_from(inbound.socket_options.mark)
+            .ok()
+            .filter(|&m| m != 0);
+        Arc::new(TproxyReplySockets::new(
+            MAX_TPROXY_REPLY_SOCKETS,
+            TPROXY_REPLY_IDLE,
+            mark,
+        ))
+    });
+    let mut batch = if tproxy_udp {
+        crate::tproxy::UdpRecvBatch::new(crate::tproxy::DEFAULT_RECV_BATCH_SIZE, MAX_DATAGRAM)
+    } else {
+        crate::tproxy::UdpRecvBatch::new_without_orig_dst(
+            crate::tproxy::DEFAULT_RECV_BATCH_SIZE,
+            MAX_DATAGRAM,
+        )
+    };
     let mut sweep = tokio::time::interval(Duration::from_secs(30));
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -701,6 +817,9 @@ async fn serve_udp(
             _ = sweep.tick() => {
                 let now = Instant::now();
                 sessions.sweep(now, |s| !s.task.is_finished());
+                if let Some(cache) = &reply_sockets {
+                    cache.sweep(now);
+                }
             }
             recv = batch.recv_from(&socket) => {
                 if recv.is_err() {
@@ -726,6 +845,18 @@ async fn serve_udp(
                     if banned {
                         continue;
                     }
+                    let tproxy_target = if tproxy_udp {
+                        if let Some(orig_dst) = pkt.orig_dst {
+                            Some(Target::socket(canonical_address(orig_dst)))
+                        } else if inbound.target_host.is_some() {
+                            None
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        None
+                    };
+                    let target_ref = tproxy_target.as_ref().unwrap_or(&fixed_target);
                     let data = pkt.data;
                     if let Some(session) =
                         sessions.touch_if_live(peer, now, |s| !s.task.is_finished())
@@ -734,7 +865,7 @@ async fn serve_udp(
                         // route without cloning `fixed_target` (`Host::Name`),
                         // allocating a `Vec<u8>`, or waking the session task.
                         if !inbound.sniffing.udp_bittorrent(data)
-                            && session.direct.try_send(&fixed_target, data)
+                            && session.direct.try_send(target_ref, data)
                         {
                             continue;
                         }
@@ -742,7 +873,7 @@ async fn serve_udp(
                         if session
                             .tx
                             .try_send(Packet {
-                                target: fixed_target.clone(),
+                                target: tproxy_target.unwrap_or_else(|| fixed_target.clone()),
                                 data: Bytes::copy_from_slice(data),
                             })
                             .is_err()
@@ -756,7 +887,7 @@ async fn serve_udp(
                     direct.queue();
                     if up_tx
                         .try_send(Packet {
-                            target: fixed_target.clone(),
+                            target: tproxy_target.unwrap_or_else(|| fixed_target.clone()),
                             data: Bytes::copy_from_slice(data),
                         })
                         .is_err()
@@ -768,7 +899,9 @@ async fn serve_udp(
                     let backend = backend.clone();
                     let traffic = traffic.clone();
                     let direct_for_task = direct.clone();
+                    let reply_sockets_for_task = reply_sockets.clone();
                     let task = tokio::spawn(async move {
+                        let user_level = inbound.user_level;
                         let flow = Flow {
                             inbound: &inbound.tag,
                             email: "",
@@ -783,19 +916,79 @@ async fn serve_udp(
                             flow,
                             sniffing: &inbound.sniffing,
                         };
-                        // Replies are sent straight onto the inbound UDP socket
-                        // by whichever route receiver gets them, without an extra
-                        // channel hop or session-task wakeup.
-                        let seal: Box<udp::Seal> = Box::new(move |reply, wire| {
-                            wire.clear();
-                            wire.extend_from_slice(&reply.data);
-                            (wire.len() <= MAX_DATAGRAM).then_some(raw_peer)
-                        });
-                        let replies =
-                            udp::Replies::Datagram(Arc::new(udp::DatagramSink::new(sock, seal)));
-                        let _ =
-                            udp::relay_packets_with(up_rx, replies, &info, Some(&direct_for_task))
-                                .await;
+                        udp::USER_LEVEL
+                            .scope(user_level, async {
+                                if let Some(reply_sockets) = reply_sockets_for_task {
+                                    let (reply_tx, mut reply_rx) = mpsc::channel::<Packet>(64);
+                                    let replies = udp::Replies::Packets(reply_tx);
+                                    let forward_replies = async {
+                                        while let Some(reply) = reply_rx.recv().await {
+                                            if reply.data.len() > MAX_DATAGRAM {
+                                                continue;
+                                            }
+                                            let Host::Ip(src_ip) = reply.target.host else {
+                                                continue;
+                                            };
+                                            let reply_src = canonical_address(SocketAddr::new(
+                                                src_ip,
+                                                reply.target.port,
+                                            ));
+                                            if reply_src.port() == 0
+                                                || reply_src.is_ipv4() != peer.is_ipv4()
+                                            {
+                                                continue;
+                                            }
+                                            match reply_sockets
+                                                .get_or_bind(reply_src, Instant::now())
+                                            {
+                                                Ok(reply_sock) => {
+                                                    let _ =
+                                                        reply_sock.send_to(&reply.data, peer).await;
+                                                }
+                                                Err(err) => {
+                                                    crate::log::emit_inbound(
+                                                        &inbound.tag,
+                                                        crate::log::Level::Debug,
+                                                        "proxy/dokodemo",
+                                                        &format!(
+                                                            "TPROXY UDP reply bind {reply_src} failed: {err:#}"
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    };
+                                    let _ = tokio::join!(
+                                        udp::relay_packets_with(
+                                            up_rx,
+                                            replies,
+                                            &info,
+                                            Some(&direct_for_task),
+                                        ),
+                                        forward_replies,
+                                    );
+                                } else {
+                                    // Replies are sent straight onto the inbound UDP socket
+                                    // by whichever route receiver gets them, without an extra
+                                    // channel hop or session-task wakeup.
+                                    let seal: Box<udp::Seal> = Box::new(move |reply, wire| {
+                                        wire.clear();
+                                        wire.extend_from_slice(&reply.data);
+                                        (wire.len() <= MAX_DATAGRAM).then_some(raw_peer)
+                                    });
+                                    let replies = udp::Replies::Datagram(Arc::new(
+                                        udp::DatagramSink::new(sock, seal),
+                                    ));
+                                    let _ = udp::relay_packets_with(
+                                        up_rx,
+                                        replies,
+                                        &info,
+                                        Some(&direct_for_task),
+                                    )
+                                    .await;
+                                }
+                            })
+                            .await;
                     });
                     sessions.insert(
                         peer,
@@ -982,5 +1175,203 @@ mod tests {
         // Sweep after idle_timeout removes expired entries.
         table.sweep(base + Duration::from_secs(200), |s| s.1);
         assert!(table.entries.is_empty());
+    }
+
+    #[test]
+    fn tproxy_follow_redirect_keeps_udp_enabled_and_preserves_user_level() {
+        let tproxy_in = Inbound::parse(serde_json::json!({
+            "tag": "tproxy-in",
+            "listen": "0.0.0.0",
+            "port": 12345,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp,udp",
+                "followRedirect": true,
+                "userLevel": 3
+            },
+            "streamSettings": {
+                "sockopt": {
+                    "tproxy": "tproxy",
+                    "mark": 255
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(tproxy_in.networks(), (true, true));
+        assert!(tproxy_in.is_udp_tproxy());
+        assert_eq!(tproxy_in.user_level, 3);
+
+        // REDIRECT mode without a fixed target still disables UDP.
+        let redirect_in = Inbound::parse(serde_json::json!({
+            "tag": "redirect-in",
+            "listen": "0.0.0.0",
+            "port": 12345,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp,udp",
+                "followRedirect": true
+            },
+            "streamSettings": {
+                "sockopt": {
+                    "tproxy": "redirect"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(redirect_in.networks(), (true, false));
+        assert!(!redirect_in.is_udp_tproxy());
+    }
+
+    #[tokio::test]
+    async fn tproxy_resolve_target_allows_external_ip_matching_listener_port() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = TcpStream::connect(addr).await.unwrap();
+        let (server, _) = listener.accept().await.unwrap();
+
+        let tproxy_in = Inbound::parse(serde_json::json!({
+            "tag": "tproxy-in",
+            "listen": "0.0.0.0",
+            "port": 12345,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp,udp",
+                "followRedirect": true
+            },
+            "streamSettings": {
+                "sockopt": {
+                    "tproxy": "tproxy"
+                }
+            }
+        }))
+        .unwrap();
+
+        // External destination sharing listener port 12345 MUST NOT be misclassified
+        // as own listener in TPROXY mode.
+        let external = "1.1.1.1:12345".parse().unwrap();
+        let target = tproxy_in
+            .resolve_target_with_local(&server, external)
+            .unwrap();
+        assert_eq!(
+            target,
+            Target {
+                host: Host::Ip("1.1.1.1".parse().unwrap()),
+                port: 12345,
+            }
+        );
+
+        // IPv4-mapped external destination sharing port 12345 is canonicalized and allowed.
+        let mapped_external = "[::ffff:8.8.8.8]:12345".parse().unwrap();
+        let target = tproxy_in
+            .resolve_target_with_local(&server, mapped_external)
+            .unwrap();
+        assert_eq!(
+            target,
+            Target {
+                host: Host::Ip("8.8.8.8".parse().unwrap()),
+                port: 12345,
+            }
+        );
+
+        // Loopback on listener port IS treated as own listener (fails with no static fallback).
+        let loopback = "127.0.0.1:12345".parse().unwrap();
+        assert!(
+            tproxy_in
+                .resolve_target_with_local(&server, loopback)
+                .is_err()
+        );
+
+        // Explicit non-unspecified listen IP matches only that exact IP:port.
+        let explicit_in = Inbound::parse(serde_json::json!({
+            "tag": "tproxy-explicit",
+            "listen": "192.0.2.1",
+            "port": 12345,
+            "protocol": "dokodemo-door",
+            "settings": {
+                "network": "tcp",
+                "followRedirect": true
+            },
+            "streamSettings": {
+                "sockopt": {
+                    "tproxy": "tproxy"
+                }
+            }
+        }))
+        .unwrap();
+        assert!(
+            explicit_in
+                .resolve_target_with_local(&server, "192.0.2.1:12345".parse().unwrap())
+                .is_err()
+        );
+        assert_eq!(
+            explicit_in
+                .resolve_target_with_local(&server, external)
+                .unwrap(),
+            Target {
+                host: Host::Ip("1.1.1.1".parse().unwrap()),
+                port: 12345,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn tproxy_reply_sockets_caches_bounds_and_evicts_idle() {
+        let cache = TproxyReplySockets::new(2, Duration::from_secs(60), Some(255));
+        let base = Instant::now();
+        let d1: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let d2: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let d3: SocketAddr = "9.9.9.9:53".parse().unwrap();
+        let mut binds = 0usize;
+        let mut marks = Vec::new();
+        let bind_loopback = |_: SocketAddr, mark: Option<u32>| -> Result<UdpSocket> {
+            let std_sock = std::net::UdpSocket::bind("127.0.0.1:0")?;
+            std_sock.set_nonblocking(true)?;
+            let _ = mark;
+            Ok(UdpSocket::from_std(std_sock)?)
+        };
+
+        let s1 = cache
+            .get_or_bind_with(d1, base, |addr, mark| {
+                binds += 1;
+                marks.push(mark);
+                bind_loopback(addr, mark)
+            })
+            .unwrap();
+        // Repeat lookup hits cache (including IPv4-mapped form) without rebinding.
+        let s1_again = cache
+            .get_or_bind_with("[::ffff:1.1.1.1]:53".parse().unwrap(), base, |_, _| {
+                panic!("expected cache hit");
+            })
+            .unwrap();
+        assert!(Arc::ptr_eq(&s1, &s1_again));
+        assert_eq!(binds, 1);
+        assert_eq!(marks, vec![Some(255)]);
+
+        let _s2 = cache
+            .get_or_bind_with(d2, base + Duration::from_secs(1), |addr, mark| {
+                binds += 1;
+                bind_loopback(addr, mark)
+            })
+            .unwrap();
+        // Touch d1 after LRU_TOUCH_INTERVAL so d2 becomes the LRU entry.
+        let _ = cache
+            .get_or_bind_with(d1, base + Duration::from_secs(5), |_, _| {
+                panic!("expected cache hit");
+            })
+            .unwrap();
+        // Inserting d3 evicts d2 (capacity = 2).
+        let _s3 = cache
+            .get_or_bind_with(d3, base + Duration::from_secs(6), |addr, mark| {
+                binds += 1;
+                bind_loopback(addr, mark)
+            })
+            .unwrap();
+        assert_eq!(cache.cache.lock().unwrap().entries.len(), 2);
+        assert!(cache.cache.lock().unwrap().entries.contains_key(&d1));
+        assert!(cache.cache.lock().unwrap().entries.contains_key(&d3));
+
+        // Sweep after idle timeout evicts everything.
+        cache.sweep(base + Duration::from_secs(120));
+        assert!(cache.cache.lock().unwrap().entries.is_empty());
     }
 }

@@ -36,6 +36,157 @@ fn compute_slot_stride(slot_size: usize) -> usize {
     stride
 }
 
+/// Computes the maximum byte size of a single GSO `sendmsg(2)` batch for
+/// `segment_size`, respecting both `MAX_GSO_SEGMENTS` (64) and
+/// `MAX_GSO_TOTAL_BYTES` (65,487). Returns `None` when fewer than 2 segments
+/// fit (in which case callers fall back to individual datagram sends).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn gso_max_batch_bytes(segment_size: u16) -> Option<usize> {
+    let seg = segment_size as usize;
+    if seg == 0 {
+        return None;
+    }
+    let max_segs = MAX_GSO_SEGMENTS.min(MAX_GSO_TOTAL_BYTES / seg);
+    if max_segs < 2 {
+        return None;
+    }
+    Some(max_segs * seg)
+}
+
+/// Validates `recvmsg(2)` `msg_flags` for GRO receives.
+///
+/// Rejects `MSG_CTRUNC` (truncated ancillary data would drop the `UDP_GRO`
+/// cmsg and cause a coalesced multi-datagram buffer to be misparsed as a single
+/// corrupt datagram) and `MSG_TRUNC` (truncated payload).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn validate_recv_gro_flags(msg_flags: i32, ctrunc_flag: i32, trunc_flag: i32) -> io::Result<()> {
+    if (msg_flags & ctrunc_flag) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated UDP GRO control message (MSG_CTRUNC)",
+        ));
+    }
+    if (msg_flags & trunc_flag) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated UDP GRO datagram (MSG_TRUNC)",
+        ));
+    }
+    Ok(())
+}
+
+/// Validates that a `UDP_GRO` cmsg carries at least `size_of::<u16>()` bytes
+/// both according to `cmsg_len` and within `[msg_control, control_end)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn validate_cmsg_u16_bounds(
+    cmsg_len: usize,
+    required_cmsg_len: usize,
+    data_addr: usize,
+    control_end: usize,
+) -> bool {
+    cmsg_len >= required_cmsg_len
+        && data_addr
+            .checked_add(std::mem::size_of::<u16>())
+            .is_some_and(|end| end <= control_end)
+}
+
+/// Maps the byte count returned by a GSO `sendmsg(2)` call to the number of
+/// complete leading datagrams delivered.
+///
+/// Returns `0` when `bytes_sent < payloads[0].len()` (including `0`) so the
+/// caller never falsely claims packet 0 was sent and silently drops it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn gso_sent_packet_count(payloads: &[&[u8]], total_bytes: usize, bytes_sent: usize) -> usize {
+    if bytes_sent >= total_bytes {
+        return payloads.len();
+    }
+    let mut acc = 0usize;
+    let mut sent_pkts = 0usize;
+    for payload in payloads {
+        acc += payload.len();
+        if acc <= bytes_sent {
+            sent_pkts += 1;
+        } else {
+            break;
+        }
+    }
+    sent_pkts
+}
+
+/// Returns `true` when a per-socket GSO error indicates a persistent socket/NIC
+/// incompatibility (`EIO` / `EINVAL`) rather than a transient per-packet PMTU
+/// error (`EMSGSIZE`).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[inline]
+fn should_record_gso_failed_os_error(raw_os_error: Option<i32>) -> bool {
+    matches!(raw_os_error, Some(libc::EIO | libc::EINVAL))
+}
+
+/// Small bounded cache of `(fd, socket_identity)` pairs whose NIC/route
+/// rejected GSO (`EIO`/`EINVAL`).
+///
+/// Keying by `(fd, identity)` avoids poisoning a future unrelated socket that
+/// reuses the same `RawFd` after close: the `identity` callback is only invoked
+/// on the rare path where `fd` appears in the 4-entry cache, so healthy sockets
+/// pay zero syscalls.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct GsoFailedCache {
+    entries: [Option<(i32, (u64, u64))>; 4],
+    next: usize,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl GsoFailedCache {
+    fn new() -> Self {
+        Self {
+            entries: [None; 4],
+            next: 0,
+        }
+    }
+
+    #[inline]
+    fn contains_matching(
+        &mut self,
+        fd: i32,
+        current_id: impl FnOnce(i32) -> Option<(u64, u64)>,
+    ) -> bool {
+        let Some(pos) = self
+            .entries
+            .iter()
+            .position(|entry| entry.is_some_and(|(cached_fd, _)| cached_fd == fd))
+        else {
+            return false;
+        };
+        let (_, cached_id) = self.entries[pos].unwrap();
+        if current_id(fd) == Some(cached_id) {
+            true
+        } else {
+            // The fd was closed and reused by a different socket; evict stale entry.
+            self.entries[pos] = None;
+            false
+        }
+    }
+
+    fn record(&mut self, fd: i32, id: (u64, u64)) {
+        for slot in &mut self.entries {
+            if slot.is_some_and(|(cached_fd, _)| cached_fd == fd) {
+                *slot = Some((fd, id));
+                return;
+            }
+        }
+        if let Some(empty) = self.entries.iter_mut().find(|slot| slot.is_none()) {
+            *empty = Some((fd, id));
+            return;
+        }
+        self.entries[self.next] = Some((fd, id));
+        self.next = (self.next + 1) % self.entries.len();
+    }
+}
+
 /// Computes the longest leading prefix of `payloads` eligible for scatter-gather
 /// `UDP_SEGMENT` GSO coalescing without altering wire datagram boundaries.
 ///
@@ -212,7 +363,8 @@ impl RecvGroBatch {
         } else {
             self.segment_size as usize
         };
-        data.chunks(step)
+        let empty_once = (self.bytes == 0).then_some(&buf[..0]);
+        empty_once.into_iter().chain(data.chunks(step))
     }
 }
 
@@ -518,9 +670,10 @@ mod imp {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::{
-        DEFAULT_GSO_SEGMENT_SIZE, MAX_GSO_SEGMENTS, RawBuf, RecvGroBatch, UNSPECIFIED_ADDR,
+        DEFAULT_GSO_SEGMENT_SIZE, GsoFailedCache, RawBuf, RecvGroBatch, UNSPECIFIED_ADDR,
         UdpOffloadCapabilities, UdpOffloadConfig, compute_gso_run, compute_slot_stride,
-        send_chunked_fallback,
+        gso_max_batch_bytes, gso_sent_packet_count, send_chunked_fallback,
+        should_record_gso_failed_os_error, validate_cmsg_u16_bounds, validate_recv_gro_flags,
     };
 
     // Linux <linux/udp.h> constants.
@@ -590,11 +743,15 @@ mod imp {
         applied
     }
 
-    fn is_gso_unsupported_err(err: &io::Error) -> bool {
-        matches!(
-            err.raw_os_error(),
-            Some(libc::EIO | libc::EINVAL | libc::ENOPROTOOPT | libc::EOPNOTSUPP | libc::ENOSYS)
-        )
+    fn socket_identity(fd: RawFd) -> Option<(u64, u64)> {
+        let mut st = MaybeUninit::<libc::stat>::uninit();
+        let ret = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+        if ret == 0 {
+            let st = unsafe { st.assume_init() };
+            Some((st.st_dev as u64, st.st_ino as u64))
+        } else {
+            None
+        }
     }
 
     fn is_gso_local_fallback_err(err: &io::Error) -> bool {
@@ -624,15 +781,16 @@ mod imp {
         payload: &[u8],
         segment_size: u16,
     ) -> io::Result<usize> {
-        if segment_size == 0
-            || payload.len() <= segment_size as usize
+        let Some(max_batch) = gso_max_batch_bytes(segment_size) else {
+            return send_chunked_fallback(socket, dst, payload, segment_size);
+        };
+        if payload.len() <= segment_size as usize
             || !super::capabilities().gso
             || GSO_DISABLED.load(Ordering::Relaxed)
         {
             return send_chunked_fallback(socket, dst, payload, segment_size);
         }
 
-        let max_batch = (segment_size as usize).saturating_mul(MAX_GSO_SEGMENTS);
         let mut total_sent = 0usize;
         let mut use_gso = true;
         for batch in payload.chunks(max_batch) {
@@ -646,11 +804,11 @@ mod imp {
             }
             match sendmsg_gso(socket.as_raw_fd(), dst, batch, segment_size) {
                 Ok(n) => total_sent += n,
-                Err(err) if is_gso_unsupported_err(&err) => {
+                Err(err) if is_gso_local_fallback_err(&err) => {
                     use_gso = false;
                     // Only disable GSO process-wide when the kernel lacks GSO
-                    // support; a per-NIC/per-route EIO or EINVAL must not poison
-                    // healthy interfaces.
+                    // support; a per-NIC/per-route EIO, EINVAL, or transient
+                    // EMSGSIZE must not poison healthy interfaces.
                     if is_gso_permanently_unsupported_err(&err) {
                         GSO_DISABLED.store(true, Ordering::Relaxed);
                     }
@@ -777,13 +935,14 @@ mod imp {
 
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_name = storage.as_mut_ptr().cast();
-        msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1 as _;
         msg.msg_control = unsafe { cmsg_buf.bytes.as_mut_ptr() }.cast();
-        msg.msg_controllen = 128 as _;
 
         let bytes = loop {
+            msg.msg_namelen = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+            msg.msg_controllen = 128 as _;
+            msg.msg_flags = 0;
             let ret = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, 0) };
             if ret >= 0 {
                 break ret as usize;
@@ -794,12 +953,29 @@ mod imp {
             }
         };
 
+        validate_recv_gro_flags(msg.msg_flags, libc::MSG_CTRUNC, libc::MSG_TRUNC)?;
+
+        let control_start = msg.msg_control as usize;
+        let control_end = control_start.saturating_add(msg.msg_controllen as usize);
+        let required_cmsg_len = unsafe { libc::CMSG_LEN(mem::size_of::<u16>() as u32) } as usize;
         let mut segment_size = 0u16;
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
             while !cmsg.is_null() {
                 if (*cmsg).cmsg_level == SOL_UDP && (*cmsg).cmsg_type == UDP_GRO {
-                    segment_size = ptr::read_unaligned(libc::CMSG_DATA(cmsg).cast::<u16>());
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    if !validate_cmsg_u16_bounds(
+                        (*cmsg).cmsg_len as usize,
+                        required_cmsg_len,
+                        data_ptr as usize,
+                        control_end,
+                    ) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "truncated UDP_GRO control message payload",
+                        ));
+                    }
+                    segment_size = ptr::read_unaligned(data_ptr.cast::<u16>());
                     break;
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -1083,20 +1259,23 @@ mod imp {
             &mut self,
             socket: &tokio::net::UdpSocket,
         ) -> io::Result<usize> {
-            if self.dirty_unconnected > 0 {
-                let storage_len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
-                for mmsg in &mut self.msgs_unconnected[..self.dirty_unconnected] {
-                    mmsg.msg_hdr.msg_namelen = storage_len;
-                    mmsg.msg_hdr.msg_flags = 0;
-                    mmsg.msg_len = 0;
+            loop {
+                if self.dirty_unconnected > 0 {
+                    let storage_len = mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+                    for mmsg in &mut self.msgs_unconnected[..self.dirty_unconnected] {
+                        mmsg.msg_hdr.msg_namelen = storage_len;
+                        mmsg.msg_hdr.msg_flags = 0;
+                        mmsg.msg_len = 0;
+                    }
+                    self.dirty_unconnected = 0;
                 }
-                self.dirty_unconnected = 0;
-            }
-            self.count = 0;
+                self.count = 0;
 
-            let n =
-                match Self::recvmmsg_raw(socket, self.msgs_unconnected.as_mut_ptr(), self.capacity)
-                {
+                let n = match Self::recvmmsg_raw(
+                    socket,
+                    self.msgs_unconnected.as_mut_ptr(),
+                    self.capacity,
+                ) {
                     Ok(n) => n.min(self.capacity),
                     Err(err) => {
                         if err.kind() != io::ErrorKind::WouldBlock {
@@ -1105,28 +1284,31 @@ mod imp {
                         return Err(err);
                     }
                 };
-            self.dirty_unconnected = n;
+                self.dirty_unconnected = n;
 
-            let mut valid = 0usize;
-            for i in 0..n {
-                let namelen = self.msgs_unconnected[i].msg_hdr.msg_namelen as usize;
-                let Ok(addr) = (unsafe {
-                    storage_to_socket_addr(
-                        self.storages
-                            .as_ptr()
-                            .add(i)
-                            .cast::<libc::sockaddr_storage>(),
-                        namelen,
-                    )
-                }) else {
-                    continue;
-                };
-                let len = (self.msgs_unconnected[i].msg_len as usize).min(self.slot_size);
-                self.meta[valid] = RecvMeta { slot: i, len, addr };
-                valid += 1;
+                let mut valid = 0usize;
+                for i in 0..n {
+                    let namelen = self.msgs_unconnected[i].msg_hdr.msg_namelen as usize;
+                    let Ok(addr) = (unsafe {
+                        storage_to_socket_addr(
+                            self.storages
+                                .as_ptr()
+                                .add(i)
+                                .cast::<libc::sockaddr_storage>(),
+                            namelen,
+                        )
+                    }) else {
+                        continue;
+                    };
+                    let len = (self.msgs_unconnected[i].msg_len as usize).min(self.slot_size);
+                    self.meta[valid] = RecvMeta { slot: i, len, addr };
+                    valid += 1;
+                }
+                if valid > 0 {
+                    self.count = valid;
+                    return Ok(valid);
+                }
             }
-            self.count = valid;
-            Ok(valid)
         }
 
         pub(super) fn try_recv(&mut self, socket: &tokio::net::UdpSocket) -> io::Result<usize> {
@@ -1197,8 +1379,7 @@ mod imp {
         iovs: RawBuf<libc::iovec>,
         storages: RawBuf<MaybeUninit<libc::sockaddr_storage>>,
         capacity: usize,
-        gso_failed_fds: [RawFd; 4],
-        gso_failed_next: usize,
+        gso_failed: GsoFailedCache,
     }
 
     impl SendBatchInner {
@@ -1239,26 +1420,13 @@ mod imp {
                 iovs,
                 storages,
                 capacity,
-                gso_failed_fds: [-1; 4],
-                gso_failed_next: 0,
+                gso_failed: GsoFailedCache::new(),
             }
         }
 
         #[inline]
         pub(super) fn capacity(&self) -> usize {
             self.capacity
-        }
-
-        #[inline]
-        fn is_gso_failed_fd(&self, fd: RawFd) -> bool {
-            self.gso_failed_fds.contains(&fd)
-        }
-
-        fn record_gso_failed_fd(&mut self, fd: RawFd) {
-            if !self.gso_failed_fds.contains(&fd) {
-                self.gso_failed_fds[self.gso_failed_next] = fd;
-                self.gso_failed_next = (self.gso_failed_next + 1) % self.gso_failed_fds.len();
-            }
         }
 
         pub(super) fn try_send_to(
@@ -1330,7 +1498,7 @@ mod imp {
             if n >= 2
                 && super::capabilities().gso
                 && !GSO_DISABLED.load(Ordering::Relaxed)
-                && !self.is_gso_failed_fd(fd)
+                && !self.gso_failed.contains_matching(fd, socket_identity)
             {
                 if let Some((gso_len, seg_size, total_bytes)) = compute_gso_run(&payloads[..n]) {
                     match unsafe {
@@ -1344,26 +1512,21 @@ mod imp {
                         )
                     } {
                         Ok(bytes_sent) => {
-                            if bytes_sent >= total_bytes {
-                                return Ok(gso_len);
-                            }
-                            let mut acc = 0usize;
-                            let mut sent_pkts = 0usize;
-                            for payload in &payloads[..gso_len] {
-                                acc += payload.len();
-                                if acc <= bytes_sent {
-                                    sent_pkts += 1;
-                                } else {
-                                    break;
-                                }
-                            }
-                            return Ok(sent_pkts.max(1));
+                            let sent_pkts = gso_sent_packet_count(
+                                &payloads[..gso_len],
+                                total_bytes,
+                                bytes_sent,
+                            );
+                            return Ok(sent_pkts);
                         }
                         Err(err) if is_gso_local_fallback_err(&err) => {
                             if is_gso_permanently_unsupported_err(&err) {
                                 GSO_DISABLED.store(true, Ordering::Relaxed);
+                            } else if should_record_gso_failed_os_error(err.raw_os_error())
+                                && let Some(id) = socket_identity(fd)
+                            {
+                                self.gso_failed.record(fd, id);
                             }
-                            self.record_gso_failed_fd(fd);
                             // Fall through to `sendmmsg` below.
                         }
                         Err(err) => return Err(err),
@@ -1495,12 +1658,19 @@ mod imp {
     }
 
     pub fn recv_gro_batch(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<RecvGroBatch> {
-        let (bytes, peer) = socket.recv_from(buf)?;
-        Ok(RecvGroBatch {
-            bytes,
-            segment_size: 0,
-            peer,
-        })
+        loop {
+            match socket.recv_from(buf) {
+                Ok((bytes, peer)) => {
+                    return Ok(RecvGroBatch {
+                        bytes,
+                        segment_size: 0,
+                        peer,
+                    });
+                }
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     pub(super) struct RecvBatchInner {
@@ -1570,21 +1740,25 @@ mod imp {
             let slot_stride = self.slot_stride;
             for i in 0..self.capacity {
                 let start = i * slot_stride;
-                let mut slot = UninitSliceBuf {
-                    buf: &mut self.buf.as_mut_slice()[start..start + slot_size],
-                    written: 0,
-                };
-                match socket.try_recv_buf_from(&mut slot) {
-                    Ok((len, addr)) => {
-                        self.lens[i] = len.min(slot_size);
-                        self.addrs[i] = addr;
-                        self.count = i + 1;
-                    }
-                    Err(err) => {
-                        if self.count > 0 {
-                            return Ok(self.count);
+                loop {
+                    let mut slot = UninitSliceBuf {
+                        buf: &mut self.buf.as_mut_slice()[start..start + slot_size],
+                        written: 0,
+                    };
+                    match socket.try_recv_buf_from(&mut slot) {
+                        Ok((len, addr)) => {
+                            self.lens[i] = len.min(slot_size);
+                            self.addrs[i] = addr;
+                            self.count = i + 1;
+                            break;
                         }
-                        return Err(err);
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            if self.count > 0 {
+                                return Ok(self.count);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1597,20 +1771,24 @@ mod imp {
             let slot_stride = self.slot_stride;
             for i in 0..self.capacity {
                 let start = i * slot_stride;
-                let mut slot = UninitSliceBuf {
-                    buf: &mut self.buf.as_mut_slice()[start..start + slot_size],
-                    written: 0,
-                };
-                match socket.try_recv_buf(&mut slot) {
-                    Ok(len) => {
-                        self.lens[i] = len.min(slot_size);
-                        self.count = i + 1;
-                    }
-                    Err(err) => {
-                        if self.count > 0 {
-                            return Ok(self.count);
+                loop {
+                    let mut slot = UninitSliceBuf {
+                        buf: &mut self.buf.as_mut_slice()[start..start + slot_size],
+                        written: 0,
+                    };
+                    match socket.try_recv_buf(&mut slot) {
+                        Ok(len) => {
+                            self.lens[i] = len.min(slot_size);
+                            self.count = i + 1;
+                            break;
                         }
-                        return Err(err);
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            if self.count > 0 {
+                                return Ok(self.count);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1645,13 +1823,19 @@ mod imp {
             }
             let mut sent = 0usize;
             for &(payload, dst) in &packets[..n] {
-                match socket.try_send_to(payload, dst) {
-                    Ok(_) => sent += 1,
-                    Err(err) => {
-                        if sent > 0 {
-                            return Ok(sent);
+                loop {
+                    match socket.try_send_to(payload, dst) {
+                        Ok(_) => {
+                            sent += 1;
+                            break;
                         }
-                        return Err(err);
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            if sent > 0 {
+                                return Ok(sent);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1670,13 +1854,19 @@ mod imp {
             }
             let mut sent = 0usize;
             for &payload in &payloads[..n] {
-                match socket.try_send_to(payload, dst) {
-                    Ok(_) => sent += 1,
-                    Err(err) => {
-                        if sent > 0 {
-                            return Ok(sent);
+                loop {
+                    match socket.try_send_to(payload, dst) {
+                        Ok(_) => {
+                            sent += 1;
+                            break;
                         }
-                        return Err(err);
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            if sent > 0 {
+                                return Ok(sent);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -1694,13 +1884,19 @@ mod imp {
             }
             let mut sent = 0usize;
             for &payload in &packets[..n] {
-                match socket.try_send(payload) {
-                    Ok(_) => sent += 1,
-                    Err(err) => {
-                        if sent > 0 {
-                            return Ok(sent);
+                loop {
+                    match socket.try_send(payload) {
+                        Ok(_) => {
+                            sent += 1;
+                            break;
                         }
-                        return Err(err);
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(err) => {
+                            if sent > 0 {
+                                return Ok(sent);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }
@@ -2070,5 +2266,120 @@ mod tests {
         assert_eq!(got_a, vec![b"a1".to_vec(), b"a2".to_vec(), b"a3".to_vec()]);
         assert_eq!(got_b, vec![b"b1".to_vec(), b"b2".to_vec()]);
         Ok(())
+    }
+
+    #[test]
+    fn gso_max_batch_bytes_never_exceeds_max_gso_total_bytes() {
+        assert_eq!(gso_max_batch_bytes(0), None);
+        assert_eq!(gso_max_batch_bytes(512), Some(64 * 512));
+        assert_eq!(gso_max_batch_bytes(1000), Some(64 * 1000));
+        assert_eq!(gso_max_batch_bytes(1200), Some(54 * 1200));
+        assert_eq!(gso_max_batch_bytes(1472), Some(44 * 1472));
+        assert_eq!(gso_max_batch_bytes(4096), Some(15 * 4096));
+        assert_eq!(gso_max_batch_bytes(32_743), Some(2 * 32_743));
+        assert_eq!(gso_max_batch_bytes(32_744), None);
+        assert_eq!(gso_max_batch_bytes(65_507), None);
+
+        for seg in 1u16..=u16::MAX {
+            if let Some(batch) = gso_max_batch_bytes(seg) {
+                assert!(batch <= MAX_GSO_TOTAL_BYTES, "seg={seg} batch={batch}");
+                assert_eq!(batch % seg as usize, 0);
+                let segs = batch / seg as usize;
+                assert!((2..=MAX_GSO_SEGMENTS).contains(&segs));
+            }
+        }
+    }
+
+    #[test]
+    fn recv_gro_flags_and_cmsg_bounds_validation() {
+        const CTRUNC: i32 = 0x08;
+        const TRUNC: i32 = 0x20;
+        assert!(validate_recv_gro_flags(0, CTRUNC, TRUNC).is_ok());
+        assert_eq!(
+            validate_recv_gro_flags(CTRUNC, CTRUNC, TRUNC)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_recv_gro_flags(TRUNC, CTRUNC, TRUNC)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            validate_recv_gro_flags(CTRUNC | TRUNC, CTRUNC, TRUNC)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        // cmsg_len and buffer-end bounds checks before reading u16.
+        assert!(validate_cmsg_u16_bounds(18, 18, 1000, 1002));
+        assert!(validate_cmsg_u16_bounds(24, 18, 1000, 1064));
+        assert!(!validate_cmsg_u16_bounds(17, 18, 1000, 1064));
+        assert!(!validate_cmsg_u16_bounds(18, 18, 1000, 1001));
+        assert!(!validate_cmsg_u16_bounds(18, 18, 1002, 1002));
+        assert!(!validate_cmsg_u16_bounds(18, 18, usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn gso_failed_cache_excludes_emsgsize_and_evicts_reused_fds() {
+        assert!(!should_record_gso_failed_os_error(Some(libc::EMSGSIZE)));
+        assert!(should_record_gso_failed_os_error(Some(libc::EIO)));
+        assert!(should_record_gso_failed_os_error(Some(libc::EINVAL)));
+        assert!(!should_record_gso_failed_os_error(None));
+
+        let mut cache = GsoFailedCache::new();
+        let mut called = false;
+        assert!(!cache.contains_matching(10, |_| {
+            called = true;
+            Some((1, 100))
+        }));
+        assert!(!called, "healthy fd must not invoke identity syscall");
+
+        cache.record(10, (1, 100));
+        assert!(cache.contains_matching(10, |_| Some((1, 100))));
+        // Reused fd with a new socket inode must NOT be poisoned and must evict stale entry.
+        assert!(!cache.contains_matching(10, |_| Some((1, 200))));
+        let mut called_after_evict = false;
+        assert!(!cache.contains_matching(10, |_| {
+            called_after_evict = true;
+            Some((1, 200))
+        }));
+        assert!(!called_after_evict);
+    }
+
+    #[test]
+    fn gso_sent_packet_count_does_not_drop_packet_zero_on_short_write() {
+        let p0 = [1u8; 1200];
+        let p1 = [2u8; 1200];
+        let p2 = [3u8; 500];
+        let payloads: [&[u8]; 3] = [&p0, &p1, &p2];
+        let total = 2900;
+
+        assert_eq!(gso_sent_packet_count(&payloads, total, 0), 0);
+        assert_eq!(gso_sent_packet_count(&payloads, total, 1199), 0);
+        assert_eq!(gso_sent_packet_count(&payloads, total, 1200), 1);
+        assert_eq!(gso_sent_packet_count(&payloads, total, 2399), 1);
+        assert_eq!(gso_sent_packet_count(&payloads, total, 2400), 2);
+        assert_eq!(gso_sent_packet_count(&payloads, total, 2900), 3);
+    }
+
+    #[test]
+    fn gro_batch_segments_yields_one_empty_slice_for_zero_byte_datagram() {
+        let peer: SocketAddr = "127.0.0.1:12345".parse().unwrap();
+        let batch = RecvGroBatch {
+            bytes: 0,
+            segment_size: 0,
+            peer,
+        };
+        let buf = [0xaa; 16];
+        let parts: Vec<&[u8]> = batch.segments(&buf).collect();
+        assert_eq!(parts, vec![&b""[..]]);
+
+        let empty_buf: [u8; 0] = [];
+        let parts_empty: Vec<&[u8]> = batch.segments(&empty_buf).collect();
+        assert_eq!(parts_empty, vec![&b""[..]]);
     }
 }
