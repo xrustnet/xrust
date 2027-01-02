@@ -35,9 +35,9 @@ use tokio::process::Command;
 use tokio::time::timeout;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
-use crate::cli::strip_jsonc;
 use crate::cli_tls::{load_cert_ders, run_single_ping};
 use crate::config::RealityTarget;
+use crate::config::{ConfigFormat, parse_config_str};
 use crate::tls_stream::TlsStream;
 
 const CERT_EXPIRY_WARN_SECS: i64 = 14 * 24 * 3600;
@@ -449,8 +449,7 @@ async fn load_and_analyze_config_file(
             return;
         }
     };
-    let stripped = strip_jsonc(&raw);
-    let root: Value = match serde_json::from_str(&stripped) {
+    let root: Value = match parse_config_str(&raw, path, ConfigFormat::Auto) {
         Ok(v) => v,
         Err(e) => {
             report.push(
@@ -459,7 +458,7 @@ async fn load_and_analyze_config_file(
                 "config.parse_failed",
                 format!(
                     "{}: {path} ({e})",
-                    lang.pick("invalid JSON syntax", "ошибка синтаксиса JSON")
+                    lang.pick("invalid config syntax", "ошибка синтаксиса конфигурации")
                 ),
             );
             return;
