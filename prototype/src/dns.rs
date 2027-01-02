@@ -94,7 +94,17 @@ impl AnswerCache {
 
     pub(crate) fn insert(&self, name: &str, ips: Arc<[IpAddr]>, ttl: Duration) {
         let now = Instant::now();
-        let expires = now + ttl;
+        self.insert_at(name, ips, now, now + ttl);
+    }
+
+    fn insert_fresh(&self, name: &str, ips: &Arc<[IpAddr]>, expires: Instant) {
+        let now = Instant::now();
+        if expires > now {
+            self.insert_at(name, Arc::clone(ips), now, expires);
+        }
+    }
+
+    fn insert_at(&self, name: &str, ips: Arc<[IpAddr]>, now: Instant, expires: Instant) {
         let mut shard = self.shard(name).write().unwrap_or_else(|e| e.into_inner());
         let AnswerShard {
             map,
@@ -821,7 +831,7 @@ struct PooledH3 {
     peer: SocketAddr,
     conn: quinn::Connection,
     sender: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
-    _driver: AbortOnDrop<()>,
+    driver: Arc<AbortOnDrop<()>>,
     last_used: Instant,
 }
 
@@ -2049,21 +2059,18 @@ impl Resolver {
         let order = self.order(priority);
         let order: &[&Server] = &order;
         let query = std::sync::OnceLock::new();
-        let finalize = |mut ips: Vec<IpAddr>, ttl: u32, disable_cache: bool| -> Arc<[IpAddr]> {
-            dedup_ips(&mut ips);
-            let ips: Arc<[IpAddr]> = ips.into();
-            if let Some(cache) = cache
-                && !disable_cache
-                && ttl != 0
-            {
-                cache.insert(
-                    name,
-                    ips.clone(),
-                    Duration::from_secs(u64::from(ttl.min(86400))),
-                );
-            }
-            ips
-        };
+        let expiry = |ttl: u32| Instant::now() + Duration::from_secs(u64::from(ttl.min(86400)));
+        let finalize =
+            |mut ips: Vec<IpAddr>, expires: Instant, disable_cache: bool| -> Arc<[IpAddr]> {
+                dedup_ips(&mut ips);
+                let ips: Arc<[IpAddr]> = ips.into();
+                if let Some(cache) = cache
+                    && !disable_cache
+                {
+                    cache.insert_fresh(name, &ips, expires);
+                }
+                ips
+            };
         if self.enable_parallel_query {
             let start = if fake
                 && let Some(first) = order.first()
@@ -2080,41 +2087,57 @@ impl Resolver {
                 0
             };
             let mut pending = FuturesUnordered::new();
-            // Start every request, but only commit the first successful result
-            // of the highest eligible group. A/B/A must not collapse to A/B.
+            // Race real requests across all groups. FakeDNS mutates the reverse
+            // map, so resolve it only when its group can return immediately.
             let mut groups = Vec::new();
             for group in order[start..].chunk_by(|a, b| a.policy == b.policy) {
                 let index = groups.len();
-                groups.push((group.len(), None));
+                let mut remaining = 0usize;
+                let mut deferred = None;
                 for &server in group {
+                    if matches!(server.address, ServerAddress::FakeDns) {
+                        if fake {
+                            // Same policy means the same address families and pool.
+                            deferred = Some(server);
+                        }
+                        continue;
+                    }
+                    remaining += 1;
                     let query = &query;
-                    let is_fakedns = matches!(server.address, ServerAddress::FakeDns);
                     pending.push(async move {
                         let result = self
                             .query_server(server, name, query, v4, v6, fake, allow_udp, allow_tcp)
                             .await;
-                        (index, server.disable_cache, is_fakedns, result)
+                        (index, server.disable_cache, result)
                     });
                 }
+                groups.push((remaining, None, deferred));
             }
             let mut first = 0;
-            while let Some((index, disable_cache, is_fakedns, result)) = pending.next().await {
-                let (remaining, winner) = &mut groups[index];
+            while let Some((remaining, answer, deferred)) = groups.get_mut(first) {
+                // An in-memory answer was ready before any network reply,
+                // even if the group waited behind a higher-priority server.
+                if let Some(server) = deferred.take()
+                    && let Some((ips, _)) = self
+                        .query_server(server, name, &query, v4, v6, fake, allow_udp, allow_tcp)
+                        .await?
+                {
+                    return Ok(ips.into());
+                }
+                if let Some((ips, expires, disable_cache)) = answer.take() {
+                    return Ok(finalize(ips, expires, disable_cache));
+                }
+                if *remaining == 0 {
+                    first += 1;
+                    continue;
+                }
+                let Some((index, disable_cache, result)) = pending.next().await else {
+                    break;
+                };
+                let (remaining, winner, _) = &mut groups[index];
                 *remaining -= 1;
                 if let Ok(Some((ips, ttl))) = result {
-                    winner.get_or_insert((ips, ttl, disable_cache, is_fakedns));
-                }
-                while let Some((remaining, answer)) = groups.get_mut(first) {
-                    if let Some((ips, ttl, disable_cache, is_fakedns)) = answer.take() {
-                        if is_fakedns {
-                            return Ok(ips.into());
-                        }
-                        return Ok(finalize(ips, ttl, disable_cache));
-                    }
-                    if *remaining != 0 {
-                        break;
-                    }
-                    first += 1;
+                    winner.get_or_insert((ips, expiry(ttl), disable_cache));
                 }
             }
         } else {
@@ -2131,7 +2154,7 @@ impl Resolver {
                 if matches!(server.address, ServerAddress::FakeDns) {
                     return Ok(ips.into());
                 }
-                return Ok(finalize(ips, ttl, server.disable_cache));
+                return Ok(finalize(ips, expiry(ttl), server.disable_cache));
             }
         }
         if let Some(ips) = stale_ips {
@@ -3036,6 +3059,11 @@ async fn doq_exchange(
     result
 }
 
+fn check_doh3_status(status: http::StatusCode) -> Result<()> {
+    ensure!(status.is_success(), "DoH3 upstream returned HTTP error");
+    Ok(())
+}
+
 async fn send_doh3_request(
     sender: &mut h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     uri: &http::Uri,
@@ -3052,10 +3080,7 @@ async fn send_doh3_request(
     stream.send_data(bytes).await?;
     stream.finish().await?;
     let response = stream.recv_response().await?;
-    ensure!(
-        response.status().is_success(),
-        "DoH3 upstream returned HTTP error"
-    );
+    check_doh3_status(response.status())?;
     let cap = response
         .headers()
         .get(http::header::CONTENT_LENGTH)
@@ -3111,9 +3136,19 @@ fn evict_h3_conn(upstream: &H3Upstream, conn_id: u64) {
             None
         }
     };
-    if let Some(stale) = stale {
-        stale.conn.close(DOQ_NO_ERROR.into(), b"");
-    }
+    // Retire the sender but keep the driver alive for in-flight requests.
+    // GOAWAY rejects new streams without invalidating accepted ones.
+    drop(stale);
+}
+
+// HTTP status, DNS validation and stream resets are request-local. Only a
+// connection failure (including GOAWAY) warrants abandoning this sender.
+fn doh3_connection_failed(error: &anyhow::Error) -> bool {
+    use h3::error::StreamError;
+    matches!(
+        error.downcast_ref::<StreamError>(),
+        Some(StreamError::ConnectionError { .. } | StreamError::RemoteClosing { .. })
+    ) || error.is::<quinn::ConnectionError>()
 }
 
 async fn doh3_exchange(
@@ -3133,7 +3168,10 @@ async fn doh3_exchange(
             && conn.conn.close_reason().is_none()
         {
             conn.last_used = Instant::now();
-            (Some((conn.id, conn.peer, conn.sender.clone())), None)
+            (
+                Some((conn.id, conn.peer, conn.sender.clone(), conn.driver.clone())),
+                None,
+            )
         } else {
             (None, guard.take())
         }
@@ -3141,9 +3179,9 @@ async fn doh3_exchange(
     if let Some(stale) = stale {
         stale.conn.close(DOQ_NO_ERROR.into(), b"");
     }
-    let pooled = if let Some((cid, peer, sender)) = candidate {
+    let pooled = if let Some((cid, peer, sender, driver)) = candidate {
         if upstream.local || allow_udp(peer).is_some() {
-            Some((cid, sender))
+            Some((cid, sender, driver))
         } else {
             evict_h3_conn(upstream, cid);
             None
@@ -3152,13 +3190,12 @@ async fn doh3_exchange(
         None
     };
 
-    if let Some((tried_id, mut sender)) = pooled.clone() {
-        if let Ok(answer) = send_doh3_request(&mut sender, &upstream.uri, bytes.clone()).await
-            && let Ok(reply) = checked_reply(&answer, id, query)
-        {
-            return Ok(reply);
+    if let Some((tried_id, mut sender, _driver)) = pooled {
+        match send_doh3_request(&mut sender, &upstream.uri, bytes.clone()).await {
+            Ok(answer) => return checked_reply(&answer, id, query),
+            Err(err) if doh3_connection_failed(&err) => evict_h3_conn(upstream, tried_id),
+            Err(err) => return Err(err),
         }
-        evict_h3_conn(upstream, tried_id);
     }
 
     let _dial_guard = upstream.dial_lock.lock().await;
@@ -3167,14 +3204,14 @@ async fn doh3_exchange(
         let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.as_mut()
             && conn.generation == dial_gen
-            && pooled
-                .as_ref()
-                .is_none_or(|(tried_id, _)| conn.id != *tried_id)
             && conn.last_used.elapsed() < POOL_IDLE_TTL
             && conn.conn.close_reason().is_none()
         {
             conn.last_used = Instant::now();
-            (Some((conn.id, conn.peer, conn.sender.clone())), None)
+            (
+                Some((conn.id, conn.peer, conn.sender.clone(), conn.driver.clone())),
+                None,
+            )
         } else {
             (None, guard.take())
         }
@@ -3182,9 +3219,9 @@ async fn doh3_exchange(
     if let Some(stale) = stale {
         stale.conn.close(DOQ_NO_ERROR.into(), b"");
     }
-    let existing = if let Some((cid, peer, sender)) = existing_candidate {
+    let existing = if let Some((cid, peer, sender, driver)) = existing_candidate {
         if upstream.local || allow_udp(peer).is_some() {
-            Some(sender)
+            Some((cid, sender, driver))
         } else {
             evict_h3_conn(upstream, cid);
             None
@@ -3193,9 +3230,15 @@ async fn doh3_exchange(
         None
     };
 
-    if let Some(mut sender) = existing {
+    if let Some((cid, mut sender, _driver)) = existing {
         drop(_dial_guard);
-        let answer = send_doh3_request(&mut sender, &upstream.uri, bytes).await?;
+        let answer = send_doh3_request(&mut sender, &upstream.uri, bytes)
+            .await
+            .inspect_err(|err| {
+                if doh3_connection_failed(err) {
+                    evict_h3_conn(upstream, cid);
+                }
+            })?;
         return checked_reply(&answer, id, query);
     }
 
@@ -3243,7 +3286,7 @@ async fn doh3_exchange(
     };
 
     let conn_id = upstream.next_id.fetch_add(1, Ordering::Relaxed);
-    let mut local_driver = None;
+    let driver = Arc::new(driver);
     if conn.close_reason().is_none() && upstream.generation.load(Ordering::Relaxed) == dial_gen {
         let prev = {
             let mut guard = upstream.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -3253,25 +3296,23 @@ async fn doh3_exchange(
                 peer,
                 conn,
                 sender: sender.clone(),
-                _driver: driver,
+                driver: driver.clone(),
                 last_used: Instant::now(),
             })
         };
         if let Some(prev) = prev {
             prev.conn.close(DOQ_NO_ERROR.into(), b"");
         }
-    } else {
-        local_driver = Some(driver);
     }
     // Release dial_lock BEFORE the first DNS query RTT so concurrent queries share this H3 conn.
     drop(_dial_guard);
     let result = send_doh3_request(&mut sender, &upstream.uri, bytes)
         .await
         .and_then(|answer| checked_reply(&answer, id, query));
-    if result.is_err() {
+    if result.as_ref().is_err_and(doh3_connection_failed) {
         evict_h3_conn(upstream, conn_id);
     }
-    drop(local_driver);
+    drop(driver);
     result
 }
 
@@ -4148,6 +4189,20 @@ mod tests {
     }
 
     #[test]
+    fn buffered_answers_keep_their_original_expiry() {
+        let cache = AnswerCache::new(CACHE_SHARDS, Some(Duration::ZERO));
+        let answer = ips(&["192.0.2.1"]);
+        let received = Instant::now() - Duration::from_millis(1350);
+        for ttl in [0, 1] {
+            cache.insert_fresh("late.test", &answer, received + Duration::from_secs(ttl));
+            assert!(cache.get("late.test").is_none());
+        }
+        let expires = received + Duration::from_secs(60);
+        cache.insert_fresh("fresh.test", &answer, expires);
+        assert_eq!(cache.get("fresh.test").unwrap().expires, expires);
+    }
+
+    #[test]
     fn answer_cache_drops_expired_answers_first() {
         let cache = AnswerCache::new(CACHE_SHARDS, Some(Duration::ZERO));
         // Fill one shard's slot with an expired answer, then a fresh name in the same shard.
@@ -4341,6 +4396,84 @@ mod tests {
         reply.metadata.message_type = MessageType::Response;
         reply.add_answer(answer);
         socket.send_to(&reply.to_vec()?, peer).await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parallel_fakedns_only_allocates_when_fallback_wins() -> Result<()> {
+        let socket = UdpSocket::bind("127.0.0.1:0").await?;
+        let mut resolver = Resolver::compile(
+            serde_json::from_value(serde_json::json!({
+                "queryStrategy":"UseIPv4", "enableParallelQuery":true,
+                "servers":[{"address":"127.0.0.1", "port":socket.local_addr()?.port(), "tag":"real"}, "fakedns"]
+            }))?,
+            &mut Geodata::default(),
+        )?;
+        let pool = Arc::new(crate::fakedns::FakeDns::compile(vec![
+            crate::fakedns::PoolConfig {
+                ip_pool: "198.18.0.0/15".into(),
+                pool_size: 1,
+            },
+        ])?);
+        resolver.set_fakedns(pool.clone());
+        let ip = pool.resolve("kept.test", true, false)[0];
+        let real = Ipv4Addr::new(192, 0, 2, 1);
+        let lookup = resolver.lookup_with(
+            "real.test",
+            false,
+            true,
+            |_, _| Some(Default::default()),
+            |_, _| None,
+        );
+        let (answer, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::try_join!(lookup, reply_once(socket, real))
+        })
+        .await??;
+        assert_eq!(answer, [IpAddr::V4(real)]);
+        assert_eq!(pool.lookup(ip).as_deref(), Some("kept.test"));
+        assert!(
+            resolver
+                .lookup("internal.test", false, |_, _| None, |_, _| None)
+                .await
+                .is_err()
+        );
+        assert_eq!(pool.lookup(ip).as_deref(), Some("kept.test"));
+        let fallback = resolver
+            .lookup_with("fallback.test", false, true, |_, _| None, |_, _| None)
+            .await?;
+        assert_eq!(pool.lookup(fallback[0]).as_deref(), Some("fallback.test"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn buffered_real_answer_does_not_overtake_fake_in_same_fallback_group() -> Result<()> {
+        let primary = UdpSocket::bind("127.0.0.1:0").await?;
+        let real = UdpSocket::bind("127.0.0.1:0").await?;
+        let resolver = Resolver::compile(
+            serde_json::from_value(serde_json::json!({
+                "queryStrategy":"UseIPv4", "enableParallelQuery":true,
+                "servers":[
+                    {"address":"127.0.0.1", "port":primary.local_addr()?.port(), "tag":"primary", "timeoutMs":250},
+                    "fakedns", {"address":"127.0.0.1", "port":real.local_addr()?.port()}
+                ]
+            }))?,
+            &mut Geodata::default(),
+        )?;
+        let lookup = resolver.lookup_with(
+            "mixed.test",
+            false,
+            true,
+            |_, _| Some(Default::default()),
+            |_, _| None,
+        );
+        let (ips, ()) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(lookup, reply_once(real, Ipv4Addr::new(192, 0, 2, 1)))
+        })
+        .await??;
+        assert_eq!(
+            resolver.fakedns().unwrap().lookup(ips[0]).as_deref(),
+            Some("mixed.test")
+        );
         Ok(())
     }
 
@@ -5177,6 +5310,19 @@ mod doq_tests {
         assert_eq!(resolver.servers[1].tag, "doq-local");
         assert!(resolver.servers[1].client_subnet.is_some());
         assert!(!resolver.servers[1].expect_ips.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn doh3_only_reconnects_on_connection_failure() -> Result<()> {
+        let limited = check_doh3_status(http::StatusCode::TOO_MANY_REQUESTS).unwrap_err();
+        assert!(!doh3_connection_failed(&limited));
+        let query = Query::query(Name::from_ascii("invalid.test.")?, RecordType::A);
+        let invalid = checked_reply(&[0; 3], 42, &query).unwrap_err();
+        assert!(!doh3_connection_failed(&invalid));
+        assert!(doh3_connection_failed(
+            &quinn::ConnectionError::TimedOut.into()
+        ));
         Ok(())
     }
 
