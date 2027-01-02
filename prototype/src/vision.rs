@@ -735,10 +735,7 @@ mod tests {
             &mut padded,
             &mut encoder,
             Some(direct),
-            Some((
-                Arc::new(crate::splice::SharedTcp::new(origin.into_std()?)),
-                meter,
-            )),
+            Some((crate::splice::SharedTcp::new(origin.into_std()?), meter)),
             &progress,
         );
         tokio::time::timeout(std::time::Duration::from_secs(3), async {

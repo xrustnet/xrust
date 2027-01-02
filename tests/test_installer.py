@@ -203,6 +203,7 @@ class AutoUpdateTests(unittest.TestCase):
 
     def test_only_interrupted_publication_is_recovered_offline(self):
         self.stub('wget', 'exit 1')
+        self.stub('curl', 'exit 1')
         for folder in ('bin', 'trusted'):
             (self.data / folder).mkdir()
         for version in ('v41', 'v42', 'v43', 'v44'):
