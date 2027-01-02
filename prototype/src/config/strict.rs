@@ -325,6 +325,8 @@ const PROBE_DEFENSE_CONFIG: Schema = &[
     ("webhookUrl", Leaf),
 ];
 
+const DOCTOR_CONFIG: Schema = &[("enabled", Leaf)];
+
 const PROFILE: Schema = &[
     ("language", Leaf),
     ("version", Obj(VERSION_CONFIG)),
@@ -348,6 +350,7 @@ const PROFILE: Schema = &[
     ("io_uring", Obj(IO_URING_CONFIG)),
     ("probeDefense", Obj(PROBE_DEFENSE_CONFIG)),
     ("probe_defense", Obj(PROBE_DEFENSE_CONFIG)),
+    ("doctor", Obj(DOCTOR_CONFIG)),
 ];
 
 const WEBHOOK_CONFIG: Schema = &[("url", Leaf), ("deduplication", Leaf), ("headers", Leaf)];

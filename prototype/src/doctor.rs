@@ -6,13 +6,25 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
+use std::hash::Hasher;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::join_all;
+use rustls::client::ClientConfig;
+use rustls::client::danger::{
+    HandshakeSignatureValid, ServerIdentity, ServerVerifier, SignatureVerificationInput,
+    VerifiedIdentity,
+};
+use rustls::crypto::{
+    SignatureScheme, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
+use rustls::enums::ProtocolVersion;
+use rustls::pki_types::ServerName;
 use serde::Serialize;
 use serde_json::Value;
 use tokio::net::TcpStream;
@@ -21,10 +33,15 @@ use tokio::time::timeout;
 use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::cli::strip_jsonc;
-use crate::cli_tls::{PingOutcome, load_cert_ders, run_single_ping};
+use crate::cli_tls::{
+    CertSummary, PingOutcome, load_cert_ders, parse_cert_summary, run_single_ping,
+};
+use crate::tls_stream::TlsStream;
 
 const CERT_EXPIRY_WARN_SECS: i64 = 14 * 24 * 3600;
 const REALITY_LATENCY_WARN_MS: u128 = 150;
+const REALITY_RTT_WARN_MS: u128 = 80;
+const CLOCK_SKEW_WARN_SECS: i64 = 30;
 const DNS_LATENCY_WARN_MS: u128 = 500;
 const MIN_RMEM_WMEM_BYTES: u64 = 4 * 1024 * 1024;
 const MIN_SOMAXCONN: u64 = 1024;
@@ -65,9 +82,51 @@ pub enum Severity {
 impl Severity {
     fn tag(self) -> &'static str {
         match self {
-            Self::Info => "[Info]",
-            Self::Warning => "[Warning]",
-            Self::Error => "[Error]",
+            Self::Info => "[INFO]",
+            Self::Warning => "[WARN]",
+            Self::Error => "[ERR]",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Config,
+    RealityTls,
+    Network,
+    System,
+}
+
+impl Section {
+    const ALL: [Self; 4] = [Self::Config, Self::RealityTls, Self::Network, Self::System];
+
+    fn from_finding(f: &Finding) -> Self {
+        if f.code.starts_with("config.reality_") || f.code.starts_with("config.tls_") {
+            Self::RealityTls
+        } else if f.code.starts_with("config.") {
+            Self::Config
+        } else if f.code.starts_with("network.")
+            || f.code.starts_with("firewall.")
+            || f.code.starts_with("webserver.")
+        {
+            Self::Network
+        } else if f.code.starts_with("system.") {
+            Self::System
+        } else {
+            match f.category.as_str() {
+                "config" => Self::Config,
+                "firewall" | "webserver" | "network" => Self::Network,
+                _ => Self::System,
+            }
+        }
+    }
+
+    fn title(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Config => lang.pick("Config", "Конфигурация"),
+            Self::RealityTls => "REALITY / TLS",
+            Self::Network => lang.pick("Network", "Сеть"),
+            Self::System => lang.pick("System", "Система"),
         }
     }
 }
@@ -120,20 +179,40 @@ impl DoctorReport {
 
     pub fn format_text(&self, lang: Lang) -> String {
         let mut out = String::new();
-        for f in &self.findings {
-            let _ = writeln!(
-                &mut out,
-                "{} [doctor/{}] {}: {}",
-                f.severity.tag(),
-                f.category,
-                f.code,
-                f.message
-            );
+        let _ = writeln!(&mut out, "=== XRUST Doctor ===");
+
+        for section in Section::ALL {
+            let mut has_any = false;
+            for f in self
+                .findings
+                .iter()
+                .filter(|f| Section::from_finding(f) == section)
+            {
+                if !has_any {
+                    let _ = writeln!(&mut out, "\n[{}]", section.title(lang));
+                    has_any = true;
+                }
+                let (main_msg, hint) = match f.message.split_once("; ") {
+                    Some((head, tail)) if !tail.trim().is_empty() => (head, Some(tail.trim())),
+                    _ => (f.message.as_str(), None),
+                };
+                let _ = writeln!(
+                    &mut out,
+                    "  {:<6} {}: {}",
+                    f.severity.tag(),
+                    f.code,
+                    main_msg
+                );
+                if let Some(hint) = hint {
+                    let _ = writeln!(&mut out, "      -> {hint}");
+                }
+            }
         }
-        let summary_label = lang.pick("summary", "итог");
+
+        let summary_label = lang.pick("Summary", "Итог");
         let _ = writeln!(
             &mut out,
-            "[Info] [doctor] {summary_label}: errors={} warnings={} info={}",
+            "\n--- {summary_label}: errors={} warnings={} info={} ---",
             self.errors, self.warnings, self.infos
         );
         out
@@ -257,6 +336,37 @@ pub async fn run_doctor(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Run doctor diagnostics asynchronously at core startup and emit the formatted
+/// report to the active log sink / stdout. Enabled by default; disable via
+/// `"doctor": false` / `"doctor": { "enabled": false }` in config or
+/// `XRUST_STARTUP_DOCTOR=0`.
+pub async fn run_startup_doctor(
+    config_path: Option<std::path::PathBuf>,
+    lang: Lang,
+    enabled: bool,
+) {
+    if !enabled {
+        return;
+    }
+    if let Ok(val) = std::env::var("XRUST_STARTUP_DOCTOR") {
+        if matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ) {
+            return;
+        }
+    }
+    let opts = DoctorOptions {
+        config_path: config_path.map(|p| p.to_string_lossy().into_owned()),
+        json: false,
+        lang,
+        offline: false,
+        timeout_secs: 5,
+    };
+    let report = execute_doctor(&opts).await;
+    crate::log::write_startup_report(&report.format_text(lang));
+}
+
 pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     let mut report = DoctorReport::new();
     let io_timeout = Duration::from_secs(opts.timeout_secs.max(1));
@@ -292,13 +402,20 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     };
     let ntp_fut = async {
         let mut sub = DoctorReport::new();
-        check_ntp_sync(io_timeout, in_container, opts.lang, &mut sub).await;
+        check_ntp_sync(io_timeout, in_container, opts.offline, opts.lang, &mut sub).await;
         sub
     };
     let dns_fut = async {
         let mut sub = DoctorReport::new();
         if !opts.offline {
             check_dns_resolution(io_timeout, opts.lang, &mut sub).await;
+        }
+        sub
+    };
+    let ipv6_fut = async {
+        let mut sub = DoctorReport::new();
+        if !opts.offline {
+            check_ipv6_connectivity(io_timeout, opts.lang, &mut sub).await;
         }
         sub
     };
@@ -321,10 +438,19 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
         sub
     };
 
-    let (config_net_report, ntp_report, dns_report, outbound_report, fw_report, web_report) = tokio::join!(
+    let (
+        config_net_report,
+        ntp_report,
+        dns_report,
+        ipv6_report,
+        outbound_report,
+        fw_report,
+        web_report,
+    ) = tokio::join!(
         config_net_fut,
         ntp_fut,
         dns_fut,
+        ipv6_fut,
         outbound_fut,
         fw_fut,
         web_fut
@@ -334,13 +460,19 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
     report.merge(config_net_report);
 
     // 2. System / OS diagnostics
-    check_sysctl(config_meta.uses_tun_or_tproxy, opts.lang, &mut report);
+    check_sysctl(
+        config_meta.uses_tun_or_tproxy,
+        config_meta.uses_udp_proxy,
+        opts.lang,
+        &mut report,
+    );
     check_fd_limits(opts.lang, &mut report);
     check_ktls(opts.lang, &mut report);
     check_io_uring(opts.lang, &mut report);
     check_mtu_pmtu(opts.lang, &mut report);
     report.merge(ntp_report);
     report.merge(dns_report);
+    report.merge(ipv6_report);
     report.merge(outbound_report);
 
     // 3. Firewall diagnostics
@@ -356,12 +488,21 @@ pub async fn execute_doctor(opts: &DoctorOptions) -> DoctorReport {
 // Config diagnostics
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+struct RealityTarget {
+    tag: String,
+    dest: String,
+    server_names: Vec<String>,
+    xver: u8,
+}
+
 #[derive(Debug, Default)]
 struct ConfigMeta {
     uses_tun_or_tproxy: bool,
+    uses_udp_proxy: bool,
     inbound_ports: Vec<(String, u16, String)>, // (listen, port, protocol)
     exposed_unauth_ports: Vec<(String, u16, String)>,
-    reality_targets: Vec<(String, String)>,  // (tag, dest)
+    reality_targets: Vec<RealityTarget>,
     fallback_targets: Vec<(String, String)>, // (tag, dest)
 }
 
@@ -422,9 +563,18 @@ async fn check_config_network_targets(
     lang: Lang,
     report: &mut DoctorReport,
 ) {
-    let reality_futs = meta.reality_targets.iter().map(|(tag, dest)| async move {
+    let reality_futs = meta.reality_targets.iter().map(|target| async move {
         let mut sub = DoctorReport::new();
-        probe_reality_target(tag, dest, io_timeout, lang, &mut sub).await;
+        probe_reality_target(
+            &target.tag,
+            &target.dest,
+            &target.server_names,
+            target.xver,
+            io_timeout,
+            lang,
+            &mut sub,
+        )
+        .await;
         sub
     });
     let fallback_futs = meta.fallback_targets.iter().map(|(tag, dest)| async move {
@@ -471,6 +621,12 @@ fn analyze_config_value(
             if protocol == "tun" {
                 meta.uses_tun_or_tproxy = true;
             }
+            if matches!(
+                protocol.as_str(),
+                "hysteria" | "hysteria2" | "tuic" | "tuic5" | "wireguard" | "masque" | "shadowquic"
+            ) {
+                meta.uses_udp_proxy = true;
+            }
             if let Some(tproxy) = inbound
                 .pointer("/streamSettings/sockopt/tproxy")
                 .and_then(Value::as_str)
@@ -480,8 +636,90 @@ fn analyze_config_value(
                 }
             }
 
-            // Port conflicts
+            // Stream settings: TLS, REALITY, network
+            let stream = inbound.get("streamSettings");
+            let security = stream
+                .and_then(|s| s.get("security"))
+                .and_then(Value::as_str)
+                .unwrap_or("none")
+                .to_ascii_lowercase();
+            let network = stream
+                .and_then(|s| s.get("network"))
+                .and_then(Value::as_str)
+                .unwrap_or("tcp")
+                .to_ascii_lowercase();
+            if network == "quic" {
+                meta.uses_udp_proxy = true;
+            }
+
+            let norm_listen_inbound = normalize_listen(&listen);
+            // Exposed gRPC API / dokodemo-door on public address
+            if !is_loopback_addr(&listen)
+                && (protocol == "dokodemo-door" || tag.eq_ignore_ascii_case("api"))
+            {
+                report.push(
+                    Severity::Warning,
+                    "config",
+                    "config.api_public_exposed",
+                    format!(
+                        "{tag}: {} ({listen}, protocol={protocol})",
+                        lang.pick(
+                            "API/dokodemo-door inbound bound to non-loopback address; restrict to 127.0.0.1",
+                            "API/dokodemo-door inbound привязан к внешнему адресу; ограничьте до 127.0.0.1"
+                        )
+                    ),
+                );
+            }
+
+            // Plaintext public inbound on 0.0.0.0 / :: / omitted
+            if norm_listen_inbound == "0.0.0.0" {
+                let is_plaintext_vless = protocol == "vless"
+                    && security == "none"
+                    && inbound
+                        .pointer("/settings/decryption")
+                        .and_then(Value::as_str)
+                        .unwrap_or("none")
+                        .eq_ignore_ascii_case("none");
+                let is_plaintext_transport = security == "none"
+                    && matches!(
+                        network.as_str(),
+                        "ws" | "websocket" | "grpc" | "xhttp" | "splithttp" | "httpupgrade"
+                    );
+                if is_plaintext_vless || is_plaintext_transport {
+                    report.push(
+                        Severity::Warning,
+                        "config",
+                        "config.plaintext_public_inbound",
+                        format!(
+                            "{tag}: {} ({listen}, protocol={protocol}, network={network}, security={security})",
+                            lang.pick(
+                                "public proxy inbound has no TLS/REALITY encryption",
+                                "публичный прокси inbound без шифрования TLS/REALITY"
+                            )
+                        ),
+                    );
+                }
+            }
+
+            // Port conflicts and public non-standard port check
             if let Some(port_val) = inbound.get("port") {
+                let is_proxy_inbound = matches!(
+                    protocol.as_str(),
+                    "vless"
+                        | "vmess"
+                        | "trojan"
+                        | "shadowsocks"
+                        | "hysteria"
+                        | "hysteria2"
+                        | "tuic"
+                        | "tuic5"
+                        | "anytls"
+                        | "shadowtls"
+                        | "naive"
+                        | "mieru"
+                        | "masque"
+                        | "shadowquic"
+                );
                 for port in extract_ports(port_val) {
                     meta.inbound_ports
                         .push((listen.clone(), port, protocol.clone()));
@@ -500,15 +738,32 @@ fn analyze_config_value(
                         "tcp"
                     };
                     let norm_listen = normalize_listen(&listen);
+                    if norm_listen == "0.0.0.0"
+                        && port != 443
+                        && (is_proxy_inbound || matches!(security.as_str(), "tls" | "reality"))
+                    {
+                        report.push(
+                            Severity::Warning,
+                            "config",
+                            "config.nonstandard_port",
+                            format!(
+                                "{tag}: {} ({listen}:{port})",
+                                lang.pick(
+                                    "public listener on non-standard port (!= 443) is more likely to be detected/banned by DPI/firewalls",
+                                    "публичный прослушиватель на нестандартном порту (!= 443) повышает риск обнаружения/блокировки DPI/файрволом"
+                                )
+                            ),
+                        );
+                    }
                     let key = (norm_listen.clone(), port, proto_family.to_owned());
                     if let Some(prev_tag) = bound_ports.insert(key, tag.clone()) {
                         report.push(
                             Severity::Error,
                             "config",
-                            "config.port_conflict",
+                            "config.duplicate_listen_port",
                             format!(
                                 "{}: {norm_listen}:{port}/{proto_family} ({prev_tag}, {tag})",
-                                lang.pick("port conflict", "конфликт порта")
+                                lang.pick("duplicate listen/port", "дублирующийся listen/port")
                             ),
                         );
                     } else if norm_listen == "0.0.0.0" {
@@ -522,10 +777,10 @@ fn analyze_config_value(
                                 report.push(
                                     Severity::Error,
                                     "config",
-                                    "config.port_conflict",
+                                    "config.duplicate_listen_port",
                                     format!(
                                         "{}: {norm_listen}:{port}/{proto_family} overlaps {existing_listen}:{port}/{proto_family} ({prev_tag}, {tag})",
-                                        lang.pick("port conflict", "конфликт порта")
+                                        lang.pick("duplicate listen/port", "дублирующийся listen/port")
                                     ),
                                 );
                             }
@@ -536,10 +791,10 @@ fn analyze_config_value(
                             report.push(
                                 Severity::Error,
                                 "config",
-                                "config.port_conflict",
+                                "config.duplicate_listen_port",
                                 format!(
                                     "{}: {norm_listen}:{port}/{proto_family} overlaps wildcard ({prev_tag}, {tag})",
-                                    lang.pick("port conflict", "конфликт порта")
+                                    lang.pick("duplicate listen/port", "дублирующийся listen/port")
                                 ),
                             );
                         }
@@ -567,19 +822,6 @@ fn analyze_config_value(
                     }
                 }
             }
-
-            // Stream settings: TLS, REALITY, network
-            let stream = inbound.get("streamSettings");
-            let security = stream
-                .and_then(|s| s.get("security"))
-                .and_then(Value::as_str)
-                .unwrap_or("none")
-                .to_ascii_lowercase();
-            let network = stream
-                .and_then(|s| s.get("network"))
-                .and_then(Value::as_str)
-                .unwrap_or("tcp")
-                .to_ascii_lowercase();
 
             if security == "tls" {
                 if let Some(tls) = stream.and_then(|s| s.get("tlsSettings")) {
@@ -617,18 +859,33 @@ fn analyze_config_value(
                             !flow.starts_with("xtls-rprx-vision")
                         });
                         if missing_vision {
-                            report.push(
-                                Severity::Warning,
-                                "config",
-                                "config.vless_missing_vision",
-                                format!(
-                                    "{tag}: {}",
-                                    lang.pick(
-                                        "VLESS over TCP/TLS/REALITY without xtls-rprx-vision flow",
-                                        "VLESS поверх TCP/TLS/REALITY без flow xtls-rprx-vision"
-                                    )
-                                ),
-                            );
+                            if security == "reality" {
+                                report.push(
+                                    Severity::Warning,
+                                    "config",
+                                    "config.vless_reality_no_vision",
+                                    format!(
+                                        "{tag}: {}",
+                                        lang.pick(
+                                            "VLESS + REALITY over RAW/TCP without xtls-rprx-vision flow",
+                                            "VLESS + REALITY поверх RAW/TCP без flow xtls-rprx-vision"
+                                        )
+                                    ),
+                                );
+                            } else {
+                                report.push(
+                                    Severity::Warning,
+                                    "config",
+                                    "config.vless_missing_vision",
+                                    format!(
+                                        "{tag}: {}",
+                                        lang.pick(
+                                            "VLESS over TCP/TLS without xtls-rprx-vision flow",
+                                            "VLESS поверх TCP/TLS без flow xtls-rprx-vision"
+                                        )
+                                    ),
+                                );
+                            }
                         }
                     }
                 }
@@ -652,10 +909,16 @@ fn analyze_config_value(
                 }
             }
 
-            // Shadowsocks weak cipher check
+            // Shadowsocks weak/legacy cipher & short password check
             if protocol == "shadowsocks" {
                 if let Some(method) = inbound.pointer("/settings/method").and_then(Value::as_str) {
                     check_ss_cipher(&tag, method, lang, report);
+                }
+                if let Some(password) = inbound
+                    .pointer("/settings/password")
+                    .and_then(Value::as_str)
+                {
+                    check_ss_password(&tag, password, lang, report);
                 }
                 if let Some(clients) = inbound
                     .pointer("/settings/clients")
@@ -664,6 +927,9 @@ fn analyze_config_value(
                     for c in clients {
                         if let Some(method) = c.get("method").and_then(Value::as_str) {
                             check_ss_cipher(&tag, method, lang, report);
+                        }
+                        if let Some(password) = c.get("password").and_then(Value::as_str) {
+                            check_ss_password(&tag, password, lang, report);
                         }
                     }
                 }
@@ -703,6 +969,16 @@ fn analyze_config_value(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_ascii_lowercase();
+            if matches!(
+                protocol.as_str(),
+                "hysteria" | "hysteria2" | "tuic" | "tuic5" | "wireguard" | "masque" | "shadowquic"
+            ) || outbound
+                .pointer("/streamSettings/network")
+                .and_then(Value::as_str)
+                .is_some_and(|n| n.eq_ignore_ascii_case("quic"))
+            {
+                meta.uses_udp_proxy = true;
+            }
             if protocol == "shadowsocks" {
                 if let Some(servers) = outbound
                     .pointer("/settings/servers")
@@ -712,6 +988,9 @@ fn analyze_config_value(
                         if let Some(method) = s.get("method").and_then(Value::as_str) {
                             check_ss_cipher(&tag, method, lang, report);
                         }
+                        if let Some(password) = s.get("password").and_then(Value::as_str) {
+                            check_ss_password(&tag, password, lang, report);
+                        }
                     }
                 }
             }
@@ -720,6 +999,12 @@ fn analyze_config_value(
 
     // Clash API exposure check
     check_clash_api(root, &bound_ports, lang, report);
+
+    // Probe defense check
+    check_probe_defense(root, lang, report);
+
+    // Routing private IP block (SSRF) check
+    check_routing_private_block(root, lang, report);
 
     // Policy timeouts check
     check_policy_timeouts(root, lang, report);
@@ -948,6 +1233,42 @@ fn check_cert_der_validity(
     }
 }
 
+const FOREIGN_POPULAR_REALITY_DOMAINS: &[&str] = &[
+    "google.com",
+    "microsoft.com",
+    "apple.com",
+    "yahoo.com",
+    "cloudflare.com",
+    "amazon.com",
+    "bing.com",
+    "github.com",
+    "mozilla.org",
+    "samsung.com",
+    "nvidia.com",
+    "amd.com",
+    "intel.com",
+    "oracle.com",
+    "adobe.com",
+    "icloud.com",
+    "live.com",
+    "office.com",
+    "msn.com",
+    "wikipedia.org",
+    "fastly.com",
+    "akamai.com",
+];
+
+fn is_foreign_popular_reality_dest(dest: &str) -> bool {
+    let (host, _) = split_host_port(dest, 443);
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if h.is_empty() || h.parse::<IpAddr>().is_ok() || h == "localhost" {
+        return false;
+    }
+    FOREIGN_POPULAR_REALITY_DOMAINS
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
 fn check_reality_settings(
     tag: &str,
     reality: &Value,
@@ -981,9 +1302,60 @@ fn check_reality_settings(
                 lang.pick("REALITY shortIds is empty", "REALITY shortIds пуст")
             ),
         );
+    } else if let Some(arr) = short_ids {
+        if arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.trim().is_empty()))
+        {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.reality_empty_short_id",
+                format!(
+                    "{tag}: {}",
+                    lang.pick(
+                        "REALITY shortIds contains empty string \"\" (allows unauthenticated shortId)",
+                        "REALITY shortIds содержит пустую строку \"\" (разрешает пустой shortId)"
+                    )
+                ),
+            );
+        }
+        if arr.iter().any(|v| {
+            v.as_str().is_some_and(|s| {
+                let t = s.trim();
+                !t.is_empty() && t.len() < 8
+            })
+        }) {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.reality_short_short_id",
+                format!(
+                    "{tag}: {}",
+                    lang.pick(
+                        "REALITY shortIds contains a shortId shorter than 8 hex chars",
+                        "REALITY shortIds содержит shortId короче 8 hex-символов"
+                    )
+                ),
+            );
+        }
     }
-    if let Some(max_diff) = reality.get("maxTimeDiff").and_then(Value::as_u64) {
-        if max_diff > 120_000 {
+    match reality.get("maxTimeDiff").and_then(Value::as_u64) {
+        None | Some(0) => {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.reality_max_time_diff",
+                format!(
+                    "{tag}: {}",
+                    lang.pick(
+                        "REALITY maxTimeDiff is 0 or unset (replay-window protection disabled; recommended: 60000ms)",
+                        "REALITY maxTimeDiff равен 0 или не задан (защита от replay-атак отключена; рекомендуется: 60000ms)"
+                    )
+                ),
+            );
+        }
+        Some(max_diff) if max_diff > 120_000 => {
             report.push(
                 Severity::Warning,
                 "config",
@@ -997,7 +1369,45 @@ fn check_reality_settings(
                 ),
             );
         }
+        _ => {}
     }
+
+    let server_names: Vec<String> = reality
+        .get("serverNames")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    for sni in &server_names {
+        if sni.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.reality_server_name_ip",
+                format!(
+                    "{tag}: {} ({sni})",
+                    lang.pick(
+                        "REALITY serverNames contains an IP address instead of a domain name",
+                        "REALITY serverNames содержит IP-адрес вместо доменного имени"
+                    )
+                ),
+            );
+            break;
+        }
+    }
+
+    let xver = reality
+        .get("xver")
+        .and_then(Value::as_u64)
+        .and_then(|v| u8::try_from(v).ok())
+        .unwrap_or(0);
+
     let dest = reality
         .get("dest")
         .or_else(|| reality.get("target"))
@@ -1017,7 +1427,26 @@ fn check_reality_settings(
             ),
         );
     } else {
-        meta.reality_targets.push((tag.to_owned(), dest.to_owned()));
+        if is_foreign_popular_reality_dest(dest) {
+            report.push(
+                Severity::Warning,
+                "config",
+                "config.reality_foreign_dest",
+                format!(
+                    "{tag}: {} ({dest})",
+                    lang.pick(
+                        "REALITY dest uses a popular foreign/CDN domain instead of a local selfsteal domain",
+                        "REALITY dest использует популярный зарубежный/CDN-домен вместо локального selfsteal-домена"
+                    )
+                ),
+            );
+        }
+        meta.reality_targets.push(RealityTarget {
+            tag: tag.to_owned(),
+            dest: dest.to_owned(),
+            server_names,
+            xver,
+        });
     }
 }
 
@@ -1064,6 +1493,123 @@ fn check_ss_cipher(tag: &str, method: &str, lang: Lang, report: &mut DoctorRepor
                 )
             ),
         );
+    } else if !m.starts_with("2022-blake3-") {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.ss_legacy_cipher",
+            format!(
+                "{tag}: {} ({method})",
+                lang.pick(
+                    "legacy Shadowsocks cipher (prefer 2022-blake3-* SS2022 ciphers)",
+                    "устаревший шифр Shadowsocks (рекомендуется 2022-blake3-* SS2022)"
+                )
+            ),
+        );
+    }
+}
+
+fn check_ss_password(tag: &str, password: &str, lang: Lang, report: &mut DoctorReport) {
+    if !password.is_empty() && password.len() < 16 {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.ss_short_password",
+            format!(
+                "{tag}: {} (len={})",
+                lang.pick(
+                    "Shadowsocks password shorter than 16 chars",
+                    "пароль Shadowsocks короче 16 символов"
+                ),
+                password.len()
+            ),
+        );
+    }
+}
+
+fn check_probe_defense(root: &Value, lang: Lang, report: &mut DoctorReport) {
+    let disabled = root
+        .pointer("/probeDefense/enabled")
+        .or_else(|| root.pointer("/probe_defense/enabled"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    if disabled {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.probe_defense_disabled",
+            lang.pick(
+                "probeDefense is explicitly disabled (active probing protection off)",
+                "probeDefense явно отключён (защита от активного зондирования выключена)",
+            ),
+        );
+    }
+}
+
+fn check_routing_private_block(root: &Value, lang: Lang, report: &mut DoctorReport) {
+    let has_proxy_inbound = root
+        .get("inbounds")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter().any(|inb| {
+                let proto = inb
+                    .get("protocol")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                !matches!(proto.as_str(), "" | "dokodemo-door" | "tun")
+            })
+        });
+    let rules = root.pointer("/routing/rules").and_then(Value::as_array);
+    if rules.is_none() && !has_proxy_inbound {
+        return;
+    }
+
+    let mut blackhole_tags: HashSet<String> = HashSet::new();
+    blackhole_tags.insert("block".to_owned());
+    if let Some(outbounds) = root.get("outbounds").and_then(Value::as_array) {
+        for out in outbounds {
+            if out
+                .get("protocol")
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case("blackhole"))
+            {
+                if let Some(tag) = out.get("tag").and_then(Value::as_str) {
+                    blackhole_tags.insert(tag.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    let has_private_block = rules.is_some_and(|arr| {
+        arr.iter().any(|rule| {
+            let out_tag = rule
+                .get("outboundTag")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if !blackhole_tags.contains(&out_tag) {
+                return false;
+            }
+            rule.get("ip").and_then(Value::as_array).is_some_and(|ips| {
+                ips.iter().filter_map(Value::as_str).any(|ip| {
+                    let s = ip.trim().to_ascii_lowercase();
+                    s == "geoip:private" || s == "127.0.0.0/8" || s == "10.0.0.0/8"
+                })
+            })
+        })
+    });
+
+    if !has_private_block {
+        report.push(
+            Severity::Warning,
+            "config",
+            "config.routing_no_private_block",
+            lang.pick(
+                "routing.rules has no block rule for geoip:private / RFC1918 (SSRF risk to loopback/LAN)",
+                "в routing.rules нет правила блокировки geoip:private / RFC1918 (риск SSRF к loopback/LAN)",
+            ),
+        );
     }
 }
 
@@ -1076,6 +1622,7 @@ fn check_clash_api(
     let clash = root
         .pointer("/experimental/clash_api")
         .or_else(|| root.pointer("/experimental/clashApi"))
+        .or_else(|| root.pointer("/api/clash"))
         .or_else(|| root.get("clashApi"))
         .or_else(|| root.get("clash_api"));
     let Some(clash) = clash else {
@@ -1214,9 +1761,209 @@ fn check_policy_timeouts(root: &Value, lang: Lang, report: &mut DoctorReport) {
     }
 }
 
+#[derive(Debug)]
+struct RealityNoVerifyProbe {
+    algorithms: WebPkiSupportedAlgorithms,
+}
+
+impl ServerVerifier for RealityNoVerifyProbe {
+    fn verify_identity<'a>(
+        &self,
+        server: &ServerIdentity<'a, '_>,
+    ) -> Result<VerifiedIdentity<'a>, rustls::Error> {
+        Ok(VerifiedIdentity::assertion(server.identity.clone()))
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        input: &SignatureVerificationInput<'_>,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(input, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        input: &SignatureVerificationInput<'_>,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(input, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+
+    fn request_ocsp_response(&self) -> bool {
+        false
+    }
+
+    fn hash_config(&self, hasher: &mut dyn Hasher) {
+        hasher.write(b"xrust-doctor-reality-probe");
+    }
+}
+
+fn build_proxy_protocol_header(xver: u8, peer: SocketAddr) -> Option<Vec<u8>> {
+    match xver {
+        1 => {
+            let line = match peer {
+                SocketAddr::V4(v4) => {
+                    format!("PROXY TCP4 127.0.0.1 {} 54321 {}\r\n", v4.ip(), v4.port())
+                }
+                SocketAddr::V6(v6) => {
+                    format!("PROXY TCP6 ::1 {} 54321 {}\r\n", v6.ip(), v6.port())
+                }
+            };
+            Some(line.into_bytes())
+        }
+        2 => {
+            // PROXY protocol v2 signature + ver=2, cmd=PROXY (0x21)
+            let mut buf = Vec::with_capacity(52);
+            buf.extend_from_slice(b"\r\n\r\n\0\r\nQUIT\n");
+            buf.push(0x21);
+            match peer {
+                SocketAddr::V4(v4) => {
+                    buf.push(0x11); // AF_INET + STREAM
+                    buf.extend_from_slice(&12u16.to_be_bytes());
+                    buf.extend_from_slice(&[127, 0, 0, 1]);
+                    buf.extend_from_slice(&v4.ip().octets());
+                    buf.extend_from_slice(&54321u16.to_be_bytes());
+                    buf.extend_from_slice(&v4.port().to_be_bytes());
+                }
+                SocketAddr::V6(v6) => {
+                    buf.push(0x21); // AF_INET6 + STREAM
+                    buf.extend_from_slice(&36u16.to_be_bytes());
+                    buf.extend_from_slice(&std::net::Ipv6Addr::LOCALHOST.octets());
+                    buf.extend_from_slice(&v6.ip().octets());
+                    buf.extend_from_slice(&54321u16.to_be_bytes());
+                    buf.extend_from_slice(&v6.port().to_be_bytes());
+                }
+            }
+            Some(buf)
+        }
+        _ => None,
+    }
+}
+
+async fn probe_reality_tls(
+    addr: SocketAddr,
+    sni: Option<&str>,
+    alpn: &[Vec<u8>],
+    xver: u8,
+    io_timeout: Duration,
+) -> Result<PingOutcome> {
+    use tokio::io::AsyncWriteExt;
+
+    let provider = Arc::new(crate::config::tls_provider("", "")?);
+    let algorithms = provider.signature_verification_algorithms;
+    let mut cfg = ClientConfig::builder(provider)
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(RealityNoVerifyProbe { algorithms }))
+        .with_no_client_auth()?;
+    cfg.enable_sni = sni.is_some();
+    cfg.alpn_protocols = alpn.iter().cloned().map(Into::into).collect();
+
+    let server_name = match sni {
+        Some(name) => ServerName::try_from(name.to_owned())
+            .map_err(|e| anyhow!("invalid SNI {name:?}: {e}"))?,
+        None => ServerName::IpAddress(addr.ip().into()),
+    };
+
+    let mut tcp = timeout(io_timeout, TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("TCP connect to {addr} timed out"))?
+        .with_context(|| format!("failed to dial tcp {addr}"))?;
+    let _ = tcp.set_nodelay(true);
+
+    if let Some(pp_hdr) = build_proxy_protocol_header(xver, addr) {
+        timeout(io_timeout, tcp.write_all(&pp_hdr))
+            .await
+            .context("PROXY protocol header write timed out")?
+            .context("failed to write PROXY protocol header")?;
+    }
+
+    let stream = timeout(
+        io_timeout,
+        TlsStream::connect(tcp, Arc::new(cfg), server_name),
+    )
+    .await
+    .context("TLS handshake timed out")?
+    .map_err(|e| anyhow!("{e}"))?;
+
+    let (tls_version, is_tls13) = match stream.protocol_version() {
+        Some(ProtocolVersion::TLSv1_3) => ("TLS 1.3".to_owned(), true),
+        Some(ProtocolVersion::TLSv1_2) => ("TLS 1.2".to_owned(), false),
+        Some(other) => (format!("{other:?}"), false),
+        None => ("unknown".to_owned(), false),
+    };
+    let cipher_suite = stream
+        .negotiated_cipher_suite()
+        .map(|cs| format!("{:?}", cs.suite()))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let kx = stream.negotiated_key_exchange_group();
+    let is_pq_kx = kx.is_some_and(|g| {
+        matches!(
+            g,
+            rustls::crypto::kx::NamedGroup::X25519MLKEM768
+                | rustls::crypto::kx::NamedGroup::secp256r1MLKEM768
+                | rustls::crypto::kx::NamedGroup::secp384r1MLKEM1024
+                | rustls::crypto::kx::NamedGroup::MLKEM512
+                | rustls::crypto::kx::NamedGroup::MLKEM768
+                | rustls::crypto::kx::NamedGroup::MLKEM1024
+        )
+    });
+    let kx_group = kx
+        .map(|g| format!("{g:?}"))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let alpn_str = stream.alpn_protocol().unwrap_or("none").to_owned();
+    let certs = stream.peer_certificates();
+    let cert_count = certs.len();
+    let chain_len: usize = certs.iter().map(Vec::len).sum();
+    let leaf = certs.first().and_then(|der| parse_cert_summary(der).ok());
+
+    Ok(PingOutcome {
+        tls_version,
+        is_tls13,
+        cipher_suite,
+        kx_group,
+        is_pq_kx,
+        alpn: alpn_str,
+        cert_count,
+        chain_len,
+        leaf,
+    })
+}
+
+fn dns_pattern_matches(pattern: &str, host: &str) -> bool {
+    let p = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if p.is_empty() || h.is_empty() {
+        return false;
+    }
+    if p == h {
+        return true;
+    }
+    if let Some(suffix) = p.strip_prefix("*.") {
+        if let Some(prefix) = h.strip_suffix(suffix).and_then(|s| s.strip_suffix('.')) {
+            return !prefix.is_empty() && !prefix.contains('.');
+        }
+    }
+    false
+}
+
+fn cert_matches_hostname(leaf: &CertSummary, expected: &str) -> bool {
+    if !leaf.dns_names.is_empty() {
+        leaf.dns_names
+            .iter()
+            .any(|d| dns_pattern_matches(d, expected))
+    } else {
+        dns_pattern_matches(&leaf.common_name, expected)
+    }
+}
+
 async fn probe_reality_target(
     tag: &str,
     dest: &str,
+    server_names: &[String],
+    xver: u8,
     io_timeout: Duration,
     lang: Lang,
     report: &mut DoctorReport,
@@ -1276,31 +2023,67 @@ async fn probe_reality_target(
     };
 
     let alpn = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
-    let sni = if host.parse::<IpAddr>().is_ok() {
-        None
-    } else {
-        Some(host.as_str())
-    };
-    let res = run_single_ping(resolved, sni, &alpn, None, io_timeout).await;
+    let expected_sni = server_names
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if host.parse::<IpAddr>().is_ok() {
+                None
+            } else {
+                Some(host.as_str())
+            }
+        });
+    let res = probe_reality_tls(resolved, expected_sni, &alpn, xver, io_timeout).await;
     let rtt_ms = t0.elapsed().as_millis();
 
     match res {
         Ok(outcome) => {
-            evaluate_reality_ping(tag, dest, &outcome, rtt_ms, lang, report);
+            evaluate_reality_ping(tag, dest, expected_sni, &outcome, rtt_ms, lang, report);
         }
         Err(e) => {
-            report.push(
-                Severity::Error,
-                "config",
-                "config.reality_dest_unreachable",
-                format!(
-                    "{tag}: {} ({dest}: {e})",
-                    lang.pick(
-                        "REALITY target TLS handshake failed",
-                        "ошибка TLS-рукопожатия с REALITY target"
-                    )
-                ),
-            );
+            if xver > 0 {
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.reality_xver_mismatch",
+                    format!(
+                        "{tag}: {} ({dest}, xver={xver}: {e})",
+                        lang.pick(
+                            "REALITY target rejected PROXY protocol header (xver mismatch)",
+                            "REALITY target отклонил заголовок PROXY protocol (несовпадение xver)"
+                        )
+                    ),
+                );
+            } else {
+                let err_str = e.to_string();
+                if err_str.to_ascii_lowercase().contains("proxy") {
+                    report.push(
+                        Severity::Warning,
+                        "config",
+                        "config.reality_xver_mismatch",
+                        format!(
+                            "{tag}: {} ({dest}, xver=0: {err_str})",
+                            lang.pick(
+                                "REALITY target may expect PROXY protocol (xver=0 mismatch)",
+                                "REALITY target возможно ожидает PROXY protocol (несовпадение xver=0)"
+                            )
+                        ),
+                    );
+                }
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.reality_dest_unreachable",
+                    format!(
+                        "{tag}: {} ({dest}: {err_str})",
+                        lang.pick(
+                            "REALITY target TLS handshake failed",
+                            "ошибка TLS-рукопожатия с REALITY target"
+                        )
+                    ),
+                );
+            }
         }
     }
 }
@@ -1308,12 +2091,15 @@ async fn probe_reality_target(
 fn evaluate_reality_ping(
     tag: &str,
     dest: &str,
+    expected_sni: Option<&str>,
     outcome: &PingOutcome,
     rtt_ms: u128,
     lang: Lang,
     report: &mut DoctorReport,
 ) {
+    let mut has_error = false;
     if !outcome.is_tls13 {
+        has_error = true;
         report.push(
             Severity::Error,
             "config",
@@ -1324,6 +2110,47 @@ fn evaluate_reality_ping(
                 outcome.tls_version
             ),
         );
+    }
+    if let Some(leaf) = &outcome.leaf {
+        if !leaf.is_valid_now {
+            has_error = true;
+            report.push(
+                Severity::Error,
+                "config",
+                "config.reality_cert_expired",
+                format!(
+                    "{tag}: {dest} {} (notBefore={}, notAfter={})",
+                    lang.pick(
+                        "REALITY target TLS certificate is expired or not yet valid",
+                        "TLS-сертификат REALITY target просрочен или ещё не действителен"
+                    ),
+                    leaf.not_before,
+                    leaf.not_after
+                ),
+            );
+        }
+        if let Some(sni) = expected_sni {
+            if !cert_matches_hostname(leaf, sni) {
+                has_error = true;
+                let cert_names = if !leaf.dns_names.is_empty() {
+                    leaf.dns_names.join(", ")
+                } else {
+                    leaf.common_name.clone()
+                };
+                report.push(
+                    Severity::Error,
+                    "config",
+                    "config.reality_cert_hostname_mismatch",
+                    format!(
+                        "{tag}: {dest} {} (expected={sni}, cert=[{cert_names}])",
+                        lang.pick(
+                            "REALITY target certificate hostname does not match serverNames/SNI",
+                            "имя хоста в сертификате REALITY target не совпадает с serverNames/SNI"
+                        )
+                    ),
+                );
+            }
+        }
     }
     if outcome.alpn != "h2" {
         report.push(
@@ -1355,21 +2182,21 @@ fn evaluate_reality_ping(
             ),
         );
     }
-    if rtt_ms > REALITY_LATENCY_WARN_MS {
+    if rtt_ms > REALITY_RTT_WARN_MS {
         report.push(
             Severity::Warning,
             "config",
-            "config.reality_high_latency",
+            "config.reality_high_rtt",
             format!(
-                "{tag}: {dest} {} ({rtt_ms}ms > {REALITY_LATENCY_WARN_MS}ms)",
+                "{tag}: {dest} {} ({rtt_ms}ms > {REALITY_RTT_WARN_MS}ms)",
                 lang.pick(
-                    "high REALITY target latency",
-                    "высокая задержка до REALITY target"
+                    "high REALITY target RTT (prefer local selfsteal)",
+                    "высокий RTT до REALITY target (предпочитайте локальный selfsteal)"
                 )
             ),
         );
     }
-    if outcome.is_tls13 {
+    if !has_error {
         report.push(
             Severity::Info,
             "config",
@@ -1519,7 +2346,12 @@ fn read_proc_sys(path: &str) -> Option<String> {
         .map(|s| s.trim().to_owned())
 }
 
-fn check_sysctl(uses_tun_or_tproxy: bool, lang: Lang, report: &mut DoctorReport) {
+fn check_sysctl(
+    uses_tun_or_tproxy: bool,
+    uses_udp_proxy: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
     if !cfg!(target_os = "linux") {
         report.push(
             Severity::Info,
@@ -1543,12 +2375,13 @@ fn check_sysctl(uses_tun_or_tproxy: bool, lang: Lang, report: &mut DoctorReport)
         somaxconn: read_proc_sys("/proc/sys/net/core/somaxconn").and_then(|s| s.parse().ok()),
     };
 
-    evaluate_sysctl(&snap, uses_tun_or_tproxy, lang, report);
+    evaluate_sysctl(&snap, uses_tun_or_tproxy, uses_udp_proxy, lang, report);
 }
 
 fn evaluate_sysctl(
     snap: &SysctlSnapshot,
     uses_tun_or_tproxy: bool,
+    uses_udp_proxy: bool,
     lang: Lang,
     report: &mut DoctorReport,
 ) {
@@ -1605,6 +2438,25 @@ fn evaluate_sysctl(
                 format!("net.core.wmem_max={wmem} (< {MIN_RMEM_WMEM_BYTES})"),
             );
         }
+    }
+    if uses_udp_proxy
+        && (snap.rmem_max.is_some_and(|v| v < MIN_RMEM_WMEM_BYTES)
+            || snap.wmem_max.is_some_and(|v| v < MIN_RMEM_WMEM_BYTES))
+    {
+        report.push(
+            Severity::Warning,
+            "system",
+            "system.udp_buffers_small",
+            format!(
+                "{} (rmem_max={:?}, wmem_max={:?}, recommended >= {MIN_RMEM_WMEM_BYTES})",
+                lang.pick(
+                    "UDP socket buffers are too small for QUIC/Hysteria2/TUIC/WireGuard/MASQUE",
+                    "буферы UDP-сокетов слишком малы для QUIC/Hysteria2/TUIC/WireGuard/MASQUE"
+                ),
+                snap.rmem_max,
+                snap.wmem_max
+            ),
+        );
     }
     if let Some(tfo) = snap.tcp_fastopen {
         if tfo == 0 {
@@ -1991,9 +2843,89 @@ fn evaluate_mtu_pmtu(
     }
 }
 
+fn parse_http_date(header: &str) -> Option<i64> {
+    let trimmed = header.trim();
+    if let Ok(dt) =
+        time::OffsetDateTime::parse(trimmed, &time::format_description::well_known::Rfc2822)
+    {
+        return Some(dt.unix_timestamp());
+    }
+    // Fallback for HTTP-date (IMF-fixdate) if RFC 2822 parser rejects GMT timezone name
+    let replaced = trimmed.replace(" GMT", " +0000");
+    time::OffsetDateTime::parse(&replaced, &time::format_description::well_known::Rfc2822)
+        .ok()
+        .map(|dt| dt.unix_timestamp())
+}
+
+fn evaluate_clock_skew(remote_unix: i64, local_unix: i64, lang: Lang, report: &mut DoctorReport) {
+    let skew = (remote_unix - local_unix).abs();
+    if skew > CLOCK_SKEW_WARN_SECS {
+        report.push(
+            Severity::Warning,
+            "system",
+            "system.clock_skew_http",
+            format!(
+                "{}: {skew}s (> {CLOCK_SKEW_WARN_SECS}s)",
+                lang.pick(
+                    "system clock skew detected via HTTP Date header (affects REALITY maxTimeDiff and SS2022)",
+                    "обнаружено расхождение системных часов по HTTP-заголовку Date (влияет на REALITY maxTimeDiff и SS2022)"
+                )
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "system",
+            "system.clock_skew_http_ok",
+            format!(
+                "{}: {skew}s",
+                lang.pick(
+                    "clock skew within threshold via HTTP Date",
+                    "расхождение часов в норме по HTTP Date"
+                )
+            ),
+        );
+    }
+}
+
+async fn fetch_http_date_unix(io_timeout: Duration) -> Option<i64> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let probe_timeout = io_timeout.min(Duration::from_secs(2));
+    for host in ["cloudflare.com", "google.com"] {
+        let addr = format!("{host}:80");
+        let Ok(Ok(mut stream)) = timeout(probe_timeout, TcpStream::connect(&addr)).await else {
+            continue;
+        };
+        let req = format!("HEAD / HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        if timeout(probe_timeout, stream.write_all(req.as_bytes()))
+            .await
+            .is_err()
+        {
+            continue;
+        }
+        let mut buf = [0u8; 2048];
+        let Ok(Ok(n)) = timeout(probe_timeout, stream.read(&mut buf)).await else {
+            continue;
+        };
+        let resp = String::from_utf8_lossy(&buf[..n]);
+        for line in resp.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("date") {
+                    if let Some(ts) = parse_http_date(v) {
+                        return Some(ts);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn check_ntp_sync(
     io_timeout: Duration,
     in_container: bool,
+    offline: bool,
     lang: Lang,
     report: &mut DoctorReport,
 ) {
@@ -2044,6 +2976,13 @@ async fn check_ntp_sync(
             return;
         }
     }
+    if !offline {
+        if let Some(remote_unix) = fetch_http_date_unix(io_timeout).await {
+            let local_unix = time::OffsetDateTime::now_utc().unix_timestamp();
+            evaluate_clock_skew(remote_unix, local_unix, lang, report);
+            return;
+        }
+    }
     if in_container {
         report.push(
             Severity::Info,
@@ -2065,6 +3004,88 @@ async fn check_ntp_sync(
             ),
         );
     }
+}
+
+fn has_global_ipv6_from_output(output: &str) -> bool {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("inet6 ") {
+            let addr_token = rest.split_whitespace().next().unwrap_or("");
+            let ip_str = addr_token
+                .split('/')
+                .next()
+                .unwrap_or("")
+                .split('%')
+                .next()
+                .unwrap_or("");
+            if let Ok(std::net::Ipv6Addr { .. }) = ip_str.parse::<std::net::Ipv6Addr>() {
+                let ip = ip_str.parse::<std::net::Ipv6Addr>().unwrap();
+                let seg0 = ip.segments()[0];
+                let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+                let is_ula = (seg0 & 0xfe00) == 0xfc00;
+                if !ip.is_loopback() && !ip.is_unspecified() && !is_link_local && !is_ula {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn evaluate_ipv6_connectivity(
+    has_global_v6: bool,
+    reachable: bool,
+    lang: Lang,
+    report: &mut DoctorReport,
+) {
+    if !has_global_v6 {
+        return;
+    }
+    if !reachable {
+        report.push(
+            Severity::Warning,
+            "network",
+            "network.ipv6_broken",
+            lang.pick(
+                "global IPv6 address present but TCP connect to [2606:4700:4700::1111]:443 failed (broken IPv6 routing)",
+                "обнаружен глобальный IPv6-адрес, но TCP-подключение к [2606:4700:4700::1111]:443 не удалось (сломана маршрутизация IPv6)",
+            ),
+        );
+    } else {
+        report.push(
+            Severity::Info,
+            "network",
+            "network.ipv6_ok",
+            lang.pick(
+                "global IPv6 connectivity ok",
+                "глобальная связность IPv6 в норме",
+            ),
+        );
+    }
+}
+
+async fn check_ipv6_connectivity(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
+    let iface_out = if cfg!(target_os = "linux") {
+        run_cmd_capture("ip", &["-6", "addr", "show", "scope", "global"], io_timeout).await
+    } else {
+        run_cmd_capture("ifconfig", &[], io_timeout).await
+    };
+    let has_global_v6 = iface_out
+        .as_deref()
+        .is_some_and(has_global_ipv6_from_output);
+    if !has_global_v6 {
+        return;
+    }
+    let probe_timeout = io_timeout.min(Duration::from_secs(2));
+    let reachable = matches!(
+        timeout(
+            probe_timeout,
+            TcpStream::connect("[2606:4700:4700::1111]:443")
+        )
+        .await,
+        Ok(Ok(_))
+    );
+    evaluate_ipv6_connectivity(true, reachable, lang, report);
 }
 
 async fn check_dns_resolution(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
@@ -2142,8 +3163,6 @@ struct PortProbeResult {
 #[derive(Debug, Clone)]
 struct OutboundPortMatrix {
     ports: Vec<PortProbeResult>,
-    rf_443_reachable: bool,
-    global_443_reachable: bool,
 }
 
 fn pick_random_high_ports() -> [u16; 2] {
@@ -2167,10 +3186,6 @@ fn pick_random_high_ports() -> [u16; 2] {
 
 async fn check_outbound_ports(io_timeout: Duration, lang: Lang, report: &mut DoctorReport) {
     let probe_timeout = io_timeout.min(Duration::from_millis(OUTBOUND_PORT_PROBE_TIMEOUT_MS));
-
-    let rf_443_targets: &[&str] = &["ya.ru", "vk.com"];
-    let global_443_targets: &[&str] =
-        &["cloudflare.com", "google.com", "github.com", "discord.com"];
 
     let [rand_p1, rand_p2] = pick_random_high_ports();
 
@@ -2298,27 +3313,7 @@ async fn check_outbound_ports(io_timeout: Duration, lang: Lang, report: &mut Doc
 
     let ports = join_all(port_futs).await;
 
-    let (rf_443_reachable, global_443_reachable) = ports
-        .iter()
-        .find(|p| p.port == 443)
-        .map(|p| {
-            let rf = p
-                .reachable_targets
-                .iter()
-                .any(|t| rf_443_targets.contains(&t.as_str()));
-            let global = p
-                .reachable_targets
-                .iter()
-                .any(|t| global_443_targets.contains(&t.as_str()));
-            (rf, global)
-        })
-        .unwrap_or((false, false));
-
-    let matrix = OutboundPortMatrix {
-        ports,
-        rf_443_reachable,
-        global_443_reachable,
-    };
+    let matrix = OutboundPortMatrix { ports };
     evaluate_outbound_ports(&matrix, lang, report);
 }
 
@@ -2366,94 +3361,32 @@ fn evaluate_outbound_ports(matrix: &OutboundPortMatrix, lang: Lang, report: &mut
         }
     }
 
-    if uncommon_total > 0 && (matrix.rf_443_reachable || matrix.global_443_reachable) {
-        if uncommon_open == 0 {
-            report.push(
-                Severity::Warning,
-                "network",
-                "network.egress_uncommon_blocked",
-                format!(
-                    "{} (0/{uncommon_total})",
-                    lang.pick(
-                        "egress firewall likely blocking non-standard/high TCP ports",
-                        "исходящий файрвол, вероятно, блокирует нестандартные/высокие TCP-порты"
-                    )
-                ),
-            );
-        } else if uncommon_open < uncommon_total {
-            report.push(
-                Severity::Info,
-                "network",
-                "network.egress_uncommon_partial",
-                format!(
-                    "{} ({uncommon_open}/{uncommon_total})",
-                    lang.pick(
-                        "non-standard/high TCP ports partially open",
-                        "нестандартные/высокие TCP-порты частично открыты"
-                    )
-                ),
-            );
-        } else {
-            report.push(
-                Severity::Info,
-                "network",
-                "network.egress_uncommon_open",
-                format!(
-                    "{} ({uncommon_open}/{uncommon_total})",
-                    lang.pick(
-                        "all tested non-standard/high TCP ports open (no restrictive egress firewall)",
-                        "все проверенные нестандартные/высокие TCP-порты открыты (ограничивающего исходящего файрвола нет)"
-                    )
-                ),
-            );
-        }
-    }
-
-    match (matrix.rf_443_reachable, matrix.global_443_reachable) {
-        (true, true) => {
-            report.push(
-                Severity::Info,
-                "network",
-                "network.reachability_unrestricted",
+    if uncommon_open > 0 {
+        report.push(
+            Severity::Warning,
+            "network",
+            "network.egress_ports_open_warn",
+            format!(
+                "{} ({uncommon_open}/{uncommon_total})",
                 lang.pick(
-                    "outbound reachability: unrestricted (both RF and global HTTPS targets reachable)",
-                    "исходящая доступность: без ограничений (доступны и РФ, и глобальные HTTPS-цели)",
-                ),
-            );
-        }
-        (true, false) => {
-            report.push(
-                Severity::Warning,
-                "network",
-                "network.reachability_rf_only",
+                    "uncommon/random outbound TCP ports are open — consider closing unnecessary ports in your firewall",
+                    "открыты нестандартные/случайные исходящие TCP-порты — рекомендуется закрыть лишние порты в файрволе"
+                )
+            ),
+        );
+    } else if uncommon_total > 0 {
+        report.push(
+            Severity::Info,
+            "network",
+            "network.egress_uncommon_blocked",
+            format!(
+                "{} (0/{uncommon_total})",
                 lang.pick(
-                    "outbound reachability: RF-restricted / DPI network (RF targets reachable, global HTTPS targets blocked)",
-                    "исходящая доступность: сеть с ограничениями РФ / DPI (цели РФ доступны, глобальные HTTPS-цели заблокированы)",
-                ),
-            );
-        }
-        (false, true) => {
-            report.push(
-                Severity::Info,
-                "network",
-                "network.reachability_global_only",
-                lang.pick(
-                    "outbound reachability: global HTTPS reachable (RF targets unreachable)",
-                    "исходящая доступность: глобальный HTTPS доступен (цели РФ недоступны)",
-                ),
-            );
-        }
-        (false, false) => {
-            report.push(
-                Severity::Error,
-                "network",
-                "network.reachability_offline",
-                lang.pick(
-                    "outbound reachability: no outbound HTTPS connectivity (both RF and global targets failed)",
-                    "исходящая доступность: нет исходящего HTTPS-соединения (недоступны ни РФ, ни глобальные цели)",
-                ),
-            );
-        }
+                    "non-standard/high outbound TCP ports are closed",
+                    "нестандартные/высокие исходящие TCP-порты закрыты"
+                )
+            ),
+        );
     }
 }
 
@@ -3184,8 +4117,11 @@ mod tests {
         analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
 
         let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
-        assert!(codes.contains("config.port_conflict"), "{codes:?}");
-        assert!(codes.contains("config.vless_missing_vision"), "{codes:?}");
+        assert!(codes.contains("config.duplicate_listen_port"), "{codes:?}");
+        assert!(
+            codes.contains("config.vless_reality_no_vision"),
+            "{codes:?}"
+        );
         assert!(codes.contains("config.vless_missing_sniffing"), "{codes:?}");
         assert!(
             codes.contains("config.reality_missing_private_key"),
@@ -3210,9 +4146,10 @@ mod tests {
             !has_cyrillic(&text),
             "English output must not contain Cyrillic: {text}"
         );
-        assert!(text.contains("[Error]"));
-        assert!(text.contains("[Warning]"));
-        assert!(text.contains("[Info]"));
+        assert!(text.contains("=== XRUST Doctor ==="));
+        assert!(text.contains("[ERR]"));
+        assert!(text.contains("[WARN]"));
+        assert!(text.contains("--- Summary:"));
     }
 
     #[test]
@@ -3263,7 +4200,7 @@ mod tests {
             somaxconn: Some(128),
         };
         let mut report = DoctorReport::new();
-        evaluate_sysctl(&snap, true, Lang::En, &mut report);
+        evaluate_sysctl(&snap, true, false, Lang::En, &mut report);
         let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
         assert!(codes.contains("system.tcp_congestion_control"));
         assert!(codes.contains("system.rmem_max"));
@@ -3291,7 +4228,8 @@ mod tests {
         let mut report = DoctorReport::new();
         evaluate_firewall(&FirewallState::default(), false, Lang::Ru, &mut report);
         let ru_text = report.format_text(Lang::Ru);
-        assert!(ru_text.contains("[Warning] [doctor/firewall] firewall.none_active:"));
+        assert!(ru_text.contains("=== XRUST Doctor ==="));
+        assert!(ru_text.contains("[WARN] firewall.none_active:"));
         assert!(has_cyrillic(&ru_text));
 
         let json_str = report.format_json().unwrap();
@@ -3354,7 +4292,7 @@ mod tests {
             report
                 .findings
                 .iter()
-                .any(|f| f.code == "config.port_conflict"),
+                .any(|f| f.code == "config.duplicate_listen_port"),
             "expected symmetric wildcard port conflict, got: {:?}",
             report.findings
         );
@@ -3383,7 +4321,7 @@ mod tests {
             report2
                 .findings
                 .iter()
-                .any(|f| f.code == "config.port_conflict"),
+                .any(|f| f.code == "config.duplicate_listen_port"),
             "expected wildcard-first port conflict, got: {:?}",
             report2.findings
         );
@@ -3412,7 +4350,7 @@ mod tests {
             report3
                 .findings
                 .iter()
-                .any(|f| f.code == "config.port_conflict"),
+                .any(|f| f.code == "config.duplicate_listen_port"),
             "expected IPv6 symmetric wildcard conflict, got: {:?}",
             report3.findings
         );
@@ -3445,7 +4383,7 @@ mod tests {
                 !report
                     .findings
                     .iter()
-                    .any(|f| f.code == "config.port_conflict"),
+                    .any(|f| f.code == "config.duplicate_listen_port"),
                 "TCP 443 + {udp_proto} UDP 443 must not conflict, got: {:?}",
                 report.findings
             );
@@ -3476,7 +4414,7 @@ mod tests {
                 report
                     .findings
                     .iter()
-                    .any(|f| f.code == "config.port_conflict"),
+                    .any(|f| f.code == "config.duplicate_listen_port"),
                 "hysteria2 UDP 443 + {udp_proto} UDP 443 must conflict, got: {:?}",
                 report.findings
             );
@@ -3508,7 +4446,7 @@ mod tests {
         let report = execute_doctor(&opts).await;
         let text = report.format_text(Lang::En);
         assert!(!has_cyrillic(&text));
-        assert!(text.contains("[Info] [doctor] summary:"));
+        assert!(text.contains("--- Summary:"));
     }
 
     #[test]
@@ -3628,15 +4566,15 @@ mod tests {
     }
 
     #[test]
-    fn evaluate_outbound_ports_unrestricted_rf_only_and_offline() {
-        // 1. All open, unrestricted
-        let unrestricted = OutboundPortMatrix {
+    fn evaluate_outbound_ports_warns_when_uncommon_open_and_omits_reachability() {
+        // 1. Uncommon/random outbound ports open -> emits network.egress_ports_open_warn (Warning)
+        let open_matrix = OutboundPortMatrix {
             ports: vec![
                 PortProbeResult {
                     port: 443,
                     label: "HTTPS",
                     is_uncommon: false,
-                    reachable_targets: vec!["cloudflare.com".into(), "ya.ru".into()],
+                    reachable_targets: vec!["cloudflare.com".into()],
                     total_targets: 6,
                 },
                 PortProbeResult {
@@ -3647,46 +4585,48 @@ mod tests {
                     total_targets: 3,
                 },
             ],
-            rf_443_reachable: true,
-            global_443_reachable: true,
         };
-        let mut r_open = DoctorReport::new();
-        evaluate_outbound_ports(&unrestricted, Lang::En, &mut r_open);
-        assert_eq!(r_open.errors, 0);
-        assert_eq!(r_open.warnings, 0);
+        let mut r_en = DoctorReport::new();
+        evaluate_outbound_ports(&open_matrix, Lang::En, &mut r_en);
+        assert_eq!(r_en.errors, 0);
+        assert_eq!(r_en.warnings, 1);
         assert!(
-            r_open
-                .findings
+            r_en.findings
                 .iter()
                 .any(|f| f.code == "network.port_443_open")
         );
         assert!(
-            r_open
-                .findings
+            r_en.findings
                 .iter()
                 .any(|f| f.code == "network.port_8443_open")
         );
+        assert!(r_en.findings.iter().any(|f| {
+            f.code == "network.egress_ports_open_warn" && f.severity == Severity::Warning
+        }));
         assert!(
-            r_open
+            !r_en
                 .findings
                 .iter()
-                .any(|f| f.code == "network.egress_uncommon_open")
-        );
-        assert!(
-            r_open
-                .findings
-                .iter()
-                .any(|f| f.code == "network.reachability_unrestricted")
+                .any(|f| f.code.starts_with("network.reachability_"))
         );
 
-        // 2. RF-only + uncommon ports blocked by egress firewall
-        let rf_only = OutboundPortMatrix {
+        let mut r_ru = DoctorReport::new();
+        evaluate_outbound_ports(&open_matrix, Lang::Ru, &mut r_ru);
+        assert_eq!(r_ru.warnings, 1);
+        assert!(r_ru.findings.iter().any(|f| {
+            f.code == "network.egress_ports_open_warn"
+                && f.severity == Severity::Warning
+                && has_cyrillic(&f.message)
+        }));
+
+        // 2. Uncommon ports closed -> no egress_ports_open_warn
+        let closed_matrix = OutboundPortMatrix {
             ports: vec![
                 PortProbeResult {
                     port: 443,
                     label: "HTTPS",
                     is_uncommon: false,
-                    reachable_targets: vec!["ya.ru".into()],
+                    reachable_targets: vec!["cloudflare.com".into()],
                     total_targets: 6,
                 },
                 PortProbeResult {
@@ -3697,49 +4637,607 @@ mod tests {
                     total_targets: 3,
                 },
             ],
-            rf_443_reachable: true,
-            global_443_reachable: false,
         };
-        let mut r_rf = DoctorReport::new();
-        evaluate_outbound_ports(&rf_only, Lang::Ru, &mut r_rf);
-        assert_eq!(r_rf.errors, 0);
-        assert_eq!(r_rf.warnings, 3); // port 2053 blocked + egress_uncommon_blocked + rf_only
+        let mut r_closed = DoctorReport::new();
+        evaluate_outbound_ports(&closed_matrix, Lang::En, &mut r_closed);
+        assert_eq!(r_closed.errors, 0);
         assert!(
-            r_rf.findings
-                .iter()
-                .any(|f| f.code == "network.port_2053_blocked" && f.severity == Severity::Warning)
-        );
-        assert!(r_rf.findings.iter().any(|f| {
-            f.code == "network.egress_uncommon_blocked" && f.severity == Severity::Warning
-        }));
-        assert!(
-            r_rf.findings.iter().any(
-                |f| f.code == "network.reachability_rf_only" && f.severity == Severity::Warning
-            )
-        );
-        assert!(has_cyrillic(&r_rf.format_text(Lang::Ru)));
-
-        // 3. Offline (nothing reachable)
-        let offline = OutboundPortMatrix {
-            ports: vec![PortProbeResult {
-                port: 443,
-                label: "HTTPS",
-                is_uncommon: false,
-                reachable_targets: vec![],
-                total_targets: 6,
-            }],
-            rf_443_reachable: false,
-            global_443_reachable: false,
-        };
-        let mut r_off = DoctorReport::new();
-        evaluate_outbound_ports(&offline, Lang::En, &mut r_off);
-        assert_eq!(r_off.errors, 1);
-        assert_eq!(r_off.warnings, 1);
-        assert!(
-            r_off
+            !r_closed
                 .findings
                 .iter()
-                .any(|f| f.code == "network.reachability_offline" && f.severity == Severity::Error)
+                .any(|f| f.code == "network.egress_ports_open_warn")
+        );
+        assert!(
+            r_closed.findings.iter().any(
+                |f| f.code == "network.egress_uncommon_blocked" && f.severity == Severity::Info
+            )
+        );
+        assert!(
+            !r_closed
+                .findings
+                .iter()
+                .any(|f| f.code.starts_with("network.reachability_"))
+        );
+    }
+
+    #[test]
+    fn config_nonstandard_port_warns_only_on_public_wildcard() {
+        // 1. 0.0.0.0:8443 -> triggers config.nonstandard_port
+        let cfg_public_nonstd = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-pub-8443",
+                "listen": "0.0.0.0",
+                "port": 8443,
+                "protocol": "vless",
+                "streamSettings": { "security": "reality" }
+            }]
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg_public_nonstd, Lang::En, &mut meta, &mut report);
+        assert!(
+            report.findings.iter().any(|f| {
+                f.code == "config.nonstandard_port" && f.severity == Severity::Warning
+            })
+        );
+
+        let mut meta_ru = ConfigMeta::default();
+        let mut report_ru = DoctorReport::new();
+        analyze_config_value(&cfg_public_nonstd, Lang::Ru, &mut meta_ru, &mut report_ru);
+        assert!(report_ru.findings.iter().any(|f| {
+            f.code == "config.nonstandard_port"
+                && f.severity == Severity::Warning
+                && has_cyrillic(&f.message)
+        }));
+
+        // 2. 0.0.0.0:443 -> does NOT trigger config.nonstandard_port
+        let cfg_public_443 = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-pub-443",
+                "listen": "0.0.0.0",
+                "port": 443,
+                "protocol": "vless",
+                "streamSettings": { "security": "reality" }
+            }]
+        });
+        let mut meta2 = ConfigMeta::default();
+        let mut report2 = DoctorReport::new();
+        analyze_config_value(&cfg_public_443, Lang::En, &mut meta2, &mut report2);
+        assert!(
+            !report2
+                .findings
+                .iter()
+                .any(|f| f.code == "config.nonstandard_port")
+        );
+
+        // 3. 127.0.0.1:8443 -> does NOT trigger config.nonstandard_port
+        let cfg_loopback_8443 = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-lo-8443",
+                "listen": "127.0.0.1",
+                "port": 8443,
+                "protocol": "vless",
+                "streamSettings": { "security": "reality" }
+            }]
+        });
+        let mut meta3 = ConfigMeta::default();
+        let mut report3 = DoctorReport::new();
+        analyze_config_value(&cfg_loopback_8443, Lang::En, &mut meta3, &mut report3);
+        assert!(
+            !report3
+                .findings
+                .iter()
+                .any(|f| f.code == "config.nonstandard_port")
+        );
+    }
+
+    async fn spawn_local_tls_selfsteal(
+        san_host: &str,
+        tls_min: &str,
+        tls_max: &str,
+        expired: bool,
+    ) -> (u16, tokio::task::JoinHandle<()>) {
+        use rcgen::{CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair};
+        use rustls::crypto::Identity;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        let leaf_key = KeyPair::generate().unwrap();
+        let mut params = CertificateParams::new(vec![san_host.to_owned()]).unwrap();
+        params.is_ca = IsCa::NoCa;
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        if expired {
+            params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(60);
+            params.not_after = time::OffsetDateTime::now_utc() - time::Duration::days(1);
+        }
+        let cert = params.self_signed(&leaf_key).unwrap();
+        let cert_der = cert.der().to_vec();
+        let key_der = leaf_key.serialize_der();
+
+        let provider = Arc::new(crate::config::tls_provider(tls_min, tls_max).unwrap());
+        let mut srv_cfg = rustls::ServerConfig::builder(provider)
+            .with_no_client_auth()
+            .with_single_cert(
+                Arc::new(Identity::from_cert_chain(vec![CertificateDer::from(cert_der)]).unwrap()),
+                PrivateKeyDer::try_from(key_der).unwrap(),
+            )
+            .unwrap();
+        srv_cfg.alpn_protocols = vec![b"h2".as_slice().into(), b"http/1.1".as_slice().into()];
+        let srv_cfg = Arc::new(srv_cfg);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = tokio::spawn(async move {
+            for _ in 0..4 {
+                if let Ok((sock, _)) = listener.accept().await {
+                    let cfg = srv_cfg.clone();
+                    tokio::spawn(async move {
+                        let _ = TlsStream::accept(sock, cfg, Vec::new()).await;
+                    });
+                }
+            }
+        });
+        (port, handle)
+    }
+
+    #[tokio::test]
+    async fn reality_selfsteal_local_tcp_matrix() {
+        use tokio::io::AsyncWriteExt;
+
+        let io_timeout = Duration::from_secs(3);
+
+        // (a) Closed port / web server down -> connection refused -> Error
+        let dead_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead_listener.local_addr().unwrap().port();
+        drop(dead_listener);
+        let mut r_closed = DoctorReport::new();
+        probe_reality_target(
+            "selfsteal-down",
+            &format!("127.0.0.1:{dead_port}"),
+            &["good.example.com".to_owned()],
+            0,
+            io_timeout,
+            Lang::En,
+            &mut r_closed,
+        )
+        .await;
+        assert!(r_closed.errors >= 1, "expected error for closed port");
+        assert!(
+            r_closed
+                .findings
+                .iter()
+                .any(|f| f.code == "config.reality_dest_unreachable"
+                    && f.severity == Severity::Error)
+        );
+
+        // (b) Plain HTTP / non-TLS response -> Error
+        let http_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        let http_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = http_listener.accept().await {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        let mut r_http = DoctorReport::new();
+        probe_reality_target(
+            "selfsteal-http",
+            &format!("127.0.0.1:{http_port}"),
+            &["good.example.com".to_owned()],
+            0,
+            io_timeout,
+            Lang::En,
+            &mut r_http,
+        )
+        .await;
+        http_task.abort();
+        assert!(r_http.errors >= 1, "expected error for plain HTTP");
+        assert!(
+            r_http
+                .findings
+                .iter()
+                .any(|f| f.code == "config.reality_dest_unreachable"
+                    && f.severity == Severity::Error)
+        );
+
+        // (c) TLS 1.2 only -> Error (config.reality_no_tls13)
+        let (tls12_port, tls12_task) =
+            spawn_local_tls_selfsteal("good.example.com", "1.2", "1.2", false).await;
+        let mut r_tls12 = DoctorReport::new();
+        probe_reality_target(
+            "selfsteal-tls12",
+            &format!("127.0.0.1:{tls12_port}"),
+            &["good.example.com".to_owned()],
+            0,
+            io_timeout,
+            Lang::En,
+            &mut r_tls12,
+        )
+        .await;
+        tls12_task.abort();
+        assert!(r_tls12.errors >= 1, "expected error for TLS 1.2 only");
+        assert!(
+            r_tls12
+                .findings
+                .iter()
+                .any(|f| f.code == "config.reality_no_tls13" && f.severity == Severity::Error)
+        );
+
+        // (d) Wrong SNI / cert hostname mismatch -> Error (config.reality_cert_hostname_mismatch)
+        let (wrong_sni_port, wrong_sni_task) =
+            spawn_local_tls_selfsteal("wrong.example.com", "1.3", "1.3", false).await;
+        let mut r_sni = DoctorReport::new();
+        probe_reality_target(
+            "selfsteal-wrong-sni",
+            &format!("127.0.0.1:{wrong_sni_port}"),
+            &["good.example.com".to_owned()],
+            0,
+            io_timeout,
+            Lang::En,
+            &mut r_sni,
+        )
+        .await;
+        wrong_sni_task.abort();
+        assert!(r_sni.errors >= 1, "expected error for hostname mismatch");
+        assert!(r_sni.findings.iter().any(|f| {
+            f.code == "config.reality_cert_hostname_mismatch" && f.severity == Severity::Error
+        }));
+
+        // (e) Expired TLS certificate -> Error (config.reality_cert_expired)
+        let (exp_port, exp_task) =
+            spawn_local_tls_selfsteal("good.example.com", "1.3", "1.3", true).await;
+        let mut r_exp = DoctorReport::new();
+        probe_reality_target(
+            "selfsteal-expired",
+            &format!("127.0.0.1:{exp_port}"),
+            &["good.example.com".to_owned()],
+            0,
+            io_timeout,
+            Lang::En,
+            &mut r_exp,
+        )
+        .await;
+        exp_task.abort();
+        assert!(r_exp.errors >= 1, "expected error for expired cert");
+        assert!(
+            r_exp
+                .findings
+                .iter()
+                .any(|f| f.code == "config.reality_cert_expired" && f.severity == Severity::Error)
+        );
+
+        // (f) Valid local TLS 1.3 selfsteal server via check_config_network_targets -> passes with 0 errors!
+        let (ok_port, ok_task) =
+            spawn_local_tls_selfsteal("good.example.com", "1.3", "1.3", false).await;
+        let cfg_ok = serde_json::json!({
+            "inbounds": [{
+                "tag": "vless-selfsteal-ok",
+                "listen": "0.0.0.0",
+                "port": 443,
+                "protocol": "vless",
+                "streamSettings": {
+                    "security": "reality",
+                    "realitySettings": {
+                        "privateKey": "dummy-key",
+                        "shortIds": ["a1b2"],
+                        "dest": format!("127.0.0.1:{ok_port}"),
+                        "serverNames": ["good.example.com"]
+                    }
+                }
+            }]
+        });
+        let mut meta_ok = ConfigMeta::default();
+        let mut r_ok = DoctorReport::new();
+        analyze_config_value(&cfg_ok, Lang::En, &mut meta_ok, &mut r_ok);
+        check_config_network_targets(&meta_ok, io_timeout, Lang::En, &mut r_ok).await;
+        ok_task.abort();
+        assert_eq!(r_ok.errors, 0, "unexpected errors: {:?}", r_ok.findings);
+        assert!(
+            r_ok.findings
+                .iter()
+                .any(|f| f.code == "config.reality_dest_ok" && f.severity == Severity::Info)
+        );
+
+        // (g) xver=1 against a plain TLS server (no PROXY protocol) -> Error (config.reality_xver_mismatch)
+        let (xver_port, xver_task) =
+            spawn_local_tls_selfsteal("good.example.com", "1.3", "1.3", false).await;
+        let mut r_xver = DoctorReport::new();
+        probe_reality_target(
+            "selfsteal-xver-mismatch",
+            &format!("127.0.0.1:{xver_port}"),
+            &["good.example.com".to_owned()],
+            1,
+            io_timeout,
+            Lang::En,
+            &mut r_xver,
+        )
+        .await;
+        xver_task.abort();
+        assert!(r_xver.errors >= 1);
+        assert!(r_xver.findings.iter().any(|f| {
+            f.code == "config.reality_xver_mismatch" && f.severity == Severity::Error
+        }));
+    }
+
+    #[test]
+    fn doctor_reality_foreign_dest_server_name_ip_short_ids_and_max_time_diff() {
+        assert!(is_foreign_popular_reality_dest("www.microsoft.com:443"));
+        assert!(is_foreign_popular_reality_dest("google.com"));
+        assert!(is_foreign_popular_reality_dest("sub.apple.com:443"));
+        assert!(!is_foreign_popular_reality_dest("127.0.0.1:8443"));
+        assert!(!is_foreign_popular_reality_dest(
+            "my-selfsteal.example.org:443"
+        ));
+
+        let cfg = json!({
+            "inbounds": [{
+                "tag": "vless-reality",
+                "listen": "0.0.0.0",
+                "port": 443,
+                "protocol": "vless",
+                "sniffing": { "enabled": true },
+                "settings": {
+                    "clients": [{"id": "00000000-0000-0000-0000-000000000001"}]
+                },
+                "streamSettings": {
+                    "network": "raw",
+                    "security": "reality",
+                    "realitySettings": {
+                        "privateKey": "dummy-key",
+                        "dest": "www.microsoft.com:443",
+                        "serverNames": ["1.2.3.4"],
+                        "shortIds": ["", "ab12"],
+                        "maxTimeDiff": 0
+                    }
+                }
+            }]
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+
+        let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("config.reality_foreign_dest"), "{codes:?}");
+        assert!(codes.contains("config.reality_server_name_ip"), "{codes:?}");
+        assert!(codes.contains("config.reality_empty_short_id"), "{codes:?}");
+        assert!(codes.contains("config.reality_short_short_id"), "{codes:?}");
+        assert!(codes.contains("config.reality_max_time_diff"), "{codes:?}");
+        assert!(
+            codes.contains("config.vless_reality_no_vision"),
+            "{codes:?}"
+        );
+
+        // Verify Russian translations contain Cyrillic
+        let mut meta_ru = ConfigMeta::default();
+        let mut report_ru = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::Ru, &mut meta_ru, &mut report_ru);
+        assert!(
+            report_ru
+                .findings
+                .iter()
+                .any(|f| { f.code == "config.reality_foreign_dest" && has_cyrillic(&f.message) })
+        );
+    }
+
+    #[test]
+    fn doctor_reality_no_h2_and_high_rtt() {
+        let outcome = PingOutcome {
+            tls_version: "TLS 1.3".to_owned(),
+            is_tls13: true,
+            cipher_suite: "TLS13_AES_128_GCM_SHA256".to_owned(),
+            kx_group: "X25519".to_owned(),
+            is_pq_kx: false,
+            alpn: "http/1.1".to_owned(),
+            cert_count: 1,
+            chain_len: 1000,
+            leaf: None,
+        };
+        let mut report = DoctorReport::new();
+        evaluate_reality_ping(
+            "reality-in",
+            "example.org:443",
+            Some("example.org"),
+            &outcome,
+            120,
+            Lang::En,
+            &mut report,
+        );
+        let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("config.reality_no_h2"), "{codes:?}");
+        assert!(codes.contains("config.reality_high_rtt"), "{codes:?}");
+    }
+
+    #[test]
+    fn doctor_plaintext_public_probe_defense_api_and_routing_private_block() {
+        let cfg = json!({
+            "probeDefense": { "enabled": false },
+            "api": {
+                "clash": {
+                    "external_controller": "0.0.0.0:9090"
+                }
+            },
+            "inbounds": [
+                {
+                    "tag": "vless-plain",
+                    "listen": "0.0.0.0",
+                    "port": 443,
+                    "protocol": "vless",
+                    "settings": { "decryption": "none", "clients": [] },
+                    "streamSettings": { "network": "ws", "security": "none" }
+                },
+                {
+                    "tag": "api",
+                    "listen": "0.0.0.0",
+                    "port": 10085,
+                    "protocol": "dokodemo-door"
+                }
+            ],
+            "routing": {
+                "rules": [
+                    { "type": "field", "domain": ["geosite:ads"], "outboundTag": "block" }
+                ]
+            }
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+
+        let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(
+            codes.contains("config.plaintext_public_inbound"),
+            "{codes:?}"
+        );
+        assert!(codes.contains("config.probe_defense_disabled"), "{codes:?}");
+        assert!(codes.contains("config.api_public_exposed"), "{codes:?}");
+        assert!(
+            codes.contains("config.clash_api_unauthenticated"),
+            "{codes:?}"
+        );
+        assert!(
+            codes.contains("config.routing_no_private_block"),
+            "{codes:?}"
+        );
+
+        // When geoip:private is blocked, config.routing_no_private_block must NOT fire.
+        let cfg_safe = json!({
+            "inbounds": [{
+                "tag": "vless-ok",
+                "listen": "127.0.0.1",
+                "port": 443,
+                "protocol": "vless",
+                "sniffing": { "enabled": true }
+            }],
+            "routing": {
+                "rules": [
+                    { "type": "field", "ip": ["geoip:private"], "outboundTag": "block" }
+                ]
+            }
+        });
+        let mut meta_safe = ConfigMeta::default();
+        let mut report_safe = DoctorReport::new();
+        analyze_config_value(&cfg_safe, Lang::En, &mut meta_safe, &mut report_safe);
+        assert!(
+            !report_safe
+                .findings
+                .iter()
+                .any(|f| f.code == "config.routing_no_private_block")
+        );
+    }
+
+    #[test]
+    fn doctor_ss_legacy_cipher_and_short_password() {
+        let cfg = json!({
+            "inbounds": [{
+                "tag": "ss-legacy",
+                "listen": "127.0.0.1",
+                "port": 8388,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": "aes-256-gcm",
+                    "password": "short"
+                }
+            }]
+        });
+        let mut meta = ConfigMeta::default();
+        let mut report = DoctorReport::new();
+        analyze_config_value(&cfg, Lang::En, &mut meta, &mut report);
+
+        let codes: HashSet<&str> = report.findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("config.ss_legacy_cipher"), "{codes:?}");
+        assert!(codes.contains("config.ss_short_password"), "{codes:?}");
+
+        // SS2022 + 32-char password should produce neither warning
+        let cfg_ok = json!({
+            "inbounds": [{
+                "tag": "ss-2022",
+                "listen": "127.0.0.1",
+                "port": 8388,
+                "protocol": "shadowsocks",
+                "settings": {
+                    "method": "2022-blake3-aes-256-gcm",
+                    "password": "0123456789abcdef0123456789abcdef"
+                }
+            }]
+        });
+        let mut meta_ok = ConfigMeta::default();
+        let mut report_ok = DoctorReport::new();
+        analyze_config_value(&cfg_ok, Lang::En, &mut meta_ok, &mut report_ok);
+        assert!(
+            !report_ok.findings.iter().any(
+                |f| f.code == "config.ss_legacy_cipher" || f.code == "config.ss_short_password"
+            )
+        );
+    }
+
+    #[test]
+    fn doctor_udp_buffers_small_and_ipv6_broken() {
+        let snap = SysctlSnapshot {
+            rmem_max: Some(212_992),
+            wmem_max: Some(212_992),
+            ..Default::default()
+        };
+        let mut r_udp = DoctorReport::new();
+        evaluate_sysctl(&snap, false, true, Lang::En, &mut r_udp);
+        assert!(
+            r_udp
+                .findings
+                .iter()
+                .any(|f| f.code == "system.udp_buffers_small" && f.severity == Severity::Warning)
+        );
+
+        let mut r_no_udp = DoctorReport::new();
+        evaluate_sysctl(&snap, false, false, Lang::En, &mut r_no_udp);
+        assert!(
+            !r_no_udp
+                .findings
+                .iter()
+                .any(|f| f.code == "system.udp_buffers_small")
+        );
+
+        assert!(has_global_ipv6_from_output(
+            "    inet6 2001:db8::1/64 scope global\n"
+        ));
+        assert!(!has_global_ipv6_from_output(
+            "    inet6 ::1/128 scope host\n    inet6 fe80::1%en0 prefixlen 64\n"
+        ));
+
+        let mut r_v6 = DoctorReport::new();
+        evaluate_ipv6_connectivity(true, false, Lang::En, &mut r_v6);
+        assert!(
+            r_v6.findings
+                .iter()
+                .any(|f| f.code == "network.ipv6_broken" && f.severity == Severity::Warning)
+        );
+    }
+
+    #[test]
+    fn doctor_parse_http_date_and_evaluate_clock_skew() {
+        let ts = parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT");
+        assert_eq!(ts, Some(784_111_777));
+        assert_eq!(parse_http_date("not-a-date"), None);
+
+        let mut r_skew = DoctorReport::new();
+        evaluate_clock_skew(1_700_000_100, 1_700_000_000, Lang::En, &mut r_skew);
+        assert!(
+            r_skew
+                .findings
+                .iter()
+                .any(|f| f.code == "system.clock_skew_http" && f.severity == Severity::Warning)
+        );
+
+        let mut r_ok = DoctorReport::new();
+        evaluate_clock_skew(1_700_000_005, 1_700_000_000, Lang::En, &mut r_ok);
+        assert!(
+            !r_ok
+                .findings
+                .iter()
+                .any(|f| f.code == "system.clock_skew_http")
+        );
+        assert!(
+            r_ok.findings
+                .iter()
+                .any(|f| f.code == "system.clock_skew_http_ok" && f.severity == Severity::Info)
         );
     }
 }

@@ -338,11 +338,51 @@ pub struct Config {
     pub auto_redirect: Option<crate::tproxy::AutoRedirectConfig>,
     pub io_uring: crate::io_uring_copy::IoUringConfig,
     pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
+    pub doctor: DoctorConfig,
     pub metrics_listen: Option<SocketAddr>,
     pub cert_reloader: Arc<crate::cert_reload::CertReloader>,
     pub backend: Arc<Backend>,
     pub companion: Option<Child>,
     pub state: Arc<State>,
+}
+
+/// Top-level startup doctor configuration (`"doctor": false` or `"doctor": { "enabled": false }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorConfig {
+    /// Run startup doctor diagnostics asynchronously when the core starts.
+    /// Enabled by default (`true`).
+    pub enabled: bool,
+}
+
+impl Default for DoctorConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl<'de> Deserialize<'de> for DoctorConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum DoctorRepr {
+            Bool(bool),
+            Obj {
+                #[serde(default = "default_doctor_enabled")]
+                enabled: bool,
+            },
+        }
+        match DoctorRepr::deserialize(deserializer)? {
+            DoctorRepr::Bool(enabled) => Ok(Self { enabled }),
+            DoctorRepr::Obj { enabled } => Ok(Self { enabled }),
+        }
+    }
+}
+
+fn default_doctor_enabled() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -636,6 +676,7 @@ const PROFILE_FIELDS: &[&str] = &[
     "io_uring",
     "probeDefense",
     "probe_defense",
+    "doctor",
 ];
 
 #[derive(Deserialize)]
@@ -677,6 +718,8 @@ struct Profile {
     pub io_uring: crate::io_uring_copy::IoUringConfig,
     #[serde(default, rename = "probeDefense", alias = "probe_defense")]
     pub probe_defense: crate::probe_defense::ProbeDefenseConfig,
+    #[serde(default)]
+    pub doctor: DoctorConfig,
 }
 
 #[derive(Deserialize)]
@@ -3818,6 +3861,7 @@ async fn from_profile(value: serde_json::Value) -> Result<Config> {
         config.auto_redirect = profile.auto_redirect;
         config.io_uring = profile.io_uring;
         config.probe_defense = profile.probe_defense;
+        config.doctor = profile.doctor;
         config.anytls = anytls;
         config.tuic = tuic;
         config.shadowtls = shadowtls;
@@ -4754,6 +4798,7 @@ fn assemble(
         auto_redirect: None,
         io_uring: crate::io_uring_copy::IoUringConfig::default(),
         probe_defense: crate::probe_defense::ProbeDefenseConfig::default(),
+        doctor: DoctorConfig::default(),
         metrics_listen,
         cert_reloader,
         backend: Arc::new(backend),
@@ -5759,6 +5804,25 @@ mod sockopt_null_tests {
         assert!(profile.io_uring.enabled);
         assert_eq!(profile.io_uring.ring_entries, 128);
         assert!(!profile.io_uring.sqpoll);
+    }
+
+    #[test]
+    fn profile_deserializes_doctor_config() {
+        let default_profile: Profile = serde_json::from_str("{}").unwrap();
+        assert!(default_profile.doctor.enabled);
+
+        let bool_false: Profile = serde_json::from_str(r#"{"doctor": false}"#).unwrap();
+        assert!(!bool_false.doctor.enabled);
+
+        let bool_true: Profile = serde_json::from_str(r#"{"doctor": true}"#).unwrap();
+        assert!(bool_true.doctor.enabled);
+
+        let obj_false: Profile =
+            serde_json::from_str(r#"{"doctor": { "enabled": false }}"#).unwrap();
+        assert!(!obj_false.doctor.enabled);
+
+        let obj_default: Profile = serde_json::from_str(r#"{"doctor": {}}"#).unwrap();
+        assert!(obj_default.doctor.enabled);
     }
 
     #[test]

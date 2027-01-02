@@ -703,6 +703,18 @@ pub async fn run_cli() -> Result<()> {
         return Ok(());
     }
     log::started();
+    {
+        let startup_doctor_config = paths.first().map(std::path::PathBuf::from);
+        let startup_doctor_lang = match i18n::current_language() {
+            i18n::Language::En => doctor::Lang::En,
+            i18n::Language::Ru => doctor::Lang::Ru,
+        };
+        tokio::spawn(doctor::run_startup_doctor(
+            startup_doctor_config,
+            startup_doctor_lang,
+            config.doctor.enabled,
+        ));
+    }
     io_uring_copy::configure_global(config.io_uring.clone());
     probe_defense::configure_global(config.probe_defense.clone());
     config.state.stats.start_housekeeping();
