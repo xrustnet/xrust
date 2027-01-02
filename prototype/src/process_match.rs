@@ -9,6 +9,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::Result;
 use regex::RegexSet;
@@ -53,15 +54,16 @@ pub struct ProcNetEntry {
     pub inode: u64,
 }
 
-/// Looks up the owning local process for a socket on the current platform.
+/// Looks up the owning local process for a socket on the current platform,
+/// returning a shared `Arc<ProcessInfo>` to avoid cloning strings on inode cache hits.
 ///
 /// Returns `None` if the socket cannot be matched or on unsupported platforms.
 #[cfg(target_os = "linux")]
-pub fn lookup_process(
+pub fn lookup_process_arc(
     proto: SocketProtocol,
     local: SocketAddr,
     remote: Option<SocketAddr>,
-) -> Option<ProcessInfo> {
+) -> Option<Arc<ProcessInfo>> {
     let local = SocketAddr::new(local.ip().to_canonical(), local.port());
     let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
 
@@ -74,9 +76,7 @@ pub fn lookup_process(
             (SocketProtocol::Udp, true) => ("/proc/net/udp6", true),
         };
 
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|content| find_proc_net_entry(&content, ipv6, local, remote))
+        find_proc_net_entry_from_file(path, ipv6, local, remote)
             // Dual-stack IPv4 connections may appear in tcp6/udp6 as ::ffff:a.b.c.d.
             .or_else(|| {
                 if !ipv6 {
@@ -84,9 +84,7 @@ pub fn lookup_process(
                         SocketProtocol::Tcp => "/proc/net/tcp6",
                         SocketProtocol::Udp => "/proc/net/udp6",
                     };
-                    std::fs::read_to_string(fallback_path)
-                        .ok()
-                        .and_then(|content| find_proc_net_entry(&content, true, local, remote))
+                    find_proc_net_entry_from_file(fallback_path, true, local, remote)
                 } else {
                     None
                 }
@@ -96,7 +94,7 @@ pub fn lookup_process(
     if entry.inode != 0
         && let Some(cached) = lookup_cached_inode(entry.inode, entry.uid)
     {
-        return Some((*cached).clone());
+        return Some(cached);
     }
 
     let mut info = ProcessInfo {
@@ -124,15 +122,53 @@ pub fn lookup_process(
 
     info.package_name = lookup_cached_package(entry.uid);
 
+    let info = Arc::new(info);
     if entry.inode != 0 {
-        store_cached_inodes(
-            entry.inode,
-            &extra_inodes,
-            std::sync::Arc::new(info.clone()),
-        );
+        store_cached_inodes(entry.inode, &extra_inodes, Arc::clone(&info));
     }
 
     Some(info)
+}
+
+/// Looks up the owning local process for a socket on the current platform,
+/// returning a shared `Arc<ProcessInfo>`.
+#[cfg(not(target_os = "linux"))]
+pub fn lookup_process_arc(
+    _proto: SocketProtocol,
+    _local: SocketAddr,
+    _remote: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    None
+}
+
+/// Looks up the owning local process for a socket on the current platform.
+///
+/// Returns `None` if the socket cannot be matched or on unsupported platforms.
+pub fn lookup_process(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcessInfo> {
+    lookup_process_arc(proto, local, remote).map(|p| (*p).clone())
+}
+
+/// Async helper that runs [`lookup_process_arc`] off Tokio's async worker threads.
+pub async fn lookup_process_async_arc(
+    proto: SocketProtocol,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<Arc<ProcessInfo>> {
+    #[cfg(target_os = "linux")]
+    {
+        tokio::task::spawn_blocking(move || lookup_process_arc(proto, local, remote))
+            .await
+            .ok()
+            .flatten()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        lookup_process_arc(proto, local, remote)
+    }
 }
 
 /// Async helper that runs [`lookup_process`] off Tokio's async worker threads.
@@ -141,17 +177,9 @@ pub async fn lookup_process_async(
     local: SocketAddr,
     remote: Option<SocketAddr>,
 ) -> Option<ProcessInfo> {
-    #[cfg(target_os = "linux")]
-    {
-        tokio::task::spawn_blocking(move || lookup_process(proto, local, remote))
-            .await
-            .ok()
-            .flatten()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        lookup_process(proto, local, remote)
-    }
+    lookup_process_async_arc(proto, local, remote)
+        .await
+        .map(|p| (*p).clone())
 }
 
 #[cfg(target_os = "linux")]
@@ -718,15 +746,6 @@ fn lookup_cached_package(uid: u32) -> Option<String> {
     result
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn lookup_process(
-    _proto: SocketProtocol,
-    _local: SocketAddr,
-    _remote: Option<SocketAddr>,
-) -> Option<ProcessInfo> {
-    None
-}
-
 #[cfg(any(target_os = "linux", test))]
 #[inline]
 fn parse_ascii_u64(bytes: &[u8]) -> Option<u64> {
@@ -966,12 +985,13 @@ fn find_pid_by_socket_inode(inode: u64, uid: Option<u32>) -> Option<(u32, Vec<u6
     let mut discovered = Vec::new();
 
     // Fast path: probe recently matched PIDs from `pid_cache` before scanning `/proc`.
-    let probed_pids = recent_cached_pids(uid);
+    let mut probed_pids = recent_cached_pids(uid);
     for &pid in &probed_pids {
         if scan_pid_fds(proc_fd.fd(), pid, uid, inode, &mut discovered) {
             return Some((pid, discovered));
         }
     }
+    probed_pids.sort_unstable();
 
     let proc_dir = OwnedDir::from_owned_fd(proc_fd)?;
     loop {
@@ -991,7 +1011,7 @@ fn find_pid_by_socket_inode(inode: u64, uid: Option<u32>) -> Option<(u32, Vec<u6
         let Some(pid) = parse_ascii_u32(name_bytes) else {
             continue;
         };
-        if probed_pids.contains(&pid) {
+        if probed_pids.binary_search(&pid).is_ok() {
             continue;
         }
         if let Some(expected_uid) = uid
@@ -1028,14 +1048,12 @@ fn read_proc_cmdline_argv0(pid: u32) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 
-/// Parses a single data line from `/proc/net/{tcp,tcp6,udp,udp6}`.
-pub fn parse_proc_net_line(line: &str, ipv6: bool) -> Option<ProcNetEntry> {
-    let mut cols = line.split_whitespace();
-    let slot = cols.next()?;
-    if !slot.ends_with(':') {
-        return None;
-    }
-    let local_tok = cols.next()?;
+#[inline]
+fn parse_proc_net_rest(
+    local_tok: &str,
+    mut cols: std::str::SplitWhitespace<'_>,
+    ipv6: bool,
+) -> Option<ProcNetEntry> {
     let remote_tok = cols.next()?;
     let uid_tok = cols.nth(4)?;
     let inode_tok = cols.nth(1)?;
@@ -1049,6 +1067,17 @@ pub fn parse_proc_net_line(line: &str, ipv6: bool) -> Option<ProcNetEntry> {
         uid,
         inode,
     })
+}
+
+/// Parses a single data line from `/proc/net/{tcp,tcp6,udp,udp6}`.
+pub fn parse_proc_net_line(line: &str, ipv6: bool) -> Option<ProcNetEntry> {
+    let mut cols = line.split_whitespace();
+    let slot = cols.next()?;
+    if !slot.ends_with(':') {
+        return None;
+    }
+    let local_tok = cols.next()?;
+    parse_proc_net_rest(local_tok, cols, ipv6)
 }
 
 fn parse_proc_net_addr(token: &str, ipv6: bool) -> Option<SocketAddr> {
@@ -1089,6 +1118,114 @@ fn format_hex_port(port: u16) -> [u8; 5] {
     ]
 }
 
+enum ProcNetLineMatch {
+    None,
+    Fallback(ProcNetEntry),
+    Exact(ProcNetEntry),
+}
+
+#[inline]
+fn match_proc_net_line(
+    line: &str,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+    port_suffix: &[u8; 5],
+    expected_local_len: usize,
+    has_fallback: bool,
+) -> ProcNetLineMatch {
+    // Pre-filter by local `:XXXX` hex port before parsing IPs/uid/inode.
+    let mut cols = line.split_whitespace();
+    let Some(slot) = cols.next() else {
+        return ProcNetLineMatch::None;
+    };
+    if !slot.ends_with(':') {
+        return ProcNetLineMatch::None;
+    }
+    let Some(local_tok) = cols.next() else {
+        return ProcNetLineMatch::None;
+    };
+    if local_tok.len() != expected_local_len
+        || !local_tok.as_bytes()[expected_local_len - 5..].eq_ignore_ascii_case(port_suffix)
+    {
+        return ProcNetLineMatch::None;
+    }
+    let Some(entry) = parse_proc_net_rest(local_tok, cols, ipv6) else {
+        return ProcNetLineMatch::None;
+    };
+    if entry.local_addr == local {
+        if let Some(rem) = remote {
+            if entry.remote_addr == rem {
+                return ProcNetLineMatch::Exact(entry);
+            }
+            if entry.remote_addr.port() == 0 && entry.remote_addr.ip().is_unspecified() {
+                return ProcNetLineMatch::Fallback(entry);
+            }
+        } else {
+            return ProcNetLineMatch::Exact(entry);
+        }
+    } else if !has_fallback
+        && entry.local_addr.port() == local.port()
+        && entry.local_addr.ip().is_unspecified()
+    {
+        return ProcNetLineMatch::Fallback(entry);
+    }
+    ProcNetLineMatch::None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_proc_net_entry_from_reader<R: std::io::BufRead>(
+    mut reader: R,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcNetEntry> {
+    let local = SocketAddr::new(local.ip().to_canonical(), local.port());
+    let remote = remote.map(|r| SocketAddr::new(r.ip().to_canonical(), r.port()));
+    let port_suffix = format_hex_port(local.port());
+    let expected_local_len = if ipv6 { 37 } else { 13 }; // 32 + 5 or 8 + 5
+    let mut fallback: Option<ProcNetEntry> = None;
+    let mut line = String::with_capacity(256);
+
+    // Skip the header line.
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        match match_proc_net_line(
+            &line,
+            ipv6,
+            local,
+            remote,
+            &port_suffix,
+            expected_local_len,
+            fallback.is_some(),
+        ) {
+            ProcNetLineMatch::Exact(entry) => return Some(entry),
+            ProcNetLineMatch::Fallback(entry) => fallback = Some(entry),
+            ProcNetLineMatch::None => {}
+        }
+    }
+    fallback
+}
+
+#[cfg(target_os = "linux")]
+fn find_proc_net_entry_from_file(
+    path: &str,
+    ipv6: bool,
+    local: SocketAddr,
+    remote: Option<SocketAddr>,
+) -> Option<ProcNetEntry> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = std::io::BufReader::with_capacity(16 * 1024, file);
+    find_proc_net_entry_from_reader(reader, ipv6, local, remote)
+}
+
 /// Finds the best matching entry in `/proc/net/{tcp,tcp6,udp,udp6}` content.
 ///
 /// Prefers an exact `(local, remote)` match; for unconnected UDP sockets (or
@@ -1107,38 +1244,18 @@ pub fn find_proc_net_entry(
     let mut fallback: Option<ProcNetEntry> = None;
 
     for line in content.lines().skip(1) {
-        // Pre-filter by local `:XXXX` hex port before parsing IPs/uid/inode.
-        let mut cols = line.split_whitespace();
-        let Some(_slot) = cols.next() else {
-            continue;
-        };
-        let Some(local_tok) = cols.next() else {
-            continue;
-        };
-        if local_tok.len() != expected_local_len
-            || !local_tok.as_bytes()[expected_local_len - 5..].eq_ignore_ascii_case(&port_suffix)
-        {
-            continue;
-        }
-        let Some(entry) = parse_proc_net_line(line, ipv6) else {
-            continue;
-        };
-        if entry.local_addr == local {
-            if let Some(rem) = remote {
-                if entry.remote_addr == rem {
-                    return Some(entry);
-                }
-                if entry.remote_addr.port() == 0 && entry.remote_addr.ip().is_unspecified() {
-                    fallback = Some(entry);
-                }
-            } else {
-                return Some(entry);
-            }
-        } else if entry.local_addr.port() == local.port()
-            && entry.local_addr.ip().is_unspecified()
-            && fallback.is_none()
-        {
-            fallback = Some(entry);
+        match match_proc_net_line(
+            line,
+            ipv6,
+            local,
+            remote,
+            &port_suffix,
+            expected_local_len,
+            fallback.is_some(),
+        ) {
+            ProcNetLineMatch::Exact(entry) => return Some(entry),
+            ProcNetLineMatch::Fallback(entry) => fallback = Some(entry),
+            ProcNetLineMatch::None => {}
         }
     }
     fallback
@@ -1243,6 +1360,7 @@ impl ProcessMatcher {
                 if self.matches_process_str(path) {
                     matched = true;
                 } else if let Some(base) = Path::new(path).file_name().and_then(|n| n.to_str())
+                    && info.process_name.as_deref() != Some(base)
                     && self.matches_process_str(base)
                 {
                     matched = true;
@@ -1485,6 +1603,35 @@ org.telegram.messenger 10145 0 /data/user/0/org.telegram.messenger default none 
         // Non-matching port returns None.
         assert!(
             find_proc_net_entry(&content, false, "10.0.0.2:9999".parse().unwrap(), None).is_none()
+        );
+
+        // Streaming reader matches in-memory parser identically.
+        let streamed_exact = find_proc_net_entry_from_reader(
+            std::io::Cursor::new(content.as_bytes()),
+            false,
+            "10.0.0.2:8080".parse().unwrap(),
+            Some("8.8.8.8:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(streamed_exact, exact);
+
+        let streamed_fb = find_proc_net_entry_from_reader(
+            std::io::Cursor::new(content.as_bytes()),
+            false,
+            "10.0.0.9:8080".parse().unwrap(),
+            Some("1.1.1.1:53".parse().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(streamed_fb, fb);
+
+        assert!(
+            find_proc_net_entry_from_reader(
+                std::io::Cursor::new(b""),
+                false,
+                "10.0.0.2:8080".parse().unwrap(),
+                None
+            )
+            .is_none()
         );
     }
 
